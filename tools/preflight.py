@@ -61,6 +61,12 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# 同目录的 `_walk` 是本仓库**唯一**的源码枚举入口；显式入 path，避免依赖调用方式
+# （`python tools/preflight.py` / 临时工作树里的副本 / importlib 载入三种都成立）。
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from _walk import iter_py  # noqa: E402  （必须在 sys.path 调整之后）
 
 
 def capability_root() -> Path:
@@ -917,6 +923,35 @@ def cmd_selftest() -> int:
         ck("反向自检 ⑯：`run_id` 不同即视为**另一次运行**（比对必须是等值，不是存在性）",
            got["run_id"] != _rid + "x")
 
+    # ---- 10) ⭐ 枚举口径：ROOT 落在名为 `.git` 的目录下时，**不得被滤空** ----
+    #   2026-10-01 真缺陷：P1 原用绝对 path parts 判 `.git`，而权威口径的临时工作树
+    #   就放在 `<仓库>/.git/<名字>` ⇒ 整棵树被滤掉 ⇒ 打印「0 个 .py 全部可解析」
+    #   （空集使结论恒真）。这条同时是**反例配对**：造出"绝对判法会滤空"的同构样本。
+    with tempfile.TemporaryDirectory() as _td2:
+        wt = Path(_td2) / ".git" / "wt"
+        (wt / "tools").mkdir(parents=True)
+        (wt / "proj.py").write_text("x = 1\n", encoding="utf-8")
+        (wt / "tools" / "a.py").write_text("y = 2\n", encoding="utf-8")
+        got_py = iter_py(wt)
+        ck("枚举：ROOT 落在 `<…>/.git/<名字>` 下时**仍然枚举得到**"
+           "（旧实现整棵树被滤空 ⇒ 零文件判通过）",
+           {p.name for p in got_py} >= {"proj.py", "a.py"},
+           str([p.name for p in got_py]))
+        _naive_kept = [p for p in wt.rglob("*.py") if ".git" not in p.parts]
+        ck("反例配对：同一棵树用**绝对路径**判排除，**留下**的文件是 0 个"
+           "（旧判法 `if '.git' in p.parts: continue` ⇒ 整棵树被滤空）",
+           _naive_kept == [], str([p.name for p in _naive_kept]))
+        # 反向的另一半：**真的在 .git 里的文件**仍要被排除（别为了修这条而放开排除）
+        with tempfile.TemporaryDirectory() as _td3:
+            r3 = Path(_td3)
+            (r3 / "tools").mkdir()
+            (r3 / "tools" / "ok.py").write_text("z = 3\n", encoding="utf-8")
+            (r3 / ".git" / "hooks").mkdir(parents=True)
+            (r3 / ".git" / "hooks" / "sneaky.py").write_text("w = 4\n", encoding="utf-8")
+            names = {p.name for p in iter_py(r3)}
+            ck("枚举：仓库**内部**的 `.git/` 子树仍被排除（修一条不得放开另一条）",
+               names == {"ok.py"}, str(sorted(names)))
+
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0
 
@@ -942,22 +977,27 @@ def main(argv: list[str] | None = None) -> int:
 
     # ---- P1 语法 ----
     # ⚠ 全部五项检查都以 `ROOT` 为对象；"权威口径"由调用方把 ROOT 指向提交树来实现。
+    # ⚠ 枚举走 `_walk.iter_py`：排除**只看相对路径**。旧实现用绝对 path parts 判 `.git`，
+    #    于是当 ROOT 自身落在 `<仓库>/.git/...` 下时（权威口径的临时工作树就放那儿）
+    #    整棵树被滤空 ⇒ 打印「0 个 .py 全部可解析」= **零文件判通过**。
     bad_syntax: list[str] = []
-    n_py = 0
-    for p in ROOT.rglob("*.py"):
-        if ".git" in p.parts or "__pycache__" in p.parts:
-            continue
-        n_py += 1
+    py_files = iter_py(ROOT)
+    for p in py_files:
         try:
             ast.parse(p.read_text(encoding="utf-8"))
         except SyntaxError as exc:
             bad_syntax.append(f"{p.relative_to(ROOT).as_posix()}:{exc.lineno}: {exc.msg}")
         except OSError as exc:
             bad_syntax.append(f"{p.relative_to(ROOT).as_posix()}: 读不动（{exc}）")
-    if bad_syntax:
+    if not py_files:
+        # ⭐ **空洞守卫**：仓库根的定义就是"同时有 `proj.py` 与 `cordis.toml`"，
+        #    ⇒ 这棵树里 ≥1 个 `.py` 是**必然**的。扫到 0 个只可能是枚举口径失效。
+        rep.fail("P1 语法：扫到 **0 个 .py** ⇒ 枚举口径失效（ROOT 是否落在被排除的目录名下？）"
+                 "—— 空集会让「全部可解析」恒真，故按硬失败处理")
+    elif bad_syntax:
         rep.fail(f"P1 语法：{len(bad_syntax)} 个文件**解析不了**\n" + "\n".join(bad_syntax[:10]))
     else:
-        rep.note(f"P1 语法：{n_py} 个 .py 全部可解析")
+        rep.note(f"P1 语法：{len(py_files)} 个 .py 全部可解析")
 
     # ---- P2 断链 ----
     _run_script("tools/check_refs.py", rep, "P2 交叉引用断链")

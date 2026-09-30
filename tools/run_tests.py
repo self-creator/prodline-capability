@@ -38,6 +38,11 @@ import tokenize
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# 同目录的 `_walk` 是本仓库**唯一**的源码枚举入口（排除只看 ROOT 的相对路径）。
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from _walk import iter_py  # noqa: E402  （必须在 sys.path 调整之后）
 
 
 def capability_root() -> Path:
@@ -143,9 +148,7 @@ def discover(base: Path | None = None) -> tuple[list[Judge], list[str], list[str
         d = root / base_name
         if not d.is_dir():
             continue
-        for p in sorted(d.rglob("*.py")):
-            if "__pycache__" in p.parts or ".git" in p.parts:
-                continue
+        for p in iter_py(root, (base_name,)):
             rel = p.relative_to(root).as_posix()
             comments = _head_comments(p)
             mark = interp = None
@@ -196,9 +199,7 @@ def judge_shape_gaps(base: Path | None = None
         d = root / base_name
         if not d.is_dir():
             continue
-        for p in sorted(d.rglob("*.py")):
-            if "__pycache__" in p.parts or ".git" in p.parts:
-                continue
+        for p in iter_py(root, (base_name,)):
             rel = p.relative_to(root).as_posix()
             present.add(rel)
             if rel in in_suite or not _JUDGE_SHAPE.search(p.name):
@@ -379,6 +380,32 @@ def cmd_selftest() -> int:
     ck("真实仓库：判据形状的脚本**全部已表态**（漏登记 / 空理由 / 孤儿条目 均为 0）",
        not any(r_gaps), f"未登记 {len(r_gaps[0])} / 空理由 {len(r_gaps[1])} / 孤儿 {len(r_gaps[2])}")
 
+    # ---- ⭐ 枚举口径：ROOT 落在名为 `.git` 的目录下时**不得被滤空** ----
+    #   2026-10-01 真缺陷：两处扫描原用**绝对** path parts 排除 `.git`；而权威口径用的
+    #   临时工作树就在 `<仓库>/.git/<名字>` ⇒ 整棵树被滤掉 ⇒ 旧输出「通过 0 ／ 失败 0」，
+    #   与"全部通过"逐字同形。这里造同构样本，并配**反例配对**（证明旧判法确实会滤空）。
+    with tempfile.TemporaryDirectory() as td2:
+        g = Path(td2) / ".git" / "wt"
+        (g / "tools").mkdir(parents=True)
+        (g / "plugins").mkdir()
+        (g / "tools" / "_test_inside.py").write_text("print('hi')\n", encoding="utf-8")
+        (g / "plugins" / "gate_inside.py").write_text("print('hi')\n", encoding="utf-8")
+        j2, _u2, _e2, _o2 = discover(base=g)
+        ck("⑭ 反向自检：ROOT 落在 `<…>/.git/<名字>` 下时**仍然枚举得到**"
+           "（旧实现整棵树被滤空 ⇒「通过 0 ／ 失败 0」）",
+           "tools/_test_inside.py" in {j.rel for j in j2}, f"发现 {[j.rel for j in j2]}")
+        _naive_kept = [p for p in (g / "tools").rglob("*.py") if ".git" not in p.parts]
+        ck("⑮ 反例配对：同一棵树用**绝对路径**判排除，**留下**的是 0 个"
+           "（旧判法 ⇒ 整棵树被滤空，证明 ⑭ 不是恒真）",
+           _naive_kept == [], str([p.name for p in _naive_kept]))
+        # 反向的另一半：仓库**内部**的 `.git/` 子树仍要被排除（修一条不得放开另一条）
+        (g / ".git" / "hooks").mkdir(parents=True, exist_ok=True)
+        (g / ".git" / "hooks" / "sneaky.py").write_text("print('hi')\n", encoding="utf-8")
+        _got = {p.relative_to(g).as_posix() for p in iter_py(g)}
+        ck("⑯ 反向自检：仓库**内部**的 `.git/` 子树仍被排除（不得为了修 ⑭ 而放开）",
+           ".git/hooks/sneaky.py" not in _got and "tools/_test_inside.py" in _got,
+           str(sorted(_got)))
+
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0
 
@@ -396,6 +423,15 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_selftest()
 
     judges, undeclared, empty_reason, others = discover()
+    # ⭐ **空洞守卫**：一个 `.py` 都没枚举到，不是"没有判据"，是**发现面失效**。
+    #   2026-10-01 真缺陷：枚举原用**绝对** path parts 排除 `.git`；而权威口径用的
+    #   临时工作树就在 `<仓库>/.git/<名字>` ⇒ 整棵树被滤空 ⇒ 旧输出为
+    #   「通过 0 ／ 失败 0」，与"全部通过"逐字同形。⇒ 扫到 0 个必须响。
+    if not (judges or undeclared or empty_reason or others):
+        print("✗ 发现面**一个 .py 都没枚举到** ⇒ 枚举口径失效"
+              "（ROOT 是否落在被排除的目录名下？）")
+        print("  ⇒ 拒判（rc=3）：『扫到 0 个』与『没有判据』必须分得开")
+        return 3
     if args.filter:
         judges = [j for j in judges if args.filter in j.rel]
     if args.list:
