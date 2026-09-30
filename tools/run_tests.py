@@ -262,9 +262,47 @@ def run_one(j: Judge, py: str, timeout: int) -> tuple[int, str]:
                            timeout=timeout)
     except subprocess.TimeoutExpired:
         return 1, f"超时（>{timeout}s）"
-    tail = [ln for ln in (r.stdout or "").strip().splitlines()
-            if re.search(r"通过|失败|PASS|FAIL|rc=|✗|错误|Error|Traceback", ln)]
-    return r.returncode, " ｜ ".join(tail[-2:])[:160]
+    lines = (r.stdout or "").strip().splitlines()
+    errs = (r.stderr or "").strip().splitlines()
+    # ⭐⭐ **环境阻断 ≠ 判据结论**（2026-10-01 实测，一次排查耗时很长的假红）：
+    #   本机沙箱的删除钩子在**同一轮内累计删除超过阈值**（`scope:"turn"`，本机 50）
+    #   之后会拦截后续删除，报 `[safe-delete][SAFE_DELETE_BULK_CONFIRM_REQUIRED]`。
+    #   判据若需要清临时文件 / 清产出的目录，就会被**拦在半路** ⇒ 表现成"判据失败"。
+    #   ⚠ 症状极具误导性：**单独跑通过、连着跑失败，且每次挂的判据还不一样**
+    #     （取决于谁先撞上阈值）⇒ 极易被当成"代码有并发缺陷"去查，查不到。
+    #   ⭐ 处理：**标注出来**，但仍计为失败（fail-closed）——
+    #     "被环境阻断"与"判不定"一样，**绝不许读成通过**。处置是"单独重跑"。
+    if any("[safe-delete]" in ln for ln in errs):
+        detail = next((ln for ln in errs if "[safe-delete]" in ln), "")
+        return r.returncode, ("⚠ **环境阻断**（非判据结论，勿据此改代码）："
+                              "沙箱 safe-delete 批量删除阈值拦住了本判据的清理动作"
+                              "　｜ 处置：**单独重跑本条**；仍失败才是真缺陷"
+                              f"　｜ {detail[:110]}")
+    tail = [ln for ln in lines
+            if re.search(r"通过|失败|PASS|FAIL|rc=|✗|错误|Error|Traceback|超时", ln)]
+    if r.returncode == 0:
+        return r.returncode, " ｜ ".join(tail[-2:])[:160]
+    # ⭐ 失败时必须给**原因**，不是给"最后两条含'失败'字样的行"：
+    #   旧实现只取 `tail[-2:]`，而**通过的**用例名字里也常含「失败」二字
+    #   （如「探不到 ⇒ 硬失败」），于是失败摘要会显示两条**绿**用例 ——
+    #   排查时被它带偏过。⇒ 优先给**第一条 ✗**（那才是原因），再补末行。
+    # ⚠⚠ 且**崩掉的判据根本没有 ✗ 行** —— traceback 走 **stderr**。
+    #   只看 stdout 会再次显示绿行（我在同一处连续栽了两次）⇒ 两侧都扫。
+    bad = [ln for ln in lines + errs if "✗" in ln or "Traceback" in ln]
+    if bad:
+        head = bad[0]
+        last = bad[-1] if len(bad) > 1 else (tail[-1:] or [""])[0]
+        return r.returncode, " ｜ ".join([head, last] if last != head else [head])[:200]
+    if tail:
+        return r.returncode, " ｜ ".join(tail[-2:])[:200]
+    # ⭐⭐ 连一行摘要都摘不出来 ⇒ **明说这件事**。
+    #   否则失败行显示为空，看起来像「没有原因」—— 读者会以为判据没说话。
+    note = f"⚠ 判据 rc={r.returncode} 但无摘要行（stdout {len(lines)} 行 / stderr {len(errs)} 行）"
+    if errs:
+        note += "：" + errs[-1][:120]
+    elif lines:
+        note += "：末行 " + lines[-1][:100]
+    return r.returncode, note[:200]
 
 
 def cmd_selftest() -> int:
@@ -522,6 +560,7 @@ def main(argv: list[str] | None = None) -> int:
         return 3
 
     n_pass = n_fail = n_skip = 0
+    env_blocked: list[str] = []       # ⚠ 环境阻断的（安全删除钩子）—— 与真失败分开数
     for j in judges:
         py, why = resolve_interp(j.interp, proj, proj_err)
         if py is None:
@@ -533,6 +572,8 @@ def main(argv: list[str] | None = None) -> int:
             n_pass += 1
         else:
             n_fail += 1
+            if "环境阻断" in tail:
+                env_blocked.append(j.rel)
         print(f"  {'✓' if rc == 0 else '✗'} {j.rel:<58} rc={rc}  {tail}")
         if j.interp:
             print(f"      （解释器 {why}）")
@@ -555,6 +596,15 @@ def main(argv: list[str] | None = None) -> int:
 
     print("\n" + "─" * 78)
     print(f"通过 {n_pass} ／ 失败 {n_fail} ／ 跳过 {n_skip}　（共 {len(judges)} 个判据）")
+    if env_blocked:
+        # ⭐ 必须把这一类**单独点名**：它是"环境不让干活"，不是"判据判红了"。
+        #   混在失败里报，会让排查方向整体走偏（本项目真栽过这一次）。
+        print(f"⚠ 其中 {len(env_blocked)} 条是**环境阻断**（沙箱 safe-delete 批量阈值），"
+              f"**不是判据结论**：")
+        for r in env_blocked:
+            print(f"      {r}")
+        print("  处置：**逐条单独重跑**（同一轮累计删除数回落即可）；"
+              "若单独重跑仍失败，那才是真缺陷。")
     if n_fail:
         print("→ rc=1：有判据失败，**不放行**")
         return 1
