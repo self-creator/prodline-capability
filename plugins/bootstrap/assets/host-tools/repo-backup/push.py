@@ -138,6 +138,23 @@ def write_state(**kw) -> None:
     except OSError:
         pass
 
+
+def read_state() -> dict:
+    """读回 `push_state.json`。读不到/坏掉 → 空 dict（**不猜**、不抛）。"""
+    try:
+        data = json.loads(STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+# ⭐ 停线标记的键名（写在 `push_state.json` 里）。
+#   由来（第九轮复检 · DeepSeek#5 / GLM#2，中）：回滚**失败**时那段没过闸的内容会留在
+#   本地历史 → **之后每一次**权威复核都必拒。此时若无人值守链路继续跑，就只是每晚
+#   重复失败一次，而且没人会注意到 —— 这正是"看起来还在备份、其实早已停摆"。
+#   ⇒ 把"持续失败"变成**显式停线**：置位后**阻断后续运行**，必须人工处置并 `--unblock`。
+BLOCK_KEYS = ("blocked", "blocked_reason", "blocked_at")
+
 OWNER = "self-creator"
 REPO_NAME = "prodline-capability"      # ⚠ 若在 GitHub 上改了名，这里要同步改
 REMOTE = "origin"
@@ -820,7 +837,8 @@ def cmd_health(max_days: float = 3.0) -> int:
       （这台机器是租的、D 盘到期清空，断供 = 代码没有异地副本）。
       ⇒ 本命令让它成为硬判据：**rc=0 才算"备份健康"**。
 
-    退出码：`0`=健康 ｜ `1`=从未成功备份过 ｜ `2`=超过 max_days 天没成功过 ｜ `3`=无法判定（未定位/状态损坏/时间戳读不懂）
+    退出码：`0`=健康 ｜ `1`=从未成功备份过 ｜ `2`=超过 max_days 天没成功过
+           ｜ `3`=无法判定（未定位/状态损坏/时间戳读不懂） ｜ `4`=**已停线**（待人工处置）
 
     ⚠ `1` 与 `3` 必须分开（"装了没跑"和"跑没跑成都不知道"是两件事，修法不同）：
       状态文件是**每次尝试都会写**的，所以"文件不存在" ≡ "这工具从没跑过" ≡
@@ -839,6 +857,14 @@ def cmd_health(max_days: float = 3.0) -> int:
     except ValueError as exc:
         print(f"✗ 状态文件损坏（{exc}）→ 无法判定备份健康度（fail-closed）")
         return 3
+    # ⚠ 停线必须**单独报**（第九轮 DeepSeek#5 / GLM#2）：它的表现与"断供"一样
+    #   （`last_success` 不刷新），但成因与处置完全不同 —— 混进 rc=2 会让人去查网络，
+    #   而真正要做的是一条 `git reset`。诊断分得开，排障才不用猜。
+    if st.get("blocked"):
+        print(f"✗ **备份已停线**（{st.get('blocked_at') or '时间未知'}）："
+              f"{st.get('blocked_reason') or '(未记录)'}")
+        print("  处置：`git reset --mixed <上一个干净提交>`，然后 `python push.py --unblock`")
+        return 4
     last = st.get("last_success")
     if not last:
         print(f"✗ 从未成功备份过（最近尝试 {st.get('last_attempt') or '无'}；"
@@ -957,6 +983,10 @@ def _selftest_guard(ck) -> None:
     import tempfile
     global REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE, ALLOW_LOCAL_REMOTE
     global log, rotate_log, ensure_remote, LOCK, acquire_lock, release_lock
+    # ⚠ `rollback_commit` 也要在列：不声明 global 的话，下面 `rollback_commit = ...`
+    #   只会造一个**函数局部名**，而 `main()` 读的是模块全局 ⇒ 注入**根本没生效**，
+    #   用例会"通过"却什么也没测到（本节 ⑰ 就是靠它注入回滚失败的）。
+    global rollback_commit
     real = (REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE, ALLOW_LOCAL_REMOTE)
     real_log, real_rotate, real_ensure = log, rotate_log, ensure_remote
     real_lock = LOCK
@@ -1426,6 +1456,76 @@ def _selftest_guard(ck) -> None:
            not _rb2_ok and "空操作" in _rb2_why, f"{_rb2_ok} / {_rb2_why}")
         ck("反向自检：空操作被拒后 HEAD 仍未变（拒绝是干净的）",
            local_head() == _head_now, local_head()[:8])
+
+        # ---- ⑰ 停线：回滚**失败**必须阻断后续运行（第九轮 · DeepSeek#5 / GLM#2）----
+        #     受控注入：**只**替换 `rollback_commit`（其余全走真流程），
+        #     且断言靠"外部可观测"（远端 sha / 提交数 / HEAD / 锁有没有被取）而非返回值。
+        put_stub(_STUB_MARK_NO_RCPT)        # 必然被权威层拒绝的那个桩
+        mm7 = work / "later7.md"
+        mm7.write_text("v9\n", encoding="utf-8")
+        os.utime(mm7, (old, old))
+        _real_rb = rollback_commit
+        rollback_commit = lambda target: (False, "注入的失败（演练）")   # noqa: E731
+        head_b9 = local_head()
+        cnt_b9 = _bare_count(bare)
+        sys.argv = ["push.py"]
+        rc_bl = main()
+        rollback_commit = _real_rb
+        ck("回滚失败时仍然拒推 rc=7（不是静默继续）", rc_bl == 7, f"rc={rc_bl}")
+        ck("反向自检：回滚失败时**远端没动**（内容没出站）",
+           remote_head() == head_b9 and _bare_count(bare) == cnt_b9,
+           f"{remote_head()[:8]} / {_bare_count(bare)} vs {cnt_b9}")
+        _st9 = read_state()
+        ck("回滚失败 ⇒ **置位停线标记**（否则只是「持续失败」，没人会注意到）",
+           bool(_st9.get("blocked")) and bool(_st9.get("blocked_at"))
+           and "回滚失败" in str(_st9.get("blocked_reason") or ""),
+           f"blocked={_st9.get('blocked')!r} reason={str(_st9.get('blocked_reason'))[:50]}")
+
+        # 停线必须**真的阻断下一次**（不是只写个标记好看）——
+        # 用锁的调用次数当外部观测：停线应早于**一切**动作。
+        _lock_calls = {"n": 0}
+        _prev_acq = acquire_lock
+
+        def _acq_counted():
+            _lock_calls["n"] += 1
+            return _prev_acq()
+
+        acquire_lock = _acq_counted
+        mm8 = work / "later8.md"
+        mm8.write_text("v10\n", encoding="utf-8")
+        os.utime(mm8, (old, old))
+        head_b10 = local_head()
+        rc_8 = main()
+        acquire_lock = _prev_acq
+        ck("停线生效：下一次运行**直接被阻断** rc=8（不再每晚重复失败一遍）",
+           rc_8 == 8, f"rc={rc_8}")
+        ck("反向自检：停线期间**连运行锁都没取**、HEAD 未变、远端未动"
+           "（停线应挡在一切动作之前）",
+           _lock_calls["n"] == 0 and local_head() == head_b10
+           and remote_head() == head_b9 and _bare_count(bare) == cnt_b9,
+           f"取锁 {_lock_calls['n']} 次 / 本地 {local_head()[:8]} / 远端 {remote_head()[:8]}")
+        sys.argv = ["push.py", "--health"]
+        _rc_h_bl = cmd_health(3.0)
+        sys.argv = ["push.py"]
+        ck("停线时 `--health` 报**单独一档** rc=4"
+           "（与「断供」分得开 —— 混在一起会让人去查网络，真正要做的是一条 reset）",
+           _rc_h_bl == 4, f"rc={_rc_h_bl}")
+
+        # 解除停线：`--unblock` 只清标记，并**核对真的清掉了**
+        sys.argv = ["push.py", "--unblock"]
+        _rc_ub = main()
+        sys.argv = ["push.py"]
+        ck("`--unblock` 解除停线并从状态里真的落掉标记（返回成功 != 真的清了）",
+           _rc_ub == 0 and not read_state().get("blocked"), f"rc={_rc_ub}")
+
+        # 反向自检：解除后必须**能恢复推送**（证明停线不是"再也起不来"的恒真守卫）
+        put_stub(_STUB_OK)
+        mm9 = work / "later9.md"
+        mm9.write_text("v11\n", encoding="utf-8")
+        os.utime(mm9, (old, old))
+        rc_ok5 = main()
+        ck("反向自检：解除停线后能恢复推送 rc=0（停线不是恒真守卫）",
+           rc_ok5 == 0, f"rc={rc_ok5}")
     finally:
         REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE, ALLOW_LOCAL_REMOTE = real
         log, rotate_log, ensure_remote = real_log, real_rotate, real_ensure
@@ -1551,6 +1651,8 @@ def main() -> int:
                     help="给 --health 判据自己做体检（四态是否真的可分）")
     ap.add_argument("--max-days", type=float, default=3.0,
                     help="配合 --health：容忍的最大断供天数（默认 3）")
+    ap.add_argument("--unblock", action="store_true",
+                    help="人工处置完（已把坏提交 reset 掉）后解除**停线标记**")
     args = ap.parse_args()
 
     # ⚠ 自检必须在**写真实状态之前**返回 —— 否则它会把生产用的 push_state.json 覆盖掉。
@@ -1558,6 +1660,20 @@ def main() -> int:
         return cmd_selftest()
 
     rotate_log()
+    if args.unblock:
+        # ⚠ 只清标记，**不**替人做 `reset` —— 停线的成因必须由人确认已处置。
+        #   清完立刻重读一次并核对（"返回成功"不等于"真的清了"）。
+        _b = read_state()
+        if not _b.get("blocked"):
+            print("· 当前没有停线标记，无需解除。")
+            return 0
+        print(f"解除停线（原因曾是：{_b.get('blocked_reason') or '(未记录)'}）")
+        write_state(blocked=False, blocked_reason="", blocked_at="")
+        if read_state().get("blocked"):
+            print("✗ 标记**没被真正清掉**（状态文件可能只读或被占用）")
+            return 4
+        print("✓ 已解除：下次运行不再被 0.0 段阻断")
+        return 0
     if args.status:
         return cmd_status()
     if args.health:
@@ -1586,6 +1702,29 @@ def main() -> int:
     log("=" * 60)
     log(f"开始每晚备份（仓库由 {LOCATE_SOURCE} 定位）" + ("（dry-run）" if args.dry_run else ""))
     ensure_remote()
+
+    # ---- 0.0) 停线检查：**回滚失败后必须阻断后续运行** ----
+    # ⭐ 由来（第九轮复检 · DeepSeek#5 / GLM#2，中）：
+    #   权威层拒绝时会回滚本次提交；若**回滚本身失败**，那段没过闸的内容就留在本地历史里
+    #   → 之后**每一次**权威复核都必拒。此时若链路继续跑，只是每晚重复失败一次，
+    #   而 `last_success` 不再刷新这件事**只在有人主动看 --health 时才可见** ——
+    #   这就是"看起来还在备份、其实早已停摆"。
+    #   ⇒ 置位停线标记并**阻断后续运行**：把"持续静默失败"变成"显式停线 + 人工处置"。
+    #   ⚠ 放在最前面（早于联网与预检）：停线期间不该再触发任何出站动作。
+    _st0 = read_state()
+    if _st0.get("blocked"):
+        log("!" * 62)
+        log(f"✗ **线路已停**（{_st0.get('blocked_at') or '时间未知'}）")
+        log(f"     原因：{_st0.get('blocked_reason') or '(未记录)'}")
+        log("     含义：上一次权威复核拒绝后**回滚失败** ⇒ 那段没过闸的内容仍在本地历史里，")
+        log("           之后每次复核都会再拒。继续跑只会每晚重复失败（而且很难被注意到）。")
+        log("     处置：① 人工 `git log --oneline` 找到那个坏提交；")
+        log("           ② `git reset --mixed <上一个干净提交>`；")
+        log("           ③ `python push.py --unblock` 解除停线，再重跑。")
+        log("!" * 62)
+        write_state(last_error=f"已停线（{_st0.get('blocked_reason') or ''}）")
+        return 8
+    log("· 未停线（`push_state.json` 无 blocked 标记）")
 
     # ---- 0) egress 守卫：**先确认"要推到哪儿"，再碰网络** ----
     # ⚠ 位置很关键：必须在**任何联网的 git 操作之前**（`ls-remote` 就在下面几行），
@@ -1804,13 +1943,22 @@ def main() -> int:
                 log(f"✗ **回滚失败**（{detail}）")
                 log("  ⚠ 后果不止「留在本地历史」：那段内容会一直留在树上，于是之后")
                 log("    **每一次**权威复核都会拒绝 ⇒ 无人值守备份会**长期停摆**。")
-                log("    处置：人工介入 —— `git reset --mixed <上一个干净提交>` 后重跑；")
+                log("  ⇒ 已**置位停线标记**：后续运行会直接被阻断，不再每晚重复失败一遍。")
+                log("    处置：人工介入 —— `git reset --mixed <上一个干净提交>`，")
+                log("          然后 `python push.py --unblock` 解除停线，再重跑。")
                 log("    在那之前 `--health` 会持续报不健康（`last_success` 不刷新）。")
                 log("!" * 62)
         log("!" * 62)
+        # ⚠ 回滚失败 ⇒ **同时置位停线标记**（否则后续每次运行都会走到这里重复失败，
+        #   而"持续失败"与"已经停摆"在状态文件里必须能分开 —— 见 0.0 段）。
+        _state_kw = {}
+        if rb_state == "FAILED":
+            _state_kw = {"blocked": True,
+                         "blocked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                         "blocked_reason": f"权威复核拒绝后回滚失败（{detail}）"}
         write_state(last_error=(f"权威复核拒绝（rc={rc_a}）："
                                 f"{out_a.splitlines()[-1][:120] if out_a else '无输出'}"),
-                    preflight="fail-authoritative", rollback=rb_state)
+                    preflight="fail-authoritative", rollback=rb_state, **_state_kw)
         return rc_a
     log(f"· 权威复核通过：提交树 {str(receipt.get('tree_sha'))[:12]} / "
         f"受检文本文件 {receipt.get('files_scanned')} 个"
