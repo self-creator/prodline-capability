@@ -1,0 +1,31 @@
+{
+  "name": "stage-gates",
+  "version": "1.0.0",
+  "title": "七阶段工作流门禁",
+  "description": "第 0–8 关的规则型门禁：题材体检 / 剧本 / 文本结构 / 提示词 / 接缝 / 场景 / 风格台账 / 原创性 / 成片 / 交付校验。",
+  "stage": 30,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [],
+  "commands": [
+    {
+      "name": "gate",
+      "summary": "跑七阶段门禁编排（例：run gate -- --ep 1 --from 8a --with-film）",
+      "script": "pipeline_gate.py"
+    },
+    {
+      "name": "gate-style-sheet",
+      "summary": "重算画风基线台账",
+      "script": "_style_sheet.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "gate"
+  ]
+}

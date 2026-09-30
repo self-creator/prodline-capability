@@ -1,0 +1,32 @@
+{
+  "name": "deliver",
+  "version": "1.0.0",
+  "title": "交付与合规标识",
+  "description": "把一条成片变成可发布的交付包：封面候选、发布物料模板、交付清单，以及 AI 生成内容标识。",
+  "stage": 70,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [],
+  "commands": [
+    {
+      "name": "deliver",
+      "summary": "生成交付包（例：run deliver -- --film 成片/E1/E1_字幕预览.mp4 --ep 1）",
+      "script": "deliver.py"
+    },
+    {
+      "name": "ai-label",
+      "summary": "生成/校验 AI 生成内容标识",
+      "script": "ai_label.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "deliver",
+    "compliance"
+  ]
+}

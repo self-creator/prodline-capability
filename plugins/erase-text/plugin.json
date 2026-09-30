@@ -1,0 +1,27 @@
+{
+  "name": "erase-text",
+  "version": "1.0.0",
+  "title": "幻觉文字擦除",
+  "description": "用 CPU 版 video-subtitle-remover（PP-OCRv5 检测 + big-lama 修复）擦掉 AI 生成画面里的幻觉乱码文字。",
+  "stage": 50,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [],
+  "commands": [
+    {
+      "name": "erase",
+      "summary": "擦字（例：run erase -- --video in.mp4 --out out.mp4 --detect-only）",
+      "script": "erase_text.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "cpu",
+    "erase"
+  ]
+}

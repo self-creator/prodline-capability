@@ -1,0 +1,36 @@
+{
+  "name": "queue-runner",
+  "version": "1.0.0",
+  "title": "串行队列守护",
+  "description": "串行跑队列、GPU 不留空档：出片 → 后处理 → 质检 → 不合格换 seed 重出（≤2 轮）→ 下一段。",
+  "stage": 20,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [
+    "shot-h3",
+    "stage-gates",
+    "qc-gate"
+  ],
+  "commands": [
+    {
+      "name": "queue",
+      "summary": "跑一个队列 JSON（例：run queue -- --queue e1_queue8_全量卡通重做.json）",
+      "script": "run_queue.py"
+    },
+    {
+      "name": "queue-when-idle",
+      "summary": "等 GPU 空闲后再投队列",
+      "script": "_start_queue_when_idle.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "gpu",
+    "scheduler"
+  ]
+}

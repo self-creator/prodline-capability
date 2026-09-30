@@ -1,0 +1,99 @@
+# -*- coding: utf-8 -*-
+"""服务：locks —— 生产占用的**可判定**互斥。
+
+本项目的三类锁，语义完全不同，混用会出人命，所以在这里写死：
+
+  `.gpu_lock`    **真相源**：谁是当前真正在跑生产的队列。自愈流程先查它，
+                 持有者活着就一律不动 —— 本机 GPU 与这些服务**多项目共用**，
+                 我看到的只是其中一个作业，擅自重启会打断别的项目的生产。
+  `.guard_lock`  前置守卫（防两个队列同时过门禁）。
+  `.keeper_lock` 自愈守护实例互斥。持有者是**长驻**的（前台监督跑队列，可能数小时），
+                 所以**不能用"锁龄"判残留**，只能用进程身份。
+
+锁定格式 = `pid\\n出生时刻`。第二行的存在理由就是上面那条 pid 复用问题；
+旧格式（只有 pid）读回来 token 为 None，判身份时按"判不出"处理（→ 不认）。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+
+class LockFile:
+    def __init__(self, path: Path, process) -> None:
+        self.path = Path(path)
+        self._process = process
+
+    def read(self) -> tuple[int, str | None]:
+        try:
+            parts = self.path.read_text(encoding="utf-8", errors="replace").split()
+        except OSError:
+            return 0, None
+        if not parts:
+            return 0, None
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            return 0, None
+        return pid, (parts[1] if len(parts) > 1 else None)
+
+    def write(self, pid: int) -> None:
+        token = self._process.token(pid)
+        self.path.write_text(f"{pid}\n{token if token is not None else '-'}\n", encoding="utf-8")
+
+    def release(self) -> None:
+        self.path.unlink(missing_ok=True)
+
+    def holder_is_same(self) -> tuple[bool, str]:
+        pid, token = self.read()
+        return self._process.same(pid, token)
+
+    def holder_alive(self) -> bool:
+        pid, _ = self.read()
+        return bool(pid) and self._process.alive(pid)
+
+    def exists(self) -> bool:
+        return self.path.exists()
+
+    def describe(self) -> str:
+        if not self.exists():
+            return "(不存在)"
+        pid, token = self.read()
+        alive = self._process.alive(pid) if pid else False
+        return f"pid={pid} token={token} alive={alive}"
+
+
+class Locks:
+    """工作区三类锁的门面。"""
+
+    def __init__(self, workspace: Path, process) -> None:
+        self.workspace = Path(workspace)
+        self.gpu = LockFile(self.workspace / ".gpu_lock", process)
+        self.guard = LockFile(self.workspace / ".guard_lock", process)
+        self.keeper = LockFile(self.workspace / ".keeper_lock", process)
+
+    def clear_if_dead(self, lock: LockFile, log=print) -> bool:
+        """持有者已死才清；**活着的一律不动**。返回是否清理过。"""
+        if not lock.exists():
+            return False
+        pid, _ = lock.read()
+        if pid and self.gpu._process.alive(pid):
+            log(f"· {lock.path.name} 持有者 pid={pid} **存活** → 不动")
+            return False
+        log(f"· 清理残留 {lock.path.name}（pid={pid} 已不存活）")
+        lock.release()
+        return True
+
+    def production_running(self) -> tuple[bool, str]:
+        """当前是否真有生产在跑 —— 以 `.gpu_lock` 为准，供自愈流程做"该不该动手"的判据。"""
+        if not self.gpu.exists():
+            return False, ".gpu_lock 不存在"
+        pid, _ = self.gpu.read()
+        if pid and self.gpu._process.alive(pid):
+            return True, f".gpu_lock 持有者 pid={pid} 存活"
+        return False, f".gpu_lock 残留（pid={pid} 已不存活）"
+
+
+def apply(ctx, config):
+    paths = ctx.get("paths")
+    process = ctx.get("process")
+    ctx.provide("locks", Locks(paths.workspace, process))

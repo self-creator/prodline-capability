@@ -1,0 +1,31 @@
+{
+  "name": "refs",
+  "version": "1.0.0",
+  "title": "参考图 / 角色库",
+  "description": "角色参考图生产与探查：从 AISHELL-3 等素材合成参考音/参考图，参考图归位，Ref2VA 前的可用性探查。",
+  "stage": 15,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [],
+  "commands": [
+    {
+      "name": "refs-build",
+      "summary": "构建参考素材（参考音 v2 等）",
+      "script": "build_refs_v2.py"
+    },
+    {
+      "name": "refs-probe",
+      "summary": "探查参考图/参考音可用性（Ref2VA 前置）",
+      "script": "ref_probe.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "refs"
+  ]
+}

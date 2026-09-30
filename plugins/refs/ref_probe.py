@@ -1,0 +1,94 @@
+"""Ref2VA 参考图模式验证（自动排队）
+
+流程：等 GPU 空闲 → 用「年糕定妆照 + 角部形态特写」作参考图，出 1 段 5 秒视频
+     → 抽帧存证，供人工对比角形态是否被锁定。
+
+背景：1-5a 已证伪「纯 prompt 锁角形态」；本验证测试 references 硬输入能否压住漂移。
+接口约束（app.py InferenceRequest）：temporal_mode=native、conditioning_mode=text、
+duration 5-15s、图片≤9 张。h3_shot.py 的 --ref-image 已处理这些。
+
+用法：python ref_probe.py            # 等空闲后自动跑
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+BASE = "http://127.0.0.1:7860"
+PROJ = Path(r"<PROJECTS>\<PROJECT>")
+_PKG = Path(__file__).resolve().parent.parent        # plugins/ 目录
+PY = sys.executable
+LOG = PROJ / "产线" / "ref_probe.log"
+FFMPEG = r"D:\soft\MinimaxH3-ONNX\.h3-workbench\bin\ffmpeg.exe"
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+REF_IMAGES = [
+    PROJ / "角色库" / "年糕" / "参考图" / "00-定妆照.png",
+    PROJ / "角色库" / "年糕" / "参考图" / "06-角部形态特写.png",
+]
+
+
+def log(msg: str) -> None:
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    print(line, flush=True)
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def busy() -> list[dict]:
+    try:
+        d = json.load(OPENER.open(BASE + "/api/jobs?limit=30", timeout=10))
+        js = d if isinstance(d, list) else d.get("jobs", [])
+        return [j for j in js if str(j.get("status")) in {"running", "queued", "pending"}]
+    except Exception:
+        return []
+
+
+def main() -> int:
+    log("=" * 60)
+    log("Ref2VA 角形态验证：等待 GPU 空闲 ...")
+    while True:
+        b = busy()
+        if not b:
+            break
+        j = b[0]
+        try:
+            pct = float(j.get("progress") or 0) * 100
+        except (TypeError, ValueError):
+            pct = 0
+        log(f"  忙: {j.get('id')} {pct:.1f}% {j.get('message') or ''}")
+        time.sleep(30)
+
+    log("GPU 空闲 → 启动 Ref2VA 验证段（5s native，耗时未知，请观察前 3 分钟估算总时长）")
+    cmd = [PY, str(_PKG / "shot-h3" / "h3_shot.py"),
+           "--prompt-file", str(PROJ / "成片" / "E1" / "prompt_1-5a.txt"),
+           "--shot", "1-5a-ref", "--steps", "4"]
+    for r in REF_IMAGES:
+        cmd += ["--ref-image", str(r)]
+
+    t0 = time.time()
+    p = subprocess.run(cmd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    for ln in (p.stdout or "").splitlines():
+        if ln.strip():
+            log("  " + ln.strip())
+    log(f"结束 rc={p.returncode} 用时 {int(time.time() - t0)}s")
+    if p.stderr:
+        log("STDERR: " + p.stderr[-600:])
+
+    src = PROJ / "成片" / "E1" / "1-5a-ref_红果规格.mp4"
+    if src.exists():
+        subprocess.run([FFMPEG, "-y", "-v", "error", "-i", str(src),
+                        "-vf", r"select=eq(n\,30)", "-frames:v", "1",
+                        str(PROJ / "成片" / "E1" / "1-5a-ref_质检帧.png")])
+        log("已抽帧 → 1-5a-ref_质检帧.png")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

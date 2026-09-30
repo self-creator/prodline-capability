@@ -1,0 +1,82 @@
+# -*- coding: utf-8 -*-
+"""
+批量给「说话镜头」上口型（LatentSync）。
+
+输入一份 JSON 清单，逐条调用 lipsync_shot.py：
+[
+  {"shot": "1-9b", "video": "成片/E1/_lipsync_src/1-9b.mp4", "audio": "配音/E1_gptsovits/seg_08.wav"},
+  ...
+]
+
+相对路径一律相对 --root（默认项目根）。
+失败的条目会记录原因（例如卡通角色 "Face not detected"），不中断其余条目。
+
+用法：
+  python lipsync_batch.py --list 口型清单.json [--root <PROJECTS>/<PROJECT>]
+      [--model 1.6] [--steps 20] [--guidance-scale 1.0] [--fps-out 30]
+"""
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SHOT = HERE / "lipsync_shot.py"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--list", required=True, help="口型任务清单 JSON")
+    ap.add_argument("--root", default=r"<PROJECTS>\<PROJECT>")
+    ap.add_argument("--outdir", default=None, help="输出目录（默认 <root>/成片/_lipsync）")
+    ap.add_argument("--model", choices=["1.6", "1.5"], default="1.6")
+    ap.add_argument("--steps", type=int, default=20)
+    ap.add_argument("--guidance-scale", type=float, default=1.0)
+    ap.add_argument("--fps-out", type=float, default=0.0)
+    ap.add_argument("--python", default=sys.executable, help="跑 lipsync_shot.py 的解释器")
+    args = ap.parse_args()
+
+    root = Path(args.root)
+    lst = json.loads(Path(args.list).read_text(encoding="utf-8"))
+    outdir = Path(args.outdir) if args.outdir else (root / "成片" / "_lipsync")
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    ok, fail = [], []
+    for i, item in enumerate(lst, 1):
+        shot = item["shot"]
+        video = Path(item["video"])
+        audio = Path(item["audio"])
+        if not video.is_absolute():
+            video = root / video
+        if not audio.is_absolute():
+            audio = root / audio
+        out = outdir / f"{shot}_lip.mp4"
+
+        print("=" * 68)
+        print(f"[{i}/{len(lst)}] {shot}  {video.name} + {audio.name}")
+        cmd = [args.python, str(SHOT),
+               "--video", str(video), "--audio", str(audio), "--out", str(out),
+               "--model", args.model, "--steps", str(args.steps),
+               "--guidance-scale", str(args.guidance_scale)]
+        if args.fps_out:
+            cmd += ["--fps-out", str(args.fps_out)]
+        r = subprocess.run(cmd)
+        if r.returncode == 0 and out.exists():
+            ok.append(shot)
+        else:
+            fail.append((shot, r.returncode))
+
+    print("=" * 68)
+    print(f"完成：成功 {len(ok)}/{len(lst)}")
+    if ok:
+        print("  成功：", ", ".join(ok))
+    if fail:
+        print("  失败：", ", ".join(f"{s}(code={c})" for s, c in fail))
+        print("  → 若失败原因是 'Face not detected'：该角色人脸检测器认不出"
+              "（毛绒/兽类卡通常见），改用别的口型方案。")
+    print(f"输出目录：{outdir}")
+
+
+if __name__ == "__main__":
+    main()

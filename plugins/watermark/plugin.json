@@ -1,0 +1,32 @@
+{
+  "name": "watermark",
+  "version": "1.0.0",
+  "title": "水印检查与去除",
+  "description": "画面水印/平台 logo 的自查与去除（红果硬规范：无水印、无黑边、无平台 logo）。",
+  "stage": 35,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [],
+  "commands": [
+    {
+      "name": "wm-check",
+      "summary": "水印自查",
+      "script": "wm_check.py"
+    },
+    {
+      "name": "dewatermark",
+      "summary": "去除水印",
+      "script": "dewatermark.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "qc",
+    "watermark"
+  ]
+}

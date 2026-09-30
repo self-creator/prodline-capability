@@ -1,0 +1,27 @@
+{
+  "name": "shot-h3",
+  "version": "1.0.0",
+  "title": "出片（MiniMax H3 单镜生成）",
+  "description": "本地 H3 竖屏出片：生成 → 生成式超分 x3 → ffmpeg 规整到红果规格（1080x1920 / 30fps / 12Mbps + AAC）。",
+  "stage": 10,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [],
+  "commands": [
+    {
+      "name": "shot",
+      "summary": "生成一段（完整链路）；配 --ref-image 走 Ref2VA native 锁角色形态",
+      "script": "h3_shot.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "gpu",
+    "h3"
+  ]
+}

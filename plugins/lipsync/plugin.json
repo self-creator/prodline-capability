@@ -1,0 +1,26 @@
+{
+  "name": "lipsync",
+  "version": "1.0.0",
+  "title": "口型（LatentSync）",
+  "description": "给镜头补口型 / 批量补口型 / 口型可用性探查。",
+  "stage": 45,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [],
+  "commands": [
+    {
+      "name": "lipsync",
+      "summary": "给单个镜头补口型",
+      "script": "lipsync_shot.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "lipsync"
+  ]
+}

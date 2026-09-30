@@ -1,0 +1,26 @@
+{
+  "name": "uat-review",
+  "version": "1.0.0",
+  "title": "UAT 验收复检",
+  "description": "交付物的三方矩阵复检：受众 / 创作者 / 平台合规 × 混元·DeepSeek·GLM 三家交叉。",
+  "stage": 80,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [],
+  "commands": [
+    {
+      "name": "uat",
+      "summary": "跑 UAT 复检（须先过 SIT，未过不得放行）",
+      "script": "uat_review.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "uat"
+  ]
+}

@@ -1,0 +1,65 @@
+# 基线装配清单（Cordis profile）
+#
+# 参照 DeepSeek Harness：一个运行实例是按层叠出来的插件树
+#     cordis.toml → cordis.local.toml（本机覆盖，不进 git）→ --patch <file>
+# 任何一项都能在这里被选、被换、被关掉，而不需要改插件源码。
+#
+#   capability.py list          看这台机器实际挂载了什么
+#   capability.py dump-config   看实际生效的配置与用到的层
+
+[paths]
+# 显式优于推断：不写则按「本仓库位于 <项目根>/产线能力/」推断，
+# 并在 doctor 里标注为「推断值」。换位置请设环境变量 PRODLINE_PROJECT。
+# project_root = "<PROJECTS>/<PROJECT>"
+
+# ---- 阶段  5 · 托管运维（launcher / 自愈 / 体检） ----
+[plugins.infra-ops]
+enabled = true
+
+# ---- 阶段 10 · 出片（MiniMax H3 单镜生成） ----
+[plugins.shot-h3]
+enabled = true
+
+# ---- 阶段 15 · 参考图 / 角色库 ----
+[plugins.refs]
+enabled = true
+
+# ---- 阶段 20 · 串行队列守护 ----
+[plugins.queue-runner]
+enabled = true
+
+# ---- 阶段 25 · 配音 / 音色 / BGM ----
+[plugins.audio-voice]
+enabled = true
+
+# ---- 阶段 30 · 七阶段工作流门禁 ----
+[plugins.stage-gates]
+enabled = true
+
+# ---- 阶段 35 · 水印检查与去除 ----
+[plugins.watermark]
+enabled = true
+
+# ---- 阶段 40 · 质检门禁（SIT：造对了吗） ----
+[plugins.qc-gate]
+enabled = true
+
+# ---- 阶段 45 · 口型（LatentSync） ----
+[plugins.lipsync]
+enabled = true
+
+# ---- 阶段 50 · 幻觉文字擦除 ----
+[plugins.erase-text]
+enabled = true
+
+# ---- 阶段 60 · 粗剪装配 ----
+[plugins.assemble]
+enabled = true
+
+# ---- 阶段 70 · 交付与合规标识 ----
+[plugins.deliver]
+enabled = true
+
+# ---- 阶段 80 · UAT 验收复检 ----
+[plugins.uat-review]
+enabled = true

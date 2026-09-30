@@ -1,0 +1,56 @@
+{
+  "name": "audio-voice",
+  "version": "1.0.0",
+  "title": "配音 / 音色 / BGM",
+  "description": "角色音色生产与选用：Qwen3-TTS 情绪种子 → GPT-SoVITS v2Pro 零样本克隆，参考音修剪、音轨守卫、BGM 取用。",
+  "stage": 25,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [],
+  "commands": [
+    {
+      "name": "voice-seed",
+      "summary": "用 Qwen3-TTS VoiceDesign 生成角色「情绪种子」参考音",
+      "script": "make_seed_voice.py"
+    },
+    {
+      "name": "voice-cast",
+      "summary": "建立角色定角表",
+      "script": "cast_roles.py"
+    },
+    {
+      "name": "trim-seeds",
+      "summary": "把参考音修剪到 ≤9.5s（**必做**，见下）",
+      "script": "trim_seeds.py"
+    },
+    {
+      "name": "voice-audit",
+      "summary": "音轨守卫：抽查角色音色是否串味",
+      "script": "audio_guard.py"
+    },
+    {
+      "name": "seed-guard",
+      "summary": "种子音守卫",
+      "script": "seed_voice_guard.py"
+    },
+    {
+      "name": "bgm",
+      "summary": "取用 BGM",
+      "script": "fetch_bgm.py"
+    },
+    {
+      "name": "tts-models",
+      "summary": "拉取 TTS 模型",
+      "script": "fetch_tts_models.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "audio"
+  ]
+}

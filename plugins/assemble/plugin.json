@@ -1,0 +1,31 @@
+{
+  "name": "assemble",
+  "version": "1.0.0",
+  "title": "粗剪装配",
+  "description": "按分镜时间轴把素材铺进槽位（缺槽用「待补卡」显式标注）+ 铺台词轨与 BGM，产出节奏预览版与纯净版。",
+  "stage": 60,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [],
+  "commands": [
+    {
+      "name": "assemble",
+      "summary": "装配第 1 集（可重跑，自动并入新出的段）",
+      "script": "assemble_e1.py"
+    },
+    {
+      "name": "manifest",
+      "summary": "从队列生成 shots_manifest.json（质检的身份/台词真值源）",
+      "script": "_mk_manifest.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "assemble"
+  ]
+}

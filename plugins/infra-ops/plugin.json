@@ -1,0 +1,37 @@
+{
+  "name": "infra-ops",
+  "version": "1.0.0",
+  "title": "托管运维（launcher / 自愈 / 体检）",
+  "description": "让长跑 GPU 生产进程真正活得下来的那一层：计划任务托管的 launcher、幂等自愈 keeper、锁与进程身份校验、只读体检。",
+  "stage": 5,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [],
+  "commands": [
+    {
+      "name": "infra-status",
+      "summary": "出片托管只读体检（WebUI / 三类锁 / 队列 / launcher 一致性）",
+      "script": "_restart_service.py"
+    },
+    {
+      "name": "infra-ensure",
+      "summary": "幂等自愈：队列活着就什么都不做，死了才恢复",
+      "script": "_restart_service.py"
+    },
+    {
+      "name": "infra-dry-run",
+      "summary": "把恢复流程的判据跑一遍但不动任何文件",
+      "script": "_restart_service.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "infra",
+    "ops"
+  ]
+}

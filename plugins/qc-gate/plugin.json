@@ -1,0 +1,39 @@
+{
+  "name": "qc-gate",
+  "version": "1.0.0",
+  "title": "质检门禁（SIT：造对了吗）",
+  "description": "成片量化质检 L1–L5：规格 / 完整性 / 空槽占位 / 身份 / 口型 / 文字，全 CPU、20–40s 一段，可与出片并行。",
+  "stage": 40,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [
+    "stage-gates"
+  ],
+  "commands": [
+    {
+      "name": "qc",
+      "summary": "跑成片质检（例：run qc -- --all --manifest 产线/shots_manifest.json）",
+      "script": "qc_gate.py"
+    },
+    {
+      "name": "qc-identity",
+      "summary": "只跑 L3 身份门（ArcFace 人脸通道）",
+      "script": "gate_identity.py"
+    },
+    {
+      "name": "qc-beast",
+      "summary": "只跑拟人小兽的身份门（DINOv2，只报 WARN）",
+      "script": "gate_beast.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "qc",
+    "sit"
+  ]
+}
