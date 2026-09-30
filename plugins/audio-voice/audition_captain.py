@@ -14,13 +14,28 @@
 """
 from __future__ import annotations
 
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
+
 import argparse
 import json
 import time
 import urllib.request
 from pathlib import Path
 
-PROJ = Path(r"<PROJECTS>/<PROJECT>")
+PROJ = Path(_proj_mod().PROJ.as_posix())
 REFV2 = PROJ / "配音" / "参考音_v2"
 OUTDIR = PROJ / "配音" / "试听_队长v2"
 
@@ -42,7 +57,7 @@ OPT = {
 # case 名 → (参考音, prompt_text, speed, 是否套用 OPT)
 CASES: list[tuple[str, str, str, float, bool]] = [
     ("A_基线_旧参考音_SSB1365单句",
-     "<PROJECTS>/<PROJECT>/配音/参考音/队长.wav",
+     _proj_mod().PROJ.as_posix() + r"/配音/参考音/队长.wav",
      "中国移动临汝镇营业厅", 1.1, False),
     ("B_c1_SSB1216_口语拼接",
      str(REFV2 / "队长_c1_SSB1216.wav"), "", 1.0, True),

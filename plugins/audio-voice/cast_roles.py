@@ -5,15 +5,30 @@
   能被 AISHELL-3 覆盖 —— 成年角色（本脚本处理）
   覆盖不了            —— 童声(年糕/团子) + 成熟老年男声(顾长守58/钱总45/大爷60) → 走 Qwen3-TTS VoiceDesign 造
 """
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import json
 import subprocess
 from pathlib import Path
 
-AISHELL = Path(r"<TOOLS>/aishell3-refs/wav_and_manifest")
-PROJ = Path(r"<PROJECTS>/<PROJECT>")
+AISHELL = Path(_proj_mod().TOOLS_ROOT.as_posix() + r"/aishell3-refs/wav_and_manifest")
+PROJ = Path(_proj_mod().PROJ.as_posix())
 REFDIR = PROJ / "配音" / "参考音"
 VOICE_MAP = PROJ / "配音" / "voice_map.json"
-FFMPEG = Path(r"D:/soft/MinimaxH3-ONNX/.h3-workbench/bin/ffmpeg.exe")
+FFMPEG = Path(_proj_mod().H3_ROOT.as_posix() + r"/.h3-workbench/bin/ffmpeg.exe")
 
 # 角色, 说话人, 文件, 选它的理由
 CAST = [

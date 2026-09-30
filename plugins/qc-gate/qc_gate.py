@@ -48,6 +48,21 @@
 """
 from __future__ import annotations
 
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
+
 import argparse
 import json
 import os
@@ -66,10 +81,10 @@ E1 = PROJ / "成片" / "E1"
 MANIFEST = PROJ / "产线" / "shots_manifest.json"
 
 FFPROBE_CANDS = [
-    r"D:/soft/MinimaxH3-ONNX/.h3-workbench/bin/ffprobe.exe",
-    r"D:/soft/ffmpeg/ffprobe.exe",
+    _proj_mod().H3_ROOT.as_posix() + r"/.h3-workbench/bin/ffprobe.exe",
+    _proj_mod().SOFT.as_posix() + r"/ffmpeg/ffprobe.exe",
 ]
-VSR_PY = r"D:/soft/vsr/.venv/Scripts/python.exe"
+VSR_PY = _proj_mod().VSR_ROOT.as_posix() + r"/.venv/Scripts/python.exe"
 
 # ---------------- 阈值（全部来自实测标定，勿凭感觉改） ----------------
 TH = {
@@ -250,7 +265,7 @@ def l4_lipsync(path, shot):
         #   gate_lipsync 内部用 shell 调 ffmpeg 抽帧/抽音频会产出空文件 →
         #   下游 np.stack([]) 抛 `ValueError: need at least one array to stack`
         #   （2026-09-29 实踩：qc_gate 传中文 stem → 两段说话镜口型全 WARN，单跑则正常）
-        work = os.path.join(r"D:/soft/LatentSync/_gate_tmp", f"qc_{shot}")
+        work = os.path.join(_proj_mod().LATENTSYNC_ROOT.as_posix() + r"/_gate_tmp", f"qc_{shot}")
         r = gl.score(str(path), work, device="cpu")
         raw = float(r.get("offset") or 0.0)
         corr = raw - TH["lip_bias_frames"]

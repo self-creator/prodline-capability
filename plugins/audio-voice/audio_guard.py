@@ -6,6 +6,21 @@
 """
 from __future__ import annotations
 
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
+
 import json
 import os
 import subprocess
@@ -15,14 +30,14 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-PROJ = Path(r"<PROJECTS>/<PROJECT>")
+PROJ = Path(_proj_mod().PROJ.as_posix())
 _HERE = Path(__file__).resolve().parent              # 本插件目录
 LOG = PROJ / "产线" / "audio_guard.log"
-SOVITS_DIR = Path(r"D:/soft/GPT-SoVITS-v2pro-20250604")
+SOVITS_DIR = Path(_proj_mod().SOFT.as_posix() + r"/GPT-SoVITS-v2pro-20250604")
 SOVITS_BAT = SOVITS_DIR / "start-api-v2.bat"
 SOVITS_URL = "http://127.0.0.1:9880"
 H3_API = "http://127.0.0.1:7860"
-QWEN_PY = Path(r"D:/soft/qwen-tts-venv/Scripts/python.exe")
+QWEN_PY = Path(_proj_mod().SOFT.as_posix() + r"/qwen-tts-venv/Scripts/python.exe")
 CAST_SCRIPT = _HERE / "audition_cast.py"
 SEED_SCRIPT = _HERE / "make_seed_voice.py"
 

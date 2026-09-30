@@ -47,6 +47,12 @@ EXCLUDE = (
     # ⚠ bootstrap/probe.py 的 remap() 表**本身就是重映射规则**，字面量必须原样保留 ——
     #   替换它 = 规则引用自己（自噬）。这里整体排除。
     "bootstrap/probe.py",
+    # ⚠ infra-ops/boot_launcher_replica.py 是 launcher 单点的**字节级副本**
+    #   （唯一异地恢复凭据）—— 它必须与真身 boot.py **逐字节相同**才有意义，
+    #   一旦内容分叉，副本就失去恢复价值（`--status` 会报"已漂移"）。
+    #   而真身**刻意**把中文路径固化在文件内（schtasks /TR 只吃 ASCII），本就不该解耦。
+    #   ⇒ 副本跟随真身，一起排除。**真身自身的路径解耦是独立课题（需拍板）**。
+    "infra-ops/boot_launcher_replica.py",
 )
 
 

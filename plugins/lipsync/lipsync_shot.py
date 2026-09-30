@@ -29,6 +29,21 @@ audio-conditioned latent diffusion 的 lip-sync，把「人脸区域」按台词
     直接 "Face not detected"，脚本会把这种情况报清楚，便于改用别的方案。
   * 只处理画面中**最大的一张脸**（多人镜头只驱动一个人）。
 """
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import argparse
 import os
 import shutil
@@ -36,10 +51,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-LS = Path(r"D:\soft\LatentSync")
+LS = Path(str(_proj_mod().LATENTSYNC_ROOT))
 PY = LS / ".venv" / "Scripts" / "python.exe"
-FFMPEG_DIR = Path(r"D:\soft\ffmpeg")
-FFPROBE = Path(r"D:\soft\MinimaxH3-ONNX\.h3-workbench\bin\ffprobe.exe")
+FFMPEG_DIR = Path(str(_proj_mod().SOFT) + r"\ffmpeg")
+FFPROBE = Path(str(_proj_mod().H3_ROOT) + r"\.h3-workbench\bin\ffprobe.exe")
 
 UNET_CFG_16 = "configs/unet/stage2_512.yaml"   # LatentSync 1.6（512，质量更好）
 UNET_CFG_15 = "configs/unet/stage2.yaml"       # LatentSync 1.5（256，显存更省）

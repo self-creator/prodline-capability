@@ -8,19 +8,34 @@
 
 用法: _lip_metric.py            # 跑全部用例
 """
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import subprocess, sys
 from pathlib import Path
 import numpy as np
 import cv2
 
-sys.path.insert(0, r"D:/soft/LatentSync")
+sys.path.insert(0, _proj_mod().LATENTSYNC_ROOT.as_posix())
 from insightface.app import FaceAnalysis  # noqa: E402
 
-E1 = Path(r"<PROJECTS>/<PROJECT>/成片/E1")
+E1 = Path(_proj_mod().PROJ.as_posix() + r"/成片/E1")
 PROBE = E1 / "_lipsync_probe"
-AUD = Path(r"<PROJECTS>/<PROJECT>/配音/E1_gptsovits")
+AUD = Path(_proj_mod().PROJ.as_posix() + r"/配音/E1_gptsovits")
 DIAG = PROBE / "_diag"
-FF = r"D:/soft/ffmpeg/ffmpeg"
+FF = _proj_mod().SOFT.as_posix() + r"/ffmpeg/ffmpeg"
 MOUTH = list(range(52, 72))          # insightface 2d106 唇部点
 
 # (标签, 视频, 音频: "emb"=自带 / Path)
@@ -41,7 +56,7 @@ CASES = [
 ]
 
 app = FaceAnalysis(allowed_modules=["detection", "landmark_2d_106"],
-                   root=r"D:/soft/LatentSync/checkpoints/auxiliary",
+                   root=_proj_mod().LATENTSYNC_ROOT.as_posix() + r"/checkpoints/auxiliary",
                    providers=["CPUExecutionProvider"])
 app.prepare(ctx_id=-1, det_size=(512, 512))
 

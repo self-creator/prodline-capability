@@ -20,6 +20,11 @@ __pycache__/
 *.egg-info/
 .venv/
 
+# ---- agent 侧工作区数据 ----
+# WorkBuddy 在本目录跑自动化（cwds 指向此处）时生成的 memory/自动化执行记录，
+# 属**运行态**而非能力本体。项目记忆的真源在 <项目>/.workbuddy/memory/。
+.workbuddy/
+
 # ---- 本机覆盖层（只影响这台机器的装配配置，不该共享）----
 cordis.local.toml
 

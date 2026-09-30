@@ -1,9 +1,24 @@
 # -*- coding: utf-8 -*-
 """探查音频：台词轨电平/时长、BGM 候选时长，为粗剪混音定参数。"""
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import subprocess, glob, os, json
 
-FF = r"D:\soft\MinimaxH3-ONNX\.h3-workbench\bin\ffmpeg.exe"
-FFP = r"D:\soft\MinimaxH3-ONNX\.h3-workbench\bin\ffprobe.exe"
+FF = str(_proj_mod().H3_ROOT) + r"\.h3-workbench\bin\ffmpeg.exe"
+FFP = str(_proj_mod().H3_ROOT) + r"\.h3-workbench\bin\ffprobe.exe"
 
 
 def dur(p):
@@ -24,7 +39,7 @@ def vol(p):
     return out
 
 
-BASE = r"<PROJECTS>\<PROJECT>\配音"
+BASE = str(_proj_mod().PROJ) + r"\配音"
 print("=== 台词轨 ===")
 for p in [os.path.join(BASE, "E1_gptsovits", "dialogue_full.wav"),
           os.path.join(BASE, "E1", "dialogue_full.wav")]:

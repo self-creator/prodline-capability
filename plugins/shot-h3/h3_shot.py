@@ -26,6 +26,21 @@
 
 from __future__ import annotations
 
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
+
 import argparse
 import json
 import shutil
@@ -37,7 +52,7 @@ import urllib.request
 from pathlib import Path
 
 BASE_URL = "http://127.0.0.1:7860"
-ROOT = Path(r"D:\soft\MinimaxH3-ONNX")
+ROOT = Path(str(_proj_mod().H3_ROOT))
 FFMPEG = ROOT / ".h3-workbench" / "bin" / "ffmpeg.exe"
 WORKSPACE_IN = ROOT / ".h3-workbench" / "superres_in"
 WORKSPACE_IMG = ROOT / ".h3-workbench" / "cond_in"  # 首帧条件图的 workspace 落点
@@ -191,7 +206,7 @@ def main() -> int:
     ap.add_argument("--prompt")
     ap.add_argument("--prompt-file")
     ap.add_argument("--shot", required=True, help="镜号，用于命名，如 1-4B")
-    ap.add_argument("--outdir", default=r"<PROJECTS>\<PROJECT>\成片\E1")
+    ap.add_argument("--outdir", default=str(_proj_mod().PROJ) + r"\成片\E1")
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--duration", type=float, default=17 / 24, help="秒；默认 17/24=0.708s")

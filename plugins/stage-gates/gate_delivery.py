@@ -29,6 +29,21 @@ gate_delivery.py —— 阶段 8·交付门禁（**校验器**）：交付包能
 """
 from __future__ import annotations
 
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
+
 import argparse
 import json
 import re
@@ -38,8 +53,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 FFPROBE_CAND = [
-    r"D:/soft/MinimaxH3-ONNX/.h3-workbench/bin/ffprobe.exe",
-    r"D:/soft/ffmpeg/ffprobe.exe",
+    _proj_mod().H3_ROOT.as_posix() + r"/.h3-workbench/bin/ffprobe.exe",
+    _proj_mod().SOFT.as_posix() + r"/ffmpeg/ffprobe.exe",
 ]
 SPEED = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
 

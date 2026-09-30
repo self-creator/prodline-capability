@@ -25,19 +25,34 @@
 """
 from __future__ import annotations
 
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
+
 import argparse
 import json
 import subprocess
 import sys
 from pathlib import Path
 
-PROJ = Path(r"<PROJECTS>\<PROJECT>")
+PROJ = Path(str(_proj_mod().PROJ))
 DESIGN_FILE = PROJ / "配音" / "音色设计.json"
 VOICE_MAP = PROJ / "配音" / "voice_map.json"
 SEED_DIR = PROJ / "配音" / "种子音频"
-MODEL_DIR = Path(r"D:\soft\Qwen3-TTS-models\Qwen3-TTS-12Hz-1.7B-VoiceDesign")
-TOKENIZER_DIR = Path(r"D:\soft\Qwen3-TTS-models\Qwen3-TTS-Tokenizer-12Hz")
-FFPROBE = Path(r"D:\soft\MinimaxH3-ONNX\.h3-workbench\bin\ffprobe.exe")
+MODEL_DIR = Path(str(_proj_mod().SOFT) + r"\Qwen3-TTS-models\Qwen3-TTS-12Hz-1.7B-VoiceDesign")
+TOKENIZER_DIR = Path(str(_proj_mod().SOFT) + r"\Qwen3-TTS-models\Qwen3-TTS-Tokenizer-12Hz")
+FFPROBE = Path(str(_proj_mod().H3_ROOT) + r"\.h3-workbench\bin\ffprobe.exe")
 
 # SoVITS 零样本对参考音频的可用区间（太短学不到音色，太长没必要）
 MIN_SEC, MAX_SEC = 3.0, 15.0

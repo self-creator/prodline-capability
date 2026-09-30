@@ -10,16 +10,31 @@ prompt 与参考图均无墨镜）。已二次修订 prompt 压诱因 + 换 seed
 """
 from __future__ import annotations
 
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
+
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-PROJ = Path(r"<PROJECTS>\<PROJECT>")
+PROJ = Path(str(_proj_mod().PROJ))
 PROJ_LINE = PROJ / "产线"
 OUT = PROJ / "成片" / "E1"
 TARGET = OUT / "1-4A_红果规格.mp4"
-CV_PY = Path(r"D:/soft/LatentSync/.venv/Scripts/python.exe")
+CV_PY = Path(_proj_mod().LATENTSYNC_ROOT.as_posix() + r"/.venv/Scripts/python.exe")
 GATE = PROJ_LINE / "gate_appearance.py"
 WATCH = PROJ_LINE / "queue.log"
 SHOT = "1-4A"

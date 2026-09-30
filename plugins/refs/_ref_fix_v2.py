@@ -9,6 +9,21 @@
 产出：_卡通版测试/fixv2_<tag>.png
 用法：python _ref_fix_v2.py [--views 01-正面特写] [--chars 顾长守]
 """
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import argparse
 import json
 import shutil
@@ -18,10 +33,10 @@ from pathlib import Path
 
 BASE = "http://127.0.0.1:8188"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-COMFY = Path(r"D:/soft/ComfyUI")
+COMFY = Path(_proj_mod().SOFT.as_posix() + r"/ComfyUI")
 INPUT_DIR = COMFY / "input"
 OUTPUT_DIR = COMFY / "output"
-REFROOT = Path(r"<PROJECTS>/<PROJECT>/角色库")
+REFROOT = Path(_proj_mod().PROJ.as_posix() + r"/角色库")
 
 # ============ 风格基准 v2：只改渲染材质，命令模型「不动五官几何」============
 STYLE_POS = (

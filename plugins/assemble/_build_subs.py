@@ -14,12 +14,27 @@
   成片/E1/_subs/E1_dialogue.ass   硬字幕样式（烧录用）
   成片/E1/_subs/E1_dialogue_带角色名.srt  评审用（带「角色：」前缀）
 """
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import json
 import wave
 from pathlib import Path
 import numpy as np
 
-ROOT = Path(r"<PROJECTS>/<PROJECT>")
+ROOT = Path(_proj_mod().PROJ.as_posix())
 AUD = ROOT / "配音" / "E1_gptsovits"
 OUT = ROOT / "成片" / "E1" / "_subs"
 OUT.mkdir(parents=True, exist_ok=True)

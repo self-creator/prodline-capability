@@ -21,6 +21,21 @@
 模型：D:/soft/LatentSync/checkpoints/auxiliary/models/buffalo_l/{det_10g,w600k_r50}.onnx
 退出码：0 = 全部 PASS；2 = 存在 FAIL
 """
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import argparse
 import glob
 import json
@@ -30,9 +45,9 @@ import sys
 import cv2
 import numpy as np
 
-CHAR_DIR = r"<PROJECTS>/<PROJECT>/角色库"
-E1 = r"<PROJECTS>/<PROJECT>/成片/E1"
-ROOT = r"D:/soft/LatentSync/checkpoints/auxiliary"
+CHAR_DIR = _proj_mod().PROJ.as_posix() + r"/角色库"
+E1 = _proj_mod().PROJ.as_posix() + r"/成片/E1"
+ROOT = _proj_mod().LATENTSYNC_ROOT.as_posix() + r"/checkpoints/auxiliary"
 HERE = os.path.dirname(os.path.abspath(__file__))
 ANCHOR_F = os.path.join(HERE, "_identity_anchors.json")
 

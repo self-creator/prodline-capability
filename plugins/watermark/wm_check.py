@@ -1,11 +1,26 @@
 """生成右下角水印自查对照图：把每张图右下角裁出来，纵向拼成一张，一次看完。"""
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import subprocess
 import sys
 from pathlib import Path
 
-FF = r"D:\soft\MinimaxH3-ONNX\.h3-workbench\bin\ffmpeg.exe"
-FP = r"D:\soft\MinimaxH3-ONNX\.h3-workbench\bin\ffprobe.exe"
-BASE = Path(r"<PROJECTS>\<PROJECT>")
+FF = str(_proj_mod().H3_ROOT) + r"\.h3-workbench\bin\ffmpeg.exe"
+FP = str(_proj_mod().H3_ROOT) + r"\.h3-workbench\bin\ffprobe.exe"
+BASE = Path(str(_proj_mod().PROJ))
 TMP = BASE / "产线" / "_wmcheck"
 TMP.mkdir(parents=True, exist_ok=True)
 

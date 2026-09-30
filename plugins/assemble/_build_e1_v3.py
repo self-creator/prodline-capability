@@ -6,10 +6,25 @@
   2) 产出全量重出队列 -> 产线/e1_queue8_全量卡通重做.json（逐镜独立 seed）
 用法：python _build_e1_v3.py
 """
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import json
 from pathlib import Path
 
-PROJ = Path(r"<PROJECTS>/<PROJECT>")
+PROJ = Path(_proj_mod().PROJ.as_posix())
 OUT = PROJ / "成片" / "E1"
 PDIR = OUT / "prompt_v3"
 QFILE = PROJ / "产线" / "e1_queue8_全量卡通重做.json"

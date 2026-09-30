@@ -21,6 +21,21 @@
 """
 from __future__ import annotations
 
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
+
 import argparse
 import atexit
 import importlib.util
@@ -32,12 +47,43 @@ import sys
 import time
 from pathlib import Path
 
-PROJ = Path(r"<PROJECTS>\<PROJECT>")
+PROJ = Path(str(_proj_mod().PROJ))
 _HERE = Path(__file__).resolve().parent              # 本插件目录
 _PKG = _HERE.parent                                  # plugins/ 目录
 LINE = PROJ / "产线"
 RUNQ = _PKG / "queue-runner" / "run_queue.py"
 LOGP = LINE / "queue.log"
+def _cap_root() -> Path:
+    """定位 产线能力/ —— 兼容「产线/ 下的 runpy 垫片」这种跑法。
+
+    ⚠ 垫片的 __file__ 在 产线/ 下，向上找不到 产线能力/proj.py，故需第二条路径。
+    """
+    here = Path(__file__).resolve()
+    for p in here.parents:                          # 真身在 产线能力/ 下
+        if (p / "proj.py").exists():
+            return p
+    for p in here.parents:                          # 垫片：产线/x.py → 项目根/产线能力/
+        cand = p / "产线能力"
+        if (cand / "proj.py").exists():
+            return cand
+    raise RuntimeError("找不到 产线能力/proj.py —— 路径真相源缺失")
+
+
+_CAP = _cap_root()
+if str(_CAP) not in sys.path:
+    sys.path.insert(0, str(_CAP))
+from services.process import classify_lock, start_token  # noqa: E402
+
+
+def _lock_body(pid: int) -> str:
+    """锁内容 = pid + **出生指纹** + 人可读时间（第三行仅供人看）。
+
+    第二行必须是出生指纹：只有「号码 + 出生时刻」才能回答"是不是同一个进程"。
+    旧格式（第二行是人可读时间）会被 classify_lock 判 unknown → 保守不动（不抢跑）。
+    """
+    tok = start_token(pid)
+    return f"{pid}\n{tok if tok is not None else '-'}\n{time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+
 GPULOCK = LINE / ".gpu_lock"
 GUARDLOCK = LINE / ".guard_lock"
 KEEPLOCK = LINE / ".keeper_lock"
@@ -50,7 +96,7 @@ SCRIPT = "编剧/分集剧本/第01集_再吃一碗就旺了_完整剧本.md"
 # 副本存在的唯一理由：真身**既不在 git 仓库、也不在 backup.ps1 的备份范围**里
 # （2026-09-30 体检发现，此前"靠 backup.ps1 留存"的记录是错的）——
 # 而它是整条产线的**单点**，丢了自愈就彻底失效。副本随 git 走 = 唯一能异地恢复的凭据。
-BOOT_LIVE = Path(r"<CODE>\h3-service-boot\boot.py")
+BOOT_LIVE = Path(str(_proj_mod().CODE_ROOT) + r"\h3-service-boot\boot.py")
 BOOT_REPLICA = _HERE / "boot_launcher_replica.py"
 
 # 「假活」告警阈值（分钟）。run_queue 的进度行是**每 30 秒**一条，
@@ -121,7 +167,7 @@ def log_stall_minutes():
     return None
 
 
-def proc_start_token(pid: int):
+def _legacy_proc_start_token(pid: int):
     """取进程创建时间（Windows FILETIME 整数），用于识别"是不是同一个进程"。
 
     ⚠ 为什么需要它（2026-09-30 定位）：`_pid_alive(pid)` 只回答"这个号码有没有被占用"，
@@ -199,7 +245,7 @@ def lock_holder_is_same(path: Path) -> tuple[bool, str]:
     return False, f"pid={pid} 存活但出生时刻不符（PID 已被复用，锁是残留）"
 
 
-def _pid_alive_any(pid: int) -> bool:
+def _legacy_pid_alive_any(pid: int) -> bool:
     """本模块内的存活判定。run_queue 的同名函数在 main() 里才加载，
     锁的校验发生在 `--status` 之类不加载 run_queue 的路径上也可能被调用，故自备一份。
     ⚠ 不用 os.kill(pid, 0) —— Windows 上 Python 会把任意信号走 TerminateProcess。"""
@@ -225,10 +271,15 @@ def queue_alive_by_gpu_lock() -> tuple[bool, str]:
     """用 .gpu_lock（真相源）判断"是否真有队列在跑"。用于 keeper 锁身份存疑时的交叉验证。"""
     if not GPULOCK.exists():
         return False, ".gpu_lock 不存在"
-    pid, _ = read_lock(GPULOCK)
-    if pid and _pid_alive_any(pid):
-        return True, f".gpu_lock 持有者 pid={pid} 存活"
-    return False, f".gpu_lock 残留（pid={pid} 已不存活）"
+    pid, tok = read_lock(GPULOCK)
+    state, why = classify_lock(pid, tok)
+    if state == "same":
+        return True, f".gpu_lock {why}"
+    if state == "unknown":
+        # 「判不出身份」**不等于**「没有生产」—— 判据方向刻意保守：
+        # 宁可不重启（Keeper 每轮都会再看），也不能在不确定时抢跑。
+        return True, f".gpu_lock {why} → 按「可能有生产」保守处理"
+    return False, f".gpu_lock 残留（{why}）"
 
 
 def boot_launcher_sync() -> str:
@@ -282,14 +333,12 @@ def py_procs() -> list[str]:
 def clear_stale_locks(mod) -> None:
     """清理死进程留下的锁（活着的锁一律不动 —— 那是别的生产在跑）。"""
     if GPULOCK.exists():
-        try:
-            pid = int(GPULOCK.read_text(encoding="utf-8", errors="replace").split()[0])
-        except Exception:  # noqa: BLE001
-            pid = 0
-        if pid and mod._pid_alive(pid):
-            log(f"· .gpu_lock 持有者 pid={pid} **存活** → 不动（本机可能有别的队列在跑）")
+        pid, tok = read_lock(GPULOCK)
+        state, why = classify_lock(pid, tok)
+        if state in ("same", "unknown"):
+            log(f"· .gpu_lock {why} → 不动（判不出身份时保守不动）")
         else:
-            log(f"· 清理残留 .gpu_lock（pid={pid} 已不存活）")
+            log(f"· 清理残留 .gpu_lock（{why}）")
             GPULOCK.unlink(missing_ok=True)
     if GUARDLOCK.exists():
         try:

@@ -26,6 +26,21 @@ Ref2VA（锁角色形态）队列项扩展字段：
 
 from __future__ import annotations
 
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
+
 import argparse
 import atexit
 import json
@@ -51,8 +66,8 @@ for _s in (sys.stdout, sys.stderr):
         pass
 
 BASE = "http://127.0.0.1:7860"
-H3_ROOT = Path(r"D:\soft\MinimaxH3-ONNX")
-PROJ = Path(r"<PROJECTS>\<PROJECT>")
+H3_ROOT = Path(str(_proj_mod().H3_ROOT))
+PROJ = Path(str(_proj_mod().PROJ))
 _PKG = Path(__file__).resolve().parent.parent        # plugins/ 目录
 SHOT_PY = _PKG / "shot-h3" / "h3_shot.py"          # 搬迁后：走能力仓库，见 _PKG 定义
 OUT = PROJ / "成片" / "E1"
@@ -63,7 +78,7 @@ LOG = PROJ / "产线" / "queue.log"
 # 不合格 → **换 seed 重出**，最多 QC_MAX_ROUNDS 轮（与「防漂移终止条件」的轮次上限一致：
 # 2 轮后仍不合格就记录待办、继续下一段，绝不无限迭代）。
 # 质检环境与出片环境分离，避免动到 H3 的 venv；质检进程与出片串行执行（不并发抢 CPU）。
-QC_PY = Path(r"D:/soft/LatentSync/.venv/Scripts/python.exe")
+QC_PY = Path(_proj_mod().LATENTSYNC_ROOT.as_posix() + r"/.venv/Scripts/python.exe")
 QC_GATE = _PKG / "qc-gate" / "qc_gate.py"
 QC_MANIFEST = PROJ / "产线" / "shots_manifest.json"
 QC_MAX_ROUNDS = 2
@@ -211,6 +226,38 @@ GPU_LOCK = PROJ / "产线" / ".gpu_lock"
 GPU_LOCK_STALE = 24 * 3600          # PID 判定失效时的兜底（防 PID 复用导致永久阻塞）
 _gpu_hold = 0                        # 同进程可重入计数
 
+def _cap_root() -> Path:
+    """定位 产线能力/ —— 兼容「产线/ 下的 runpy 垫片」这种跑法。
+
+    ⚠ 垫片的 __file__ 在 产线/ 下，向上找不到 产线能力/proj.py，故需第二条路径。
+    """
+    here = Path(__file__).resolve()
+    for p in here.parents:                          # 真身在 产线能力/ 下
+        if (p / "proj.py").exists():
+            return p
+    for p in here.parents:                          # 垫片：产线/x.py → 项目根/产线能力/
+        cand = p / "产线能力"
+        if (cand / "proj.py").exists():
+            return cand
+    raise RuntimeError("找不到 产线能力/proj.py —— 路径真相源缺失")
+
+
+_CAP = _cap_root()
+if str(_CAP) not in sys.path:
+    sys.path.insert(0, str(_CAP))
+from services.process import classify_lock, start_token  # noqa: E402
+
+
+def _lock_body(pid: int) -> str:
+    """锁内容 = pid + **出生指纹** + 人可读时间（第三行仅供人看）。
+
+    第二行必须是出生指纹：只有「号码 + 出生时刻」才能回答"是不是同一个进程"。
+    旧格式（第二行是人可读时间）会被 classify_lock 判 unknown → 保守不动（不抢跑）。
+    """
+    tok = start_token(pid)
+    return f"{pid}\n{tok if tok is not None else '-'}\n{time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+
+
 
 def _pid_alive(pid: int) -> bool:
     """PID 是否存活。**不能用 os.kill(pid,0)** —— Windows 上 Python 会把
@@ -260,7 +307,7 @@ class GpuMutex:
         while True:
             try:
                 fd = os.open(GPU_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, f"{os.getpid()}\n{time.strftime('%Y-%m-%d %H:%M:%S')}\n".encode())
+                os.write(fd, _lock_body(os.getpid()).encode())
                 os.close(fd)
                 _gpu_hold = 1
                 if waited:
@@ -270,20 +317,28 @@ class GpuMutex:
                 return
             except FileExistsError:
                 pass
-            holder, age = 0, 0.0
+            holder, token, age = 0, None, None
             try:
                 txt = GPU_LOCK.read_text(encoding="utf-8", errors="replace").split()
                 holder = int(txt[0]) if txt else 0
+                token = txt[1] if len(txt) > 1 else None
                 age = time.time() - GPU_LOCK.stat().st_mtime
-            except Exception:
-                age = GPU_LOCK_STALE + 1     # 读不到 → 当残留处理
-            if not _pid_alive(holder) or age > GPU_LOCK_STALE:
-                log(f"· 清理残留 GPU 锁（pid={holder} 不存活或 age={age / 3600:.1f}h > 24h）")
+            except Exception:  # noqa: BLE001
+                pass                    # 读不到 → 判据落 unknown（**不抢**，见下）
+            if age is not None and age > GPU_LOCK_STALE:
+                state, why = "dead", f"锁龄 {age / 3600:.1f}h > 24h"
+            else:
+                state, why = classify_lock(holder, token)
+            if state in ("dead", "stale"):
+                log(f"· 清理残留 GPU 锁（{why}）")
                 try:
                     GPU_LOCK.unlink()
                 except OSError:
                     pass
                 continue
+            # same / unknown → 一律等待。
+            # ⚠ 原实现把"读不到"当成"残留"直接抢 —— 那是 fail-open：
+            #   「读不到」≠「没有持有者」，抢跑会让两个队列同时占卡。
             if not waited:
                 log(f"⏳ 另一队列正持有 GPU 出片锁（pid={holder}）→ 排队等待，不抢卡…")
                 waited = True

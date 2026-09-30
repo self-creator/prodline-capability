@@ -24,6 +24,21 @@ erase_text.py —— 擦除画面内 AI 幻觉乱码文字（替代「扫到乱�
   python erase_text.py --video in.mp4 --out out.mp4 --frames 28-54
   python erase_text.py --video in.mp4 --out out.mp4 --detect-only   # 只看检出情况
 """
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import argparse
 import json
 import os
@@ -35,7 +50,7 @@ import tempfile
 import cv2
 import numpy as np
 
-VSR = r"D:/soft/video-subtitle-remover"
+VSR = _proj_mod().SOFT.as_posix() + r"/video-subtitle-remover"
 DET_MODEL_DIR_SERVER = os.path.join(VSR, "backend", "models", "V5", "ch_det")
 DET_MODEL_DIR_FAST = os.path.join(VSR, "backend", "models", "V5", "ch_det_fast")
 LAMA_DIR = os.path.join(VSR, "backend", "models", "big-lama")
@@ -44,8 +59,8 @@ LAMA_PARTS = [os.path.join(LAMA_DIR, f"big-lama_{i}.pt") for i in range(1, 6)]
 
 # 候选 ffmpeg（本机实测：ffmpeg8-shared 启动即静默退出，不可用）
 FFMPEG_CANDS = [
-    r"D:/soft/ffmpeg/ffmpeg.exe",
-    r"D:/soft/MinimaxH3-ONNX/.h3-workbench/bin/ffmpeg.exe",
+    _proj_mod().SOFT.as_posix() + r"/ffmpeg/ffmpeg.exe",
+    _proj_mod().H3_ROOT.as_posix() + r"/.h3-workbench/bin/ffmpeg.exe",
 ]
 
 

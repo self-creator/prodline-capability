@@ -53,7 +53,7 @@ gate_seam.py —— 阶段 8a「拆段接缝一致性」（**同镜拆段之间*
       SKIP 段对因素材缺失无法检查（**显式记录，不静默跳过**）
 
 用法：
-    P="D:/soft/LatentSync/.venv/Scripts/python.exe"
+    P=_proj_mod().LATENTSYNC_ROOT.as_posix() + r"/.venv/Scripts/python.exe"
     "$P" gate_seam.py --ep 1
     "$P" gate_seam.py --ep 1 --types 产线/seam_types.json --strict
 
@@ -62,6 +62,21 @@ gate_seam.py —— 阶段 8a「拆段接缝一致性」（**同镜拆段之间*
 产物：<_seam>/E<ep>_seam.json + 控制台报告
 """
 from __future__ import annotations
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 
 import argparse
 import json
@@ -78,8 +93,8 @@ HERE = Path(__file__).resolve().parent
 PROJ = HERE.parents[2]
 
 FFMPEG_CAND = [
-    r"D:/soft/MinimaxH3-ONNX/.h3-workbench/bin/ffmpeg.exe",
-    r"D:/soft/ffmpeg/ffmpeg.exe",
+    _proj_mod().H3_ROOT.as_posix() + r"/.h3-workbench/bin/ffmpeg.exe",
+    _proj_mod().SOFT.as_posix() + r"/ffmpeg/ffmpeg.exe",
 ]
 SPEED = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
 

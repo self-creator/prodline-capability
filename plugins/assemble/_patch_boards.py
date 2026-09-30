@@ -11,10 +11,25 @@
   · `（场景NN待补）`  —— 分镜需要、但场景库**没有**基准图 → S1 会 FAIL，这是**真缺口**
      （第 2 集「队长家」、第 3 集「诊室」：新地点，出片前必须补基准图，否则无参考基准）
 """
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import pathlib
 import re
 
-P = pathlib.Path(r"<PROJECTS>/<PROJECT>/分镜/黄金三集分镜脚本.md")
+P = pathlib.Path(_proj_mod().PROJ.as_posix() + r"/分镜/黄金三集分镜脚本.md")
 
 MAP = {
     # 第 1 集

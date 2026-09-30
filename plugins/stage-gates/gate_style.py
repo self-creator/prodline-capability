@@ -27,7 +27,7 @@ E1 实测（2026-09-29）：全局图像统计量**无法分离**本项目"3D �
   "$P" gate_style.py --confirm 1-9b legacy_realistic
 
 用法：
-    P="D:/soft/LatentSync/.venv/Scripts/python.exe"
+    P=_proj_mod().LATENTSYNC_ROOT.as_posix() + r"/.venv/Scripts/python.exe"
     "$P" gate_style.py --ep 1
     "$P" gate_style.py --ep 1 --strict              # UNVERIFIED 也 rc=2（装配前建议开）
     "$P" gate_style.py --ep 1 --sheet               # 额外生成巡检拼图
@@ -52,6 +52,21 @@ E1 实测（2026-09-29）：全局图像统计量**无法分离**本项目"3D �
       未被覆盖的（T 引了但扫描没认出来 / 文件不存在）→ 计入 `UNCOVERED`，与漏扫同权 → 阻断。
   ⇒ 这样"受检对象"由装配真源决定，而不是由门禁的命名规则猜测。
 """
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import argparse
 import glob
 import hashlib

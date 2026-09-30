@@ -16,6 +16,21 @@ LatentSync 可行性实测：12GB 显存能否跑 1.6？我们的角色能否被
   python lipsync_probe.py T2 T3          # 只跑指定组
   python lipsync_probe.py --model 1.5    # 强制用 1.5（256）兜底
 """
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import argparse
 import os
 import subprocess
@@ -24,13 +39,13 @@ import threading
 import time
 from pathlib import Path
 
-LS = Path(r"D:\soft\LatentSync")
+LS = Path(str(_proj_mod().LATENTSYNC_ROOT))
 PY = LS / ".venv" / "Scripts" / "python.exe"
-FFMPEG = Path(r"D:\soft\ffmpeg\ffmpeg.exe")   # 注意：在 D:\soft\ffmpeg\ 根下，不在 bin/
-FFPROBE = Path(r"D:\soft\MinimaxH3-ONNX\.h3-workbench\bin\ffprobe.exe")
+FFMPEG = Path(str(_proj_mod().SOFT) + r"\ffmpeg\ffmpeg.exe")   # 注意：在 D:\soft\ffmpeg\ 根下，不在 bin/
+FFPROBE = Path(str(_proj_mod().H3_ROOT) + r"\.h3-workbench\bin\ffprobe.exe")
 NVSMI = "nvidia-smi"
 
-PRJ = Path(r"<PROJECTS>\<PROJECT>")
+PRJ = Path(str(_proj_mod().PROJ))
 REF = PRJ / "角色库" / "顾长守" / "参考图"
 SEG02 = PRJ / "配音" / "E1_gptsovits" / "seg_02.wav"
 OUT = PRJ / "成片" / "E1" / "_lipsync_probe"

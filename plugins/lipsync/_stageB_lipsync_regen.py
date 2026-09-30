@@ -18,18 +18,33 @@
 
 产出：成片/E1/_lipsync_probe/<镜>_口型_重出.mp4
 """
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-ROOT = Path(r"<PROJECTS>/<PROJECT>")
+ROOT = Path(_proj_mod().PROJ.as_posix())
 PROD = ROOT / "产线"
 E1 = ROOT / "成片/E1"
 PROBE = E1 / "_lipsync_probe"
 AUD = ROOT / "配音/E1_gptsovits"
-PY = Path(r"D:/soft/LatentSync/.venv/Scripts/python.exe")
-FF = r"D:/soft/ffmpeg/ffmpeg.exe"
+PY = Path(_proj_mod().LATENTSYNC_ROOT.as_posix() + r"/.venv/Scripts/python.exe")
+FF = _proj_mod().SOFT.as_posix() + r"/ffmpeg/ffmpeg.exe"
 LOG = PROD / "_stageB_lipsync_regen.log"
 
 JOBS = [

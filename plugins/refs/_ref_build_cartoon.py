@@ -8,19 +8,34 @@
 
 输出：角色库/顾长守/参考图/_卡通版_v045/<视角>.png
 """
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, r"D:/soft/LatentSync")
+sys.path.insert(0, _proj_mod().LATENTSYNC_ROOT.as_posix())
 
 from _ref_fix_v2 import CHARS, STYLE_POS, VIEW_HINT, run_one  # noqa: E402
 from _ref_faceblend import detect, face_mask, imread_u  # noqa: E402
 
 from PIL import Image  # noqa: E402
 
-REF = Path(r"<PROJECTS>/<PROJECT>/角色库/顾长守/参考图")
+REF = Path(_proj_mod().PROJ.as_posix() + r"/角色库/顾长守/参考图")
 TMP = REF / "_卡通版测试"
 OUT = REF / "_卡通版_v045"
 VIEWS = ["00-定妆照", "01-正面特写", "02-45度侧脸", "03-全身站姿", "04-情绪照"]

@@ -20,6 +20,21 @@ gate_lipsync.py —— 口型同步自动门禁（行业标准 LSE-C / LSE-D）
   python gate_lipsync.py --shots 1-2b,1-4A,1-6b,1-9b --dir 成片/E1 --json out.json
 退出码：0 = 全部 PASS；2 = 存在 FAIL（可直接接重出队列）
 """
+
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
 import argparse
 import glob
 import json
@@ -34,7 +49,7 @@ from pathlib import Path
 import numpy as np
 import cv2
 
-LATENTSYNC = r"D:/soft/LatentSync"
+LATENTSYNC = _proj_mod().LATENTSYNC_ROOT.as_posix()
 sys.path.insert(0, LATENTSYNC)
 
 # ---------- 门禁阈值（2026-09-29 实测校准） ----------
@@ -65,9 +80,9 @@ def _ffmpeg_ok(exe):
 
 def find_ffmpeg():
     cands = [
-        r"D:/soft/ffmpeg/ffmpeg.exe",  # 项目主用
-        r"D:/soft/MinimaxH3-ONNX/.h3-workbench/bin/ffmpeg.exe",  # 已验证可用
-        r"D:/soft/ffmpeg8-shared/bin/ffmpeg.exe",  # 本机实测不可用，留作兜底
+        _proj_mod().SOFT.as_posix() + r"/ffmpeg/ffmpeg.exe",  # 项目主用
+        _proj_mod().H3_ROOT.as_posix() + r"/.h3-workbench/bin/ffmpeg.exe",  # 已验证可用
+        _proj_mod().SOFT.as_posix() + r"/ffmpeg8-shared/bin/ffmpeg.exe",  # 本机实测不可用，留作兜底
     ]
     for c in cands:
         if os.path.exists(c) and _ffmpeg_ok(c):
@@ -108,7 +123,7 @@ def face_app():
 
         app = FaceAnalysis(
             allowed_modules=["detection"],
-            root=r"D:/soft/LatentSync/checkpoints/auxiliary",
+            root=_proj_mod().LATENTSYNC_ROOT.as_posix() + r"/checkpoints/auxiliary",
             providers=["CPUExecutionProvider"],  # 不抢 GPU（出片队列在跑）
         )
         app.prepare(ctx_id=-1, det_size=(640, 640))
@@ -281,13 +296,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--video", help="单个视频路径")
     ap.add_argument("--shots", help="逗号分隔镜头名，配合 --dir")
-    ap.add_argument("--dir", default=r"<PROJECTS>/<PROJECT>/成片/E1")
+    ap.add_argument("--dir", default=_proj_mod().PROJ.as_posix() + r"/成片/E1")
     ap.add_argument("--suffix", default="_红果规格.mp4")
     ap.add_argument("--json", help="结果写入 JSON")
     ap.add_argument("--device", default="cpu", help="cpu（默认，不抢出片 GPU）或 cuda")
     ap.add_argument("--vshift", type=int, default=15)
     ap.add_argument("--batch", type=int, default=20)
-    ap.add_argument("--work", default=r"D:/soft/LatentSync/_gate_tmp")
+    ap.add_argument("--work", default=_proj_mod().LATENTSYNC_ROOT.as_posix() + r"/_gate_tmp")
     a = ap.parse_args()
 
     targets = []
