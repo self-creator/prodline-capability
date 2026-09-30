@@ -1,32 +1,136 @@
 #!/usr/bin/env python3
-"""H3 出片服务引导器 —— 供 Windows 计划任务调用。
+"""H3 出片服务引导器 —— 供 Windows 计划任务调用。**通用件，不含任何项目内容。**
 
 为什么需要这一层（两个坑，都是实测踩出来的）：
-  ① schtasks /TR 的字符串会经 CRT 按 **ANSI 代码页（GBK）** 解析；本项目路径含中文
-     （<PROJECTS>\\<PROJECT>），从 UTF-8 的 shell 传进去必然乱码 → 任务起不来。
-     故把中文路径 / 中文队列名**全部固化在本文件内部**（UTF-8 源码，Python 默认按 UTF-8 读），
-     /TR 里只留纯 ASCII 的可执行文件与脚本路径。
+  ① schtasks /TR 的字符串会经 CRT 按 **ANSI 代码页（GBK）** 解析；项目路径若含中文，
+     从 UTF-8 的 shell 传进去必然乱码 → 任务起不来。
+     故把**非 ASCII 的内容全部留在文件/配置文件里**（UTF-8 源码与 UTF-8 配置，
+     Python 与 json 都按 UTF-8 读），/TR 里只留纯 ASCII 的可执行文件与脚本路径。
   ② 直接从 agent 工具链起服务时，即使加 DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP，
      进程仍随调用的进程树被整体回收（2026-09-30 08:19 实测只活 2m41s）。
      只有把进程挂到**计划任务**（宿主是 Task Scheduler 服务）才真正脱离。
      ⇒ 所以本文件必须由计划任务调用，别直接在 shell 里跑后指望它长期活着。
 
 用法：
-  boot.py                 # 全量启动：WebUI + 队列（用下面的默认队列）
+  boot.py                 # 全量启动：WebUI + 队列（用下面解析出的默认队列）
   boot.py --ensure        # 幂等自愈：队列活着就什么都不做，死了才恢复
-  其余参数原样透传给 产线/_restart_service.py（--status / --dry-run / --no-queue …）
+  其余参数原样透传给 <项目根>/产线/_restart_service.py（--status / --dry-run / --no-queue …）
+
+── 外部输入：项目根与默认参数（**本文件不含任何项目特有字面量**）──────────────
+本仓库是**通用产品**：它不知道自己住在哪个项目里，也不该知道。
+所以"项目根"与"默认启动参数"都由使用方显式给定：
+
+  项目根（按优先级）：
+    ① 环境变量 `PRODLINE_PROJECT`
+    ② 与本文件**同目录**的 `project.txt`（一行纯文本，UTF-8）
+    ③ 都没有 ⇒ **报错退出**（fail-closed）
+
+  默认启动参数：`<项目根>/产线/_project_data/boot.json` 的 `defaults`，形如
+    {"defaults": [["--queue", "…队列文件名…"], ["--script", "…剧本相对路径…"]]}
+  文件缺失或格式不对 ⇒ **报错退出**（不静默用空默认值 —— 那会让"队列根本没起"
+  看起来像"起了但队列为空"，正是本项目反复警惕的静默失败）。
+
+⚠ 为什么"缺就报错"而不是"给个空默认值继续跑"：
+  默认值一旦静默消失，第 5.5 关的「静帧声明」就失去剧本真值源，退化成
+  "检测到什么就声明什么" —— 后者是本项目明令禁止的伪声明。
+  **宁可不启动，也不带着一个看不出来的缺失启动。**
 """
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import sys
 import traceback
 from pathlib import Path
 
-LINE = Path(r"<PROJECTS>\<PROJECT>\产线")
-SERVICE = LINE / "_restart_service.py"
-ERRLOG = LINE / "_boot_error.log"
+_HERE = Path(__file__).resolve().parent
+_ENV_PROJECT = "PRODLINE_PROJECT"
+_ERRLOG = _HERE / "_boot_error.log"
+
+
+def _die(msg: str) -> "SystemExit":
+    """通用件的失败路径：**吵、且落到一个文件**（计划任务下 stderr 常常没人看）。
+
+    ⚠ 落文件只在 `__main__` 下做（= 计划任务的真实调用方式）：本文件同时也是
+      bootstrap 的**异地恢复凭据**，被别的工具 import 时不该往仓库里写日志
+      （那会凭空造出一个未跟踪文件，污染仓库状态）。
+    """
+    text = f"✗ boot.py 无法启动：{msg}"
+    if __name__ == "__main__":
+        try:
+            _ERRLOG.write_text(text + "\n", encoding="utf-8")
+        except OSError:
+            pass
+    return SystemExit(text)
+
+
+def resolve_project_root() -> Path:
+    """项目根 —— **显式优先于推断**；给不出就报错（见模块文档）。"""
+    env = (os.environ.get(_ENV_PROJECT) or "").strip()
+    if env:
+        p = Path(env).expanduser()
+        if not p.is_dir():
+            raise _die(f"{_ENV_PROJECT} 指向的路径不是目录：{p}")
+        return p
+    f = _HERE / "project.txt"
+    try:
+        raw = f.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise _die(
+            f"项目根未定（读不到 {f}：{exc}）。\n"
+            f"  任选其一：① 设环境变量 {_ENV_PROJECT}=<项目根>；"
+            f"② 往 {f} 写一行项目根的绝对路径（UTF-8）。"
+        ) from exc
+    first = (raw.splitlines() or [""])[0].strip()
+    if not first:
+        raise _die(f"{f} 是空的 —— 它应当只有一行：项目根的绝对路径。")
+    p = Path(first).expanduser()
+    if not p.is_dir():
+        raise _die(f"{f} 里写的路径不是目录：{p}")
+    return p
+
+
+def load_defaults(project: Path) -> list[tuple[str, str]]:
+    """读 `<项目根>/产线/_project_data/boot.json` 的 `defaults`。**读不到就报错。**"""
+    f = project / "产线" / "_project_data" / "boot.json"
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise _die(f"读不到默认参数文件 {f}（{exc}）") from exc
+    except ValueError as exc:
+        raise _die(f"默认参数文件不是合法 JSON：{f}（{exc}）") from exc
+    raw = (data or {}).get("defaults")
+    if not isinstance(raw, list) or not raw:
+        raise _die(f"{f} 里的 `defaults` 必须是非空数组，实际是 {type(raw).__name__}")
+    out: list[tuple[str, str]] = []
+    for i, item in enumerate(raw):
+        if (not isinstance(item, list) or len(item) != 2
+                or not all(isinstance(x, str) and x for x in item)):
+            raise _die(f"{f} 的 `defaults[{i}]` 必须是两个非空字符串的数组（参数名, 值）")
+        out.append((item[0], item[1]))
+    return out
+
+
+def merge_defaults(args: list[str], defaults: list[tuple[str, str]],
+                   no_queue: bool) -> list[str]:
+    """把默认参数**按参数名逐个补**进 `args`，返回新列表（**纯函数，便于自检**）。
+
+    ⚠ 为什么不是"整表追加"（2026-09-30 体检抓出的洞）：
+      原写法是「args 里没有 --queue/--no-queue/--status 才把 DEFAULTS 整表追加」，
+      于是只要调用方传了 `--queue`，`--script` 与 `--style-hint` 会**一起**被丢掉
+      —— **部分覆盖 = 静默丢默认值**。丢 `--script` 的后果尤其隐蔽（见模块文档）。
+      ⇒ 改成逐个补：谁没传就补谁，互不牵连。
+    ⚠ `--no-queue` / `--status` 出现时**不补** `--queue`（那是"这次别起队列"的意思）。
+    """
+    out = list(args)
+    for flag, value in defaults:
+        if flag == "--queue" and no_queue:
+            continue
+        if flag not in out:
+            out += [flag, value]
+    return out
+
 
 # 计划任务下 stdout 常退化成 GBK；本链路的日志含 ✓/⚠ 等非 GBK 字形 → 强制 UTF-8 防崩。
 for _s in (sys.stdout, sys.stderr):
@@ -35,39 +139,24 @@ for _s in (sys.stdout, sys.stderr):
     except Exception:  # noqa: BLE001
         pass
 
-# 默认启动参数（含中文，只能放这里，不能放进 schtasks /TR）
-DEFAULTS = [
-    "--queue", "e1_queue8_全量卡通重做.json",
-    "--script", "编剧/分集剧本/第01集_再吃一碗就旺了_完整剧本.md",
-    "--style-hint", "3D卡通",
-]
+PROJECT = resolve_project_root()
+LINE = PROJECT / "产线"
+SERVICE = LINE / "_restart_service.py"
+ERRLOG = _ERRLOG
 
 
 def main() -> int:
+    if not SERVICE.exists():
+        raise _die(f"找不到 {SERVICE} —— 项目根的解析结果可能是错的：{PROJECT}")
+
     spec = importlib.util.spec_from_file_location("restart_service", SERVICE)
     mod = importlib.util.module_from_spec(spec)
     sys.modules["restart_service"] = mod  # 供被导入模块内部自引用
     spec.loader.exec_module(mod)
 
     args = list(sys.argv[1:])
-    # 默认参数要**与调用方参数合并**，不能二选一 ——
-    # 计划任务传的是 `--ensure`，早期写成 `argv[1:] or DEFAULTS` 会让默认队列被整体丢掉，
-    # 结果 08:50 那次自愈空转成"未指定 --queue"（只见 WebUI 就绪，队列根本没起）。
-    #
-    # ⚠ 第二轮修正（2026-09-30 体检）：**整表判断仍有洞**。
-    #   原写法是「args 里没有 --queue/--no-queue/--status 才把 DEFAULTS 整表追加」，
-    #   于是只要调用方传了 `--queue`，`--script` 与 `--style-hint` 会**一起**被丢掉
-    #   —— 部分覆盖 = 静默丢默认值。丢 `--script` 的后果尤其隐蔽：
-    #   第 5.5 关的「静帧声明」失去剧本真值源，退化成"检测到什么就声明什么"，
-    #   而后者正是本项目明令禁止的伪声明（见产线通用规律 ③）。
-    #   ⇒ 改成**按参数名逐个补**：谁没传就补谁，互不牵连。
     no_queue = any(a in args for a in ("--no-queue", "--status"))
-    for i in range(0, len(DEFAULTS), 2):
-        flag = DEFAULTS[i]
-        if flag == "--queue" and no_queue:
-            continue
-        if flag not in args:
-            args += [flag, DEFAULTS[i + 1]]
+    args = merge_defaults(args, load_defaults(PROJECT), no_queue)
     sys.argv = ["_restart_service.py"] + args
 
     # 「正常路径不留痕」是本项目已经踩过两次的坑（08:42 队列死因进了 DEVNULL；

@@ -491,18 +491,34 @@ kind = "script"
 layer = "bundled"
 priority = "required"
 path = "{CODE}/h3-service-boot/boot.py"
-size = "4.7 KB"
+size = "8.4 KB"
 license = "本项目自有"
 why = """
 **产线生命线的唯一入口**，且它**不在任何 git 仓库、也不在工作区备份范围**。
 ⇒ 项目内留了字节级相同副本 plugins/infra-ops/boot_launcher_replica.py（随 git 走 = 唯一异地恢复凭据）。
-⚠ 必须放在**纯 ASCII 路径**下：schtasks /TR 按 GBK 解析 argv，中文路径必乱码。
+⚠ 必须放在**纯 ASCII 路径**下：schtasks /TR 按 GBK 解析 argv，中文路径必乱码
+   （所以"非 ASCII 的内容"只能待在**文件里**，不能过 /TR）。
+
+⭐ 2026-10-01 通用化：它**不再含任何项目特有字面量**（原来把项目根与
+   「队列名 / 剧本相对路径 / 画风」写死在文件里 —— 既是内容耦合，也是一条
+   每晚都会被推到远端的**外泄面**）。现在两个外部输入都是**显式**的：
+     · 项目根：环境变量 `PRODLINE_PROJECT` → 同目录 `project.txt`（一行，UTF-8）→ **报错**
+     · 默认参数：`<项目根>/产线/_project_data/boot.json` 的 `defaults` → **缺就报错**
+   两处都 **fail-closed**：宁可吵着不启动，也不带着一个看不出来的缺失启动
+   （丢 `--script` 会让「静帧声明」失去剧本真值源 → 退化成伪声明）。
 """
 install = """
-把 plugins/infra-ops/boot_launcher_replica.py 复制到 {CODE}/h3-service-boot/boot.py。
+1) 把 plugins/infra-ops/boot_launcher_replica.py 复制到 {CODE}/h3-service-boot/boot.py。
+   ⚠ 目标目录必须**纯 ASCII**。
+2) 在**同一目录**写 `project.txt`：一行，内容是项目根的绝对路径（UTF-8）。
+   例：`printf '<项目根>\\n' > {CODE}/h3-service-boot/project.txt`
+   （或改为给计划任务设环境变量 PRODLINE_PROJECT；两者都没有 ⇒ 引导器拒绝启动）
+3) 在项目侧建 `<项目根>/产线/_project_data/boot.json`，形如
+   {"defaults": [["--queue", "<队列文件名>"], ["--script", "<剧本相对路径>"], ["--style-hint", "<画风>"]]}
 改完真身必须同步副本（cp 覆盖），否则 infra-status 体检会报漂移。
 """
 verify = ["path:{CODE}/h3-service-boot/boot.py",
+          "path:{CODE}/h3-service-boot/project.txt",
           "path:{CAPABILITY}/plugins/infra-ops/boot_launcher_replica.py"]
 patches = ["boot-launcher-replica"]
 

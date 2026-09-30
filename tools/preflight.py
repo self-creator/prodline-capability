@@ -395,10 +395,22 @@ def _line_hits(line: str, tiers: dict, terms_c: list) -> list[tuple[str, str]]:
     return hits
 
 
+def _exempt_idx(rel: str, tok: str, allow: list[dict]) -> int:
+    """返回**命中的例外条目下标**，没命中返回 -1。**逐串逐文件**绑定。
+
+    ⚠ 返回下标而不是布尔（第十轮）：只有知道"是哪一条"才谈得上判**孤儿**
+    —— 一条从未命中的例外，等于给某个串开了一张**不会被收回的免罪符**。
+    """
+    d = _digest(_norm_tok(tok))
+    for i, e in enumerate(allow):
+        if e["path"] == rel and e["needle_md5"] == d:
+            return i
+    return -1
+
+
 def _exempt(rel: str, tok: str, allow: list[dict]) -> bool:
-    """该命中是否被声明例外覆盖。**逐串逐文件**绑定（见 leak_allowlist.json 的 `_rule`）。"""
-    return any(e["path"] == rel and e["needle_md5"] == _digest(_norm_tok(tok))
-               for e in allow)
+    """该命中是否被声明例外覆盖（自检与外部调用的布尔视角）。"""
+    return _exempt_idx(rel, tok, allow) >= 0
 
 
 def _a3_hits(line: str, tiers: dict) -> list[str]:
@@ -428,11 +440,17 @@ def _sources(rep: Report) -> list[tuple[str, str]] | None:
     return out
 
 
-def _scan(rep: Report) -> tuple[int, int, list[str], list[str], int]:
-    """返回 `(硬命中数, 例外命中数, 硬命中明细, 披露项明细, 受检文件数)`。"""
+def _scan(rep: Report) -> tuple[int, int, list[str], list[str], int,
+                                list[dict] | None]:
+    """返回 `(硬命中数, 例外命中数, 硬命中明细, 披露项明细, 受检文件数, 孤儿例外)`。
+
+    ⚠ 最后一项可能是 `None` —— 含义是"**没能扫描，所以孤儿无从判定**"，
+      与"扫描过、没有孤儿"（`[]`）**必须分开**：前者若返回 `[]`，
+      结果就是"没扫也被读成干净"，正是本项目反复栽的静默失败。
+    """
     srcs = _sources(rep)
     if srcs is None:
-        return 0, 0, [], [], 0
+        return 0, 0, [], [], 0, None
 
     tiers, st_a = _project_terms()
     terms_c, st_c = _load_terms(rep)
@@ -455,21 +473,30 @@ def _scan(rep: Report) -> tuple[int, int, list[str], list[str], int]:
         rep.note(f"P4-C 间接标识：词表 {len(terms_c)} 条（项目侧）")
 
     allow_hits = 0
+    used: set[int] = set()
     hard: list[str] = []
     soft: list[str] = []
     for rel, text in srcs:
         for i, line in enumerate(text.splitlines(), 1):
             hits = _line_hits(line, tiers, terms_c)
             for tier, tok in hits:
-                if _exempt(rel, tok, allow):
+                j = _exempt_idx(rel, tok, allow)
+                if j >= 0:
                     allow_hits += 1
+                    used.add(j)
                     continue
                 hard.append(f"{rel}:{i}: [{tier}] {tok}  ←  {line.strip()[:90]}")
             # A3 只在**未被硬命中**的行上披露，避免同一行刷两遍
             if not hits:
                 for t in _a3_hits(line, tiers):
                     soft.append(f"{rel}:{i}: [A3] {t}")
-    return len(hard), allow_hits, hard, soft, len(srcs)
+    # ⭐ **孤儿例外**：一条从未命中的例外 = 给某个串开了一张不会被收回的免罪符。
+    #   场景很具体：某个文件里的本机路径被清掉后，例外却留着 —— 将来同一串
+    #   一旦**回归**（有人又把路径写回去），它会被**静默豁免**，而豁免正是
+    #   "声明例外"最危险的一面（藏起来的例外等于没有例外）。
+    #   ⇒ 逐条判"本次到底用上没用上"，没用上的全数列出。
+    orphans = [dict(e, _idx=i) for i, e in enumerate(allow) if i not in used]
+    return len(hard), allow_hits, hard, soft, len(srcs), orphans
 
 
 def _remote_slug() -> str:
@@ -719,6 +746,40 @@ def cmd_selftest() -> int:
            not _exempt("tools/other.py", "任意串", allow))
         ck("反向自检 ⑤：**换个串**同一文件不再豁免（例外不整文件放行）",
            not _exempt(e["path"], "另一个串", allow))
+
+    # ---- 4b) **孤儿例外**（第十轮新增）----
+    # ⭐ 由来：例外清单只存**摘要** ⇒ 一条过期例外**内容未知、且不会被收回**。
+    #   失效场景很现实：某文件里的本机路径被清掉后例外留着，将来同一串**回归**时
+    #   会被**静默豁免** —— 而豁免正是"声明例外"最危险的一面。
+    _res_o = _scan(Report())
+    _n_used, _orph = _res_o[1], _res_o[5]
+    ck("反向自检 ⑥：孤儿判定**跑得起来**（真扫一遍，结论不是恒 None）",
+       _orph is not None, str(_orph))
+    if _orph is not None and allow:
+        # **划分性质**：每条例外要么"用上"、要么"孤儿" —— 不许有第三种下落。
+        #   "静默消失"的例外比孤儿更糟：它连报都不报。
+        ck("反向自检 ⑦：例外集合**恰好被划分为「用上 ∪ 孤儿」**（没有静默消失的条目）",
+           _n_used + len(_orph) == len(allow),
+           f"用上 {_n_used} + 孤儿 {len(_orph)} vs 例外总数 {len(allow)}")
+    _real_loader, _real_files = _load_allowlist, _tracked_files
+    try:
+        # 反向自检的**反向**：造一条**必然命中不了**的例外，必须被判成孤儿
+        # （否则"孤儿检测"可能是个恒空的摆设）。
+        globals()["_load_allowlist"] = lambda rep: [
+            {"path": "tools/__never_exists__.py", "needle_md5": "0" * 32,
+             "why": "演练：必然命中不了"}]
+        _o_b = _scan(Report())[5]
+        ck("反向自检 ⑧：**必然命中不了**的例外被判为孤儿（检测不是恒空）",
+           _o_b is not None and len(_o_b) == 1, str(_o_b))
+        # ⭐ 关键区分：「**没扫成**」必须与「扫过、没有孤儿」不同。
+        #   若把前者也返回 `[]`，"没扫"就被读成"干净" —— 本项目反复栽的那个静默失败。
+        globals()["_tracked_files"] = lambda: None
+        _o_c = _scan(Report())[5]
+        ck("反向自检 ⑨：**没扫成**时孤儿判定是 `None`，不是 `[]`"
+           "（否则「没扫」会被读成「干净」）", _o_c is None, str(_o_c))
+    finally:
+        globals()["_load_allowlist"] = _real_loader
+        globals()["_tracked_files"] = _real_files
     # ---- 5) 清单不得自指：例外清单**自己不能成为泄漏源** ----
     # ⚠ 判据里**不得写任何项目字面量**。上一版把剧名硬写在这条断言里，等于"守卫自己携带特征"，
     #   被 `tools/_test_decouple_paths.py`（扫**全部**入库文件）正确抓到 —— 那是守卫按设计工作，
@@ -911,16 +972,34 @@ def main(argv: list[str] | None = None) -> int:
             _run_script(rel, rep, f"P3 内容解耦（{Path(rel).name}）")
 
     # ---- P4 内容泄漏扫描 ----
-    n_hit, n_allow, hits, soft, n_scanned = _scan(rep)
+    n_hit, n_allow, hits, soft, n_scanned, orphans = _scan(rep)
     if n_hit:
         _cap = 60
         rep.fail(f"P4 内容泄漏：**{n_hit} 处**命中（会被推上远端）\n"
                  + "\n".join(hits[:_cap])
                  + (f"\n…另 {n_hit - _cap} 处（清单上限 {_cap}，先清掉这些再跑）"
                     if n_hit > _cap else ""))
+    elif orphans is None:
+        # 没扫成 ⇒ **不许**说"0 处命中"（那是把"没扫"说成"干净"）。
+        rep.note("P4 内容泄漏：**未扫描**（没有受检对象）—— 这不是「0 处命中」")
     else:
         rep.note(f"P4 内容泄漏：A1/A2/C **0 处命中**（声明例外 {n_allow} 处，"
                  f"A3 路径耦合披露 {len(soft)} 处）")
+
+    # ⭐ **孤儿例外 = 拒推**（第十轮新增）。为什么与上面分开、且是硬失败：
+    #   例外清单只存**摘要**，所以一条过期例外我们**不知道它免的是哪个串** ——
+    #   它是一张"内容未知、且不会被收回"的免罪符。而失效的场景很现实：
+    #   某个文件里的本机路径被清掉后例外却留着，将来同一串**回归**时会被**静默豁免**。
+    #   判定是**确定的**（用没用上，扫描过程自己知道），不是判不定，故不适用"判不定不报 FAIL"。
+    #   ⇒ 硬失败，处置只有一行：删掉那条过期条目。
+    if orphans:
+        rep.fail("P4 声明例外：**%d 条在本次扫描里一次都没命中（孤儿）** ⇒ 拒推。\n"
+                 "含义：那些例外对应的串已经不在仓库里了，但免罪符还挂着 ——\n"
+                 "将来同一串一旦回归，它会被**静默豁免**（而例外清单只存摘要，\n"
+                 "届时没人知道它免的到底是什么）。处置：从例外清单里删掉这些条目。\n"
+                 % len(orphans)
+                 + "\n".join(f"   · [{o['_idx']}] {o['path']}　md5:{o['needle_md5'][:8]}"
+                             f"　—　{o['why'][:80]}" for o in orphans))
 
     # A3（已登记的路径耦合技术债）**每次全量披露**，但不阻断 ——
     # 阻断它等于用"每晚零备份"去换一个已经入账的债，净负收益。
