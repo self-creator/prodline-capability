@@ -115,12 +115,10 @@ _BIN_EXT = {".png", ".jpg", ".jpeg", ".mp4", ".wav", ".mp3", ".pyc", ".zip",
             ".7z", ".ico", ".woff", ".woff2", ".ttf", ".ttc", ".pyo"}
 
 # 已知并**刻意保留**的命中：必须写明理由，且**照样打印出来**（不允许静默豁免）。
-_ALLOW: dict[str, str] = {
-    "plugins/infra-ops/boot_launcher_replica.py":
-        "launcher 单点的**字节级副本**（唯一异地恢复凭据）—— 必须与真身逐字节相同才有"
-        "恢复价值，而真身刻意把中文路径固化在内（任务计划 /TR 只吃 ASCII）。"
-        "真身自身的去耦属**独立课题、待用户拍板**，见 STOPLINE.md。",
-}
+# ⚠ 2026-10-01：原本这里挂着 launcher 副本的豁免；该文件**已通用化**
+#   （项目根走 project.txt/环境变量、默认参数走项目侧 boot.json），不再携带任何特征
+#   ⇒ 豁免被删掉。留着的代价不是"多一条注释"，而是**将来同一特征回归时被静默放过**。
+_ALLOW: dict[str, str] = {}
 
 
 def _repo_files() -> list[Path]:
@@ -138,8 +136,12 @@ def _repo_files() -> list[Path]:
     return [CAP / ln for ln in (r.stdout or "").splitlines() if ln.strip()]
 
 
-def t2_hygiene() -> None:
-    print("\nT2 仓库不得携带本机/项目特征（覆盖**全部**入库文件，含未跟踪）")
+def _scan_repo(allow: dict[str, str]) -> tuple[list, list[str], list[str]]:
+    """扫全部入库文件。返回 `(文件清单, 未豁免命中, 已被豁免的命中)`。
+
+    ⚠ 抽成函数是为了让"豁免用没用上"这条判据**能被反向自检**（见下）——
+      判据本身没被验证过，就等于没有。
+    """
     files = _repo_files()
     hits: list[str] = []
     allowed: list[str] = []
@@ -157,12 +159,28 @@ def t2_hygiene() -> None:
                 ln = text[: m.start()].count("\n") + 1
                 frag = text.splitlines()[ln - 1].strip()[:100]
                 row = f"{rel}:{ln} [{label}] {frag}"
-                (allowed if rel in _ALLOW else hits).append(row)
+                (allowed if rel in allow else hits).append(row)
+    return files, hits, allowed
+
+
+def _stale_allow(allow: dict[str, str], allowed: list[str]) -> list[str]:
+    """**没被用上**的豁免项。豁免按文件粒度生效，故只看路径。"""
+    used = {row.split(":", 1)[0] for row in allowed}
+    return [rel for rel in allow if rel not in used]
+
+
+def t2_hygiene() -> None:
+    print("\nT2 仓库不得携带本机/项目特征（覆盖**全部**入库文件，含未跟踪）")
+    files, hits, allowed = _scan_repo(_ALLOW)
 
     ck(f"入库的 {len(files)} 个文件里没有本机/项目特征", not hits,
        "\n      ".join(hits[:12]))
 
-    # 豁免项**必须可见**，并且必须仍然存在（防止豁免悄悄过期变成"永久免检"）
+    # 豁免项**必须可见**，并且必须**仍然用得上**。
+    # ⚠ 2026-10-01 收紧：旧版只判"文件还存在"—— 那个判据太弱，抓不到真正的过期形态：
+    #   文件在、但**它已经不携带那个特征了**，豁免就成了**一张用不上的免罪符**。
+    #   后果很具体：将来同一特征**回归**（有人又把本机路径写回去），它会被**静默豁免**。
+    #   ⇒ 判据改成"这条豁免本次**到底用没用上**"。
     if _ALLOW:
         print(f"  · 已豁免 {len(_ALLOW)} 项（可见、非静默）：")
         for rel, why in _ALLOW.items():
@@ -171,7 +189,21 @@ def t2_hygiene() -> None:
             for row in allowed:
                 print(f"      命中：{row}")
         gone = [rel for rel in _ALLOW if not (CAP / rel).exists()]
-        ck("豁免清单没有过期项（文件仍存在）", not gone, str(gone))
+        ck("豁免清单没有**指向已删文件**的项", not gone, str(gone))
+        ck("豁免清单没有**没被用上**的项（过期豁免 = 一张用不上的免罪符："
+           "将来同一特征回归会被静默放过）",
+           not _stale_allow(_ALLOW, allowed), str(_stale_allow(_ALLOW, allowed)))
+    else:
+        print("  · 豁免清单为空（没有任何例外）")
+
+    # ⭐ 反向自检：证明"过期豁免"这条判据**真的会响**。
+    #   没有它，上面那条在 `_ALLOW` 为空时**一次都没被执行过** ——
+    #   那就成了本项目反复警惕的「检查项本身没人检查」。
+    _bogus = {"tools/__never_exists__.py": "演练：必然用不上"}
+    _files_b, _hits_b, _allowed_b = _scan_repo(_bogus)
+    ck("反向自检：**必然用不上**的豁免被判为过期（判据不是恒空）",
+       _stale_allow(_bogus, _allowed_b) == ["tools/__never_exists__.py"],
+       str(_stale_allow(_bogus, _allowed_b)))
 
 
 def main() -> int:
