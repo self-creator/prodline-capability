@@ -13,7 +13,15 @@
 
 ── 解析顺序（显式优先于推断）────────────────────────────────────
   1) 环境变量 `PRODLINE_PROJECT`（项目根）/ `PRODLINE_SOFT`（软件根）
-  2) 从本文件位置推断：本文件就在 `<项目根>/产线能力/proj.py`
+  2) 本仓库根的 `project.txt` —— 一行项目根路径，**使用方配置，不进 git**
+  3) 兼容旧布局：本文件恰好在 `<项目根>/产线能力/proj.py`（判据见下）
+  4) 都不成立 → **报错**
+
+⭐ 2026-10-01：本仓库从 `<项目根>/产线能力/` 迁到 `<CODE>/prodline-capability/`。
+   从此它**是通用产品，不假设自己住在项目里** —— 项目根必须由使用方显式给定
+   （环境变量或 `project.txt`）。第 3 条只为兼容旧布局保留，且**带判据**：
+   上一级里真的存在 `产线/` 才算数。**不无条件取上一级** —— 那样迁移后会静默返回
+   `<CODE>`（看着合理、实际全错），这类"假绿"正是本项目反复踩的坑。
 
 ── 与 services/paths.py 的分工（**避免再造一套真相源**）────────
     proj.py            = 底层：纯函数、零依赖、任何脚本都能 import 它
@@ -35,11 +43,42 @@ _ENV_SOFT = "PRODLINE_SOFT"
 
 
 def project_root() -> Path:
-    """项目根。env 优先；否则按本文件位置推断（本文件就在 `产线能力/` 里）。"""
+    """项目根 —— 本仓库是**通用产品**，不假设自己住在项目里。
+
+    解析顺序（显式优先于推断）：
+      1) 环境变量 `PRODLINE_PROJECT`
+      2) 本仓库根 `project.txt`（一行纯文本；使用方配置，不进 git）
+      3) 兼容旧布局：`<项目根>/产线能力/proj.py`
+         —— **带判据**：上一级里真的有 `产线/` 才算
+      4) 都不成立 → **报错**，不返回错路径
+
+    ⚠ 第 4 条是**故意 fail-closed** 的。迁移后若仍无条件 `return CAPABILITY_ROOT.parent`，
+    会静默返回 `<CODE>` —— 一个看着合理、实则完全错误的路径，
+    之后所有 `PROJ / "成片"` 全部指向空目录，而且**不报任何错**。
+    """
     env = os.environ.get(_ENV_PROJECT)
     if env:
         return Path(env).expanduser().resolve()
-    return CAPABILITY_ROOT.parent
+
+    cfg = CAPABILITY_ROOT / "project.txt"
+    if cfg.is_file():
+        raw = cfg.read_text(encoding="utf-8").strip()
+        if raw and not raw.startswith("#"):
+            p = Path(raw).expanduser()
+            if not p.is_dir():
+                raise RuntimeError(f"{cfg} 指向的目录不存在：{p}")
+            return p.resolve()
+
+    guess = CAPABILITY_ROOT.parent
+    if (guess / "产线").is_dir():          # 旧布局判据（`产线/` 是项目特有目录）
+        return guess
+
+    raise RuntimeError(
+        "项目根未定 —— 本仓库是通用产品，不知道自己服务于哪个项目。\n"
+        "  任选其一：\n"
+        "    · 设环境变量 PRODLINE_PROJECT=<项目根>\n"
+        f"    · 或把项目根路径写进 {cfg}（一行，纯文本）"
+    )
 
 
 def soft_root() -> Path:

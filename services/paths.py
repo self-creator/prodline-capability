@@ -8,10 +8,18 @@
 
 解析顺序（**显式优先于推断**）：
    1) 环境变量 `PRODLINE_PROJECT`
-   2) `cordis.toml` 的 `[paths] project_root`
-   3) 推断：本仓库是 `<项目根>/产线能力/` → 项目根 = 仓库根的上一级
+   2) `cordis.toml` 的 `[paths] project_root`（显式传入的 config）
+   3) 本仓库根 `project.txt`（一行纯文本；使用方配置，不进 git）
+   4) 推断：本仓库是 `<项目根>/产线能力/` → 项目根 = 仓库根的上一级
+      —— **带判据**（上一级里真有 `产线/` 才算）
 
-第 3 条只是**默认值**。若把 `产线能力/` 单独拎到别处，前两条任一即可，无需改代码。
+第 4 条只是**兼容旧布局的默认值**。本仓库 2026-10-01 迁到
+`<CODE>/prodline-capability/` 后，正常路径是第 1 或第 3 条。
+
+⚠ 与 `proj.py` 的分工（**避免再造一套真相源**）：两者对
+   env / project.txt / 推断 三层的判定必须**逐条一致**，
+   由 `tools/selftest_kernel.py` 的 t14 断言钉住。
+   差别只在于本服务多一个"config 显式传入"的最高优先级（那是服务层的事）。
 """
 from __future__ import annotations
 
@@ -27,8 +35,20 @@ def _detect_project_root(explicit: str | None) -> Path:
     env = os.environ.get("PRODLINE_PROJECT")
     if env:
         return Path(env).expanduser().resolve()
+    cfg = CAPABILITY_ROOT / "project.txt"
+    if cfg.is_file():
+        raw = cfg.read_text(encoding="utf-8").strip()
+        if raw and not raw.startswith("#"):
+            p = Path(raw).expanduser()
+            if p.is_dir():
+                return p.resolve()
     guess = CAPABILITY_ROOT.parent
-    # 只做"看起来像不像"的弱校验：是就报，不是也不拦（照实说出来即可）
+    # 旧布局判据：上一级里真有 `产线/` 才算项目根（否则那是 code/ 之类的目录）
+    if (guess / "产线").is_dir():
+        return guess
+    # 判不出来 **也不返回一个"看着对"的错路径去骗上层**：
+    # 这里返回 guess 是为了让 doctor 能跑起来把它报出来（doctor 本身要能诊断这件事，
+    # 所以不能在这里 raise）；真正的"报清楚"由 probe() 与 proj.py 各自完成。
     return guess
 
 
@@ -39,7 +59,12 @@ class Paths:
         config = config or {}
         self.capability_root = CAPABILITY_ROOT
         self.project_root = project_root
-        self.assumed = not (config.get("project_root") or os.environ.get("PRODLINE_PROJECT"))
+        # "推断值"= 没人显式告诉过我们项目根在哪（env / config / project.txt 三者皆无）
+        self.assumed = not (
+            config.get("project_root")
+            or os.environ.get("PRODLINE_PROJECT")
+            or (CAPABILITY_ROOT / "project.txt").is_file()
+        )
 
         # ---- 项目目录 ----
         self.workspace = self.project_root / "产线"        # 运行态工作区（队列/日志/锁/状态）

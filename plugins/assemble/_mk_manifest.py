@@ -21,7 +21,25 @@ import re
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PROJ = HERE.parents[2]
+
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+# --- 注入结束 ---
+# ⚠ 2026-10-01 修：原来是 `PROJ = HERE.parents[2]` —— 一条**硬位置假设**
+#   （plugins/assemble/ 往上两级 = 仓库根 = 项目根）。能力仓库迁到
+#   <CODE>\prodline-capability\ 后，parents[2] 变成 <CODE>，
+#   **静默指错且不报错**。改用 proj.py（位置无关）。
+PROJ = Path(_proj_mod().PROJ.as_posix())
 
 # 角色 → 类型。人类走 ArcFace 人脸嵌入；拟人小兽 ArcFace 无效，走 DINOv2 图像嵌入。
 HUMAN = {"顾长守", "钱总", "顾北", "顾小满"}
