@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import re
 import subprocess
 import sys
@@ -63,9 +64,26 @@ _NAME_CONV = re.compile(r"^(?:_test_.+|selftest_.+)\.py$")
 #   发现面自检只覆盖"套件为空 / 关键判据缺席"，**证明不了"新增判据必然被发现"** ——
 #   一个没写声明、名字也不合约定的新判据，会**静默缺席**，而漏跑一个判据的输出
 #   与"全部通过"逐字相同。
-#   ⚠ 边界（如实）：只管 `tools/` 顶层。`plugins/` 下八十余个实现脚本（索引/库/门禁本体）
-#     逐个声明不现实，那里仍只**披露计数**。这是覆盖面与可维护性的取舍，不是"已完备"。
+#   ⚠ 边界（如实）：只管 `tools/` 顶层。
 _ENFORCE_TOP = ("tools",)
+
+# ⭐⭐ **判据形状**的文件名 —— 即使在 `plugins/` 深处，也**必须表态**。
+#   由来（第八轮复检 · 混元#3 / DeepSeek#5，两家）：上面那条只管 `tools/` 顶层，
+#   `plugins/` 下只"披露计数" ⇒ 新加一个 `gate_*/check_*/audit_*/verify_*/guard_*`
+#   形状的判据、却既没声明也没进套件时，它会**静默缺席**
+#   —— 而漏跑一个判据的输出与"全部通过"逐字相同。
+#   ⚠ 为什么不给那二十余个门禁本体**逐个加** `# not-a-test:` 注释：
+#     它们是**产线门禁本体**，改源码会动到门禁指纹与派生新鲜度 ——
+#     那属于**停线窗口**的事，不该夹在一次推送里做（本项目反复警惕"顺手改生产件"）。
+#   ⇒ **零改动**方案：一份清单 `tools/test_manifest.json`，逐条登记
+#     "为什么这个判据形状的文件不在回归套件里"（理由不得为空）。
+#     · 判据形状、未进套件、又没登记 ⇒ **拒判**（rc=3）
+#     · 登记了但理由是空的 ⇒ **拒判**（空理由 = 静默豁免）
+#     · 条目指向不存在的文件 ⇒ **拒判**（清单漂了）
+_JUDGE_SHAPE = re.compile(
+    r"(?:^_test_|^selftest_|_test\.py$|^gate_|_gate\.py$|^check_|_check\.py$"
+    r"|^audit|_audit\.py$|^verify|_verify\.py$|^guard|_guard\.py$)", re.I)
+MANIFEST_REL = "tools/test_manifest.json"
 
 # 上线路径上的判据**必须**真的在跑：它们缺席要**响**，不能静默从套件里消失。
 # （这是"下限"不是"定义"——新增判据靠发现，不靠往这里加行。）
@@ -151,6 +169,46 @@ def discover(base: Path | None = None) -> tuple[list[Judge], list[str], list[str
                 (undeclared if (len(parts) == 2 and parts[0] in _ENFORCE_TOP)
                  else others).append(rel)
     return judges, undeclared, empty_reason, others
+
+
+def judge_shape_gaps(base: Path | None = None
+                     ) -> tuple[list[str], list[str], list[str]]:
+    """判据形状、但**没进套件**的脚本 → `(未登记, 理由为空, 清单孤儿)`。
+
+    三类都按**错误**处理（rc=3），不是披露 —— 前两类是"有人没表态"，
+    第三类是"清单指着不存在的文件"（清单已漂移，与没有清单等价）。
+    """
+    root = base or ROOT
+    in_suite = {j.rel for j in discover(root)[0]}
+    entries: dict[str, str] = {}
+    try:
+        raw = json.loads((root / MANIFEST_REL).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = None
+    if isinstance(raw, list):
+        for e in raw:
+            if isinstance(e, dict) and set(e) == {"path", "why"}:
+                entries[str(e["path"])] = str(e["why"])
+    undisclosed: list[str] = []
+    empty: list[str] = []
+    present: set[str] = set()
+    for base_name in ("tools", "plugins"):
+        d = root / base_name
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*.py")):
+            if "__pycache__" in p.parts or ".git" in p.parts:
+                continue
+            rel = p.relative_to(root).as_posix()
+            present.add(rel)
+            if rel in in_suite or not _JUDGE_SHAPE.search(p.name):
+                continue
+            if rel not in entries:
+                undisclosed.append(rel)
+            elif not entries[rel].strip():
+                empty.append(rel)
+    orphans = sorted(e for e in entries if e not in present)
+    return undisclosed, empty, orphans
 
 
 def _load_proj() -> tuple[object | None, str]:
@@ -277,13 +335,37 @@ def cmd_selftest() -> int:
         ck("⑦ 反向自检：**文档字符串里**提标记不算声明"
            "（用词法记号取真注释，不扫原文）",
            "tools/doc_only.py" in undeclared)
-        ck("⑧ 边界如实：`plugins/` 下的实现脚本不强制声明（只披露）",
+        ck("⑧ 边界如实：`plugins/` 下的**非判据形状**实现脚本不强制声明（只披露）",
            "plugins/whatever.py" in others and "plugins/whatever.py" not in undeclared)
-
         # 反向自检的**反向**：以上每条都依赖 discover 真的在分类，而不是恒定返回同一组
         ck("⑨ 反向自检：分类结果**非空且分得开**（不是「什么都判成判据」）",
            len(judges) >= 4 and len(undeclared) == 2 and len(empty_reason) == 1,
            f"判据 {len(judges)} / 未声明 {len(undeclared)} / 空理由 {len(empty_reason)}")
+
+        # ---- 判据形状（不论在哪个目录）必须表态：清单机制 ----
+        w("plugins/some-plugin/gate_thing.py", [])            # 判据形状、未登记 ⇒ 必须报
+        w("plugins/some-plugin/check_other.py",
+          ["# not-a-test: 产线内联检查，需素材路径才能跑"])     # 形状 + 注释 ⇒ discover 归 others，
+        #  但**清单机制**看的是"进没进套件"，注释不解决问题 ⇒ 仍需登记
+        (root / MANIFEST_REL).parent.mkdir(parents=True, exist_ok=True)
+        (root / MANIFEST_REL).write_text(json.dumps([
+            {"path": "plugins/some-plugin/check_other.py", "why": "由流程内联调用"},
+            {"path": "plugins/some-plugin/gone.py", "why": "已删除的文件（孤儿条目）"},
+        ], ensure_ascii=False), encoding="utf-8")
+        gaps, gap_empty, orphans = judge_shape_gaps(base=root)
+        ck("⑩ 反向自检：**判据形状**（gate_*）却未进套件也没登记 ⇒ 报出来",
+           "plugins/some-plugin/gate_thing.py" in gaps, str(gaps))
+        ck("⑪ 清单已登记 ⇒ 不再报（证明 ⑩ 不是「凡是 gate 都报」的恒真判据）",
+           "plugins/some-plugin/check_other.py" not in gaps, str(gaps))
+        ck("⑫ 反向自检：清单条目指向**不存在的文件** ⇒ 报出来（清单漂了）",
+           "plugins/some-plugin/gone.py" in orphans, str(orphans))
+        # 空理由：把 ⑪ 那条的理由清空，必须立刻从"已登记"翻成"违规"
+        (root / MANIFEST_REL).write_text(json.dumps([
+            {"path": "plugins/some-plugin/check_other.py", "why": "  "},
+        ], ensure_ascii=False), encoding="utf-8")
+        _g2, _ge2, _o2 = judge_shape_gaps(base=root)
+        ck("⑬ 反向自检：清单里的理由为**空** ⇒ 报出来（空理由 = 静默豁免）",
+           "plugins/some-plugin/check_other.py" in _ge2, str(_ge2))
 
     # ---- 真实仓库上的两条：套件非空 + 上线路径判据在册 ----
     real, r_und, r_empty, _ = discover()
@@ -293,6 +375,9 @@ def cmd_selftest() -> int:
        str([r for r in REQUIRED if r not in {j.rel for j in real}]))
     ck("真实仓库：没有未表态的 tools 顶层脚本", not r_und and not r_empty,
        "未声明 " + str(r_und) + " / 空理由 " + str(r_empty))
+    r_gaps = judge_shape_gaps()
+    ck("真实仓库：判据形状的脚本**全部已表态**（漏登记 / 空理由 / 孤儿条目 均为 0）",
+       not any(r_gaps), f"未登记 {len(r_gaps[0])} / 空理由 {len(r_gaps[1])} / 孤儿 {len(r_gaps[2])}")
 
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0
@@ -318,8 +403,12 @@ def main(argv: list[str] | None = None) -> int:
             how = "selftest" if j.selftest else "direct"
             print(f"  {j.rel}  [{how}{' / ' + j.interp if j.interp else ''}]"
                   f"{'（按文件名约定）' if j.by_name else ''}")
+        gaps, gap_empty, orphans = judge_shape_gaps()
         print(f"\n共 {len(judges)} 个判据；未纳入回归 {len(others)} 个 .py"
-              f"；**未表态** {len(undeclared)} 个")
+              f"；未表态 {len(undeclared)} 个"
+              f"；判据形状但未进套件 {len(gaps) + len(gap_empty)} 个"
+              f"（清单 `{MANIFEST_REL}` 漏登记 {len(gaps)} / 空理由 {len(gap_empty)}"
+              f" / 孤儿条目 {len(orphans)}）")
         return 0
 
     print("=" * 78)
@@ -339,6 +428,22 @@ def main(argv: list[str] | None = None) -> int:
         for r in empty_reason:
             print(f"    {r}   ← `# not-a-test:` 的理由是**空的**（空理由 = 静默豁免）")
         print("  ⇒ 拒判：不表态就无法区分「它不是判据」与「我忘了声明」")
+        return 3
+
+    # ---- 发现面的自检一之二：**判据形状**的脚本，即使没进套件也必须表态 ----
+    # ⚠ 与上一条的区别：上一条管 `tools/` 顶层；这一条管"名字看起来就是判据"的
+    #   那批（`gate_*` / `check_*` / `audit_*` / `verify_*` / `guard_*`），
+    #   不论它在 `tools/` 还是 `plugins/`。见 `_JUDGE_SHAPE` 处的由来。
+    gaps, gap_empty, orphans = judge_shape_gaps()
+    if gaps or gap_empty or orphans:  # noqa: SIM102 —— 三类分开打印，见下
+        print("✗ 判据形状的脚本**没表态 / 清单漂了**：")
+        for r in gaps:
+            print(f"    {r}   ← 未进套件也未登记 ⇒ 补 `{MANIFEST_REL}` 条目")
+        for r in gap_empty:
+            print(f"    {r}   ← 清单里的理由是**空的**（空理由 = 静默豁免）")
+        for r in orphans:
+            print(f"    {r}   ← 清单条目指向**不存在的文件**（清单漂了，删掉它）")
+        print("  ⇒ 拒判：无法区分「它确实不是判据」与「我忘了登记」")
         return 3
 
     # ---- 发现面的自检二：套件为空 / 必需判据缺席 ----
@@ -380,6 +485,9 @@ def main(argv: list[str] | None = None) -> int:
           f"{len(others) - len(top_others)} 个 .py（非判据脚本，如索引/库/工具）")
     if top_others:
         print("      " + "、".join(top_others))
+    print(f"· 判据形状但未进套件的 {len(gaps) + len(gap_empty)} 个：**全部已在** "
+          f"`{MANIFEST_REL}` 登记理由"
+          f"（漏登记 {len(gaps)} / 空理由 {len(gap_empty)} / 孤儿条目 {len(orphans)}）")
 
     print("\n" + "─" * 78)
     print(f"通过 {n_pass} ／ 失败 {n_fail} ／ 跳过 {n_skip}　（共 {len(judges)} 个判据）")

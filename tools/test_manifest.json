@@ -1,0 +1,98 @@
+[
+  {
+    "path": "plugins/audio-voice/audio_guard.py",
+    "why": "运行期守卫（在配音/H3 任务不空闲时拒绝抢占 GPU）：由流程内联调用；判的是**当下环境**，不是代码正确性，故不进回归套件。"
+  },
+  {
+    "path": "plugins/audio-voice/audition_captain.py",
+    "why": "配音试听/定角脚本：需配音数据包与角色名才能跑，产出的是试听件与选型建议；不是回归判据。"
+  },
+  {
+    "path": "plugins/audio-voice/audition_cast.py",
+    "why": "配音试听/定角脚本：需配音数据包与角色名才能跑，产出的是试听件与选型建议；不是回归判据。"
+  },
+  {
+    "path": "plugins/audio-voice/audition_cast_v2.py",
+    "why": "配音试听/定角脚本：需配音数据包与角色名才能跑，产出的是试听件与选型建议；不是回归判据。"
+  },
+  {
+    "path": "plugins/audio-voice/seed_voice_guard.py",
+    "why": "运行期守卫（在配音/H3 任务不空闲时拒绝抢占 GPU）：由流程内联调用；判的是**当下环境**，不是代码正确性，故不进回归套件。"
+  },
+  {
+    "path": "plugins/qc-gate/_lip_check.py",
+    "why": "口型检查本体（需视频 + 参考音频/嵌入）：被 gate_lipsync 调用，也可单独以视频路径跑；不是回归判据。"
+  },
+  {
+    "path": "plugins/qc-gate/gate_appearance.py",
+    "why": "SIT 单项判据本体（需成片/参考图路径）：由 qc_gate 调用；不是回归判据。"
+  },
+  {
+    "path": "plugins/qc-gate/gate_beast.py",
+    "why": "SIT 单项判据本体（需成片/参考图路径）：由 qc_gate 调用；不是回归判据。"
+  },
+  {
+    "path": "plugins/qc-gate/gate_identity.py",
+    "why": "SIT 单项判据本体（需成片/参考图路径）：由 qc_gate 调用；不是回归判据。"
+  },
+  {
+    "path": "plugins/qc-gate/gate_lipsync.py",
+    "why": "SIT 单项判据本体（需成片/参考图路径）：由 qc_gate 调用；不是回归判据。"
+  },
+  {
+    "path": "plugins/qc-gate/qc_gate.py",
+    "why": "SIT 质检总入口（L1 规格 / L2 完整性 / L2b 空槽 / L3 身份 / L4 口型 / L5 文字）：需要成片路径才能跑，由产线按段调用；不是回归判据。"
+  },
+  {
+    "path": "plugins/stage-gates/gate_ai_flavor.py",
+    "why": "阶段门禁本体（阶段 0–8 的判据实现）：入口需要剧本/素材/台账路径才能跑，由 pipeline 与 service 按阶段调用；不是「零参数、自判成败」的回归判据。回归侧另有 tools/preflight.py 的 P3/P4 覆盖其内容解耦与泄漏面。"
+  },
+  {
+    "path": "plugins/stage-gates/gate_delivery.py",
+    "why": "阶段门禁本体（阶段 0–8 的判据实现）：入口需要剧本/素材/台账路径才能跑，由 pipeline 与 service 按阶段调用；不是「零参数、自判成败」的回归判据。回归侧另有 tools/preflight.py 的 P3/P4 覆盖其内容解耦与泄漏面。"
+  },
+  {
+    "path": "plugins/stage-gates/gate_editing.py",
+    "why": "阶段门禁本体（阶段 0–8 的判据实现）：入口需要剧本/素材/台账路径才能跑，由 pipeline 与 service 按阶段调用；不是「零参数、自判成败」的回归判据。回归侧另有 tools/preflight.py 的 P3/P4 覆盖其内容解耦与泄漏面。"
+  },
+  {
+    "path": "plugins/stage-gates/gate_film.py",
+    "why": "阶段门禁本体（阶段 0–8 的判据实现）：入口需要剧本/素材/台账路径才能跑，由 pipeline 与 service 按阶段调用；不是「零参数、自判成败」的回归判据。回归侧另有 tools/preflight.py 的 P3/P4 覆盖其内容解耦与泄漏面。"
+  },
+  {
+    "path": "plugins/stage-gates/gate_originality.py",
+    "why": "阶段门禁本体（阶段 0–8 的判据实现）：入口需要剧本/素材/台账路径才能跑，由 pipeline 与 service 按阶段调用；不是「零参数、自判成败」的回归判据。回归侧另有 tools/preflight.py 的 P3/P4 覆盖其内容解耦与泄漏面。"
+  },
+  {
+    "path": "plugins/stage-gates/gate_prompt.py",
+    "why": "阶段门禁本体（阶段 0–8 的判据实现）：入口需要剧本/素材/台账路径才能跑，由 pipeline 与 service 按阶段调用；不是「零参数、自判成败」的回归判据。回归侧另有 tools/preflight.py 的 P3/P4 覆盖其内容解耦与泄漏面。"
+  },
+  {
+    "path": "plugins/stage-gates/gate_refset.py",
+    "why": "阶段门禁本体（阶段 0–8 的判据实现）：入口需要剧本/素材/台账路径才能跑，由 pipeline 与 service 按阶段调用；不是「零参数、自判成败」的回归判据。回归侧另有 tools/preflight.py 的 P3/P4 覆盖其内容解耦与泄漏面。"
+  },
+  {
+    "path": "plugins/stage-gates/gate_scene.py",
+    "why": "阶段门禁本体（阶段 0–8 的判据实现）：入口需要剧本/素材/台账路径才能跑，由 pipeline 与 service 按阶段调用；不是「零参数、自判成败」的回归判据。回归侧另有 tools/preflight.py 的 P3/P4 覆盖其内容解耦与泄漏面。"
+  },
+  {
+    "path": "plugins/stage-gates/gate_seam.py",
+    "why": "阶段门禁本体（阶段 0–8 的判据实现）：入口需要剧本/素材/台账路径才能跑，由 pipeline 与 service 按阶段调用；不是「零参数、自判成败」的回归判据。回归侧另有 tools/preflight.py 的 P3/P4 覆盖其内容解耦与泄漏面。"
+  },
+  {
+    "path": "plugins/stage-gates/gate_style.py",
+    "why": "阶段门禁本体（阶段 0–8 的判据实现）：入口需要剧本/素材/台账路径才能跑，由 pipeline 与 service 按阶段调用；不是「零参数、自判成败」的回归判据。回归侧另有 tools/preflight.py 的 P3/P4 覆盖其内容解耦与泄漏面。"
+  },
+  {
+    "path": "plugins/stage-gates/gate_text.py",
+    "why": "阶段门禁本体（阶段 0–8 的判据实现）：入口需要剧本/素材/台账路径才能跑，由 pipeline 与 service 按阶段调用；不是「零参数、自判成败」的回归判据。回归侧另有 tools/preflight.py 的 P3/P4 覆盖其内容解耦与泄漏面。"
+  },
+  {
+    "path": "plugins/stage-gates/pipeline_gate.py",
+    "why": "阶段门禁本体（阶段 0–8 的判据实现）：入口需要剧本/素材/台账路径才能跑，由 pipeline 与 service 按阶段调用；不是「零参数、自判成败」的回归判据。回归侧另有 tools/preflight.py 的 P3/P4 覆盖其内容解耦与泄漏面。"
+  },
+  {
+    "path": "plugins/watermark/wm_check.py",
+    "why": "水印检查库（无 `__main__` 入口，被 watermark 插件 import）；不是回归判据。"
+  }
+]

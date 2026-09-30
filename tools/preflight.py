@@ -34,19 +34,30 @@
      ② 脱敏后再推 ⇒ 推的不再是真身，异地恢复价值受损，且"脱敏"本身又是个要人维护的判据；
      ③ 真正能做且**可判定**的一条是：**远端必须是私有库**（公开库 + 含本机路径的历史
         = 真的对外泄漏；私有库 = 异地备份）。⇒ 因此实现为：
-        **能探到且是公开 ⇒ 硬失败**；探不到 ⇒ **披露不阻断**
+        **探到 200（公开）⇒ 硬失败**；**探到 404 ⇒ 按私有处理（放行）**；
+        **探不到 ⇒ 硬失败（fail-closed）** —— 第八轮复检三家一致纠正：
+        探测失败时匿名视角下「私有」与「公开」**同形**，放行等于赌它不是公开库。
         （本机实测：匿名 HEAD `https://github.com/<owner>/<repo>` 可达，
          返回 404 = 匿名不可读；公开库返回 200。故这一项在本机**真的会生效**，
          不是摆设 —— 这一点是跑出来的，不是推断的。）
+
+  P6 **权威树扫描**（`--rev`，第八轮复检新增）：把扫描对象从"索引 ∪ 未跟踪"
+     改为**最终会被推送的那个提交树**（`git ls-tree -r <rev>`，内容用 `git show <rev>:<path>` 读）。
+     由来（DeepSeek#2 / GLM#3）：预检在 `git add` **之前**跑，与推送时序不一致（TOCTOU）——
+     "最终推上去的内容"与"预检看到的内容"严格来说不是同一份。
+     ⇒ 备份脚本在**提交之后、推送之前**用 `--rev HEAD` 再跑一次权威扫描，
+       并要求它带 `--receipt`（写入被检对象的 tree sha），推送侧**自己重算** tree sha 比对。
 
 退出码：`0` 通过（可能带披露/UNVERIFIED 提示） ｜ `1` 有硬失败 ｜ `3` 关键前置无法判定
 """
 import argparse
 import ast
+import datetime
 import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -98,14 +109,6 @@ class Report:
         self.problems: list[str] = []
         self.notes: list[str] = []
         self.unverified: list[str] = []
-        # ⭐ **第三档**：判不定、但**不该因此拒推**的项。
-        #   为什么必须与 `unverified` 分开："判不定 ⇒ 拒推"这条铁律是为
-        #   「内容有没有泄漏」那类**本机本不该判不定**的项设的；
-        #   而有些项的"判不定"是**常态**（本机 github.com 在 443 上不可达），
-        #   把它并进 unverified 会让每晚备份在这台机器上**永久停摆** ——
-        #   那正是本项目反复警惕的"用安全换来每天都失败"，净负收益。
-        #   ⇒ 单开一档：照样**每次打印**（披露），但不改 rc。
-        self.deferred: list[str] = []
 
     def fail(self, msg: str) -> None:
         self.problems.append(msg)
@@ -115,9 +118,6 @@ class Report:
 
     def unv(self, msg: str) -> None:
         self.unverified.append(msg)
-
-    def unv_defer(self, msg: str) -> None:
-        self.deferred.append(msg)
 
 
 def _run_script(rel: str, rep: Report, label: str) -> None:
@@ -195,6 +195,42 @@ def _tracked_files() -> list[Path] | None:
     if r.returncode != 0:
         return None
     return [ROOT / f for f in (r.stdout or "").split("\0") if f]
+
+
+# ------------------------------------------------- 权威模式：扫"最终推送的那棵树"
+# ⭐ 由来（第八轮复检 · DeepSeek#2 / GLM#3）：默认口径（索引 ∪ 未跟踪）与推送时序
+#   **不一致** —— 预检在 `git add` 之前跑，而真正推上去的是**提交之后的树**。
+#   两者之间隔着 `add`/`unstage`/`commit` 三步，属 TOCTOU。
+#   ⇒ 提供 `--rev <rev>`：文件清单取自 `git ls-tree -r <rev>`，
+#     内容用 `git show <rev>:<path>` 读（**直接从提交读，不读工作树** ——
+#     否则工作树里"被摘掉的在写文件"又会让扫描与提交不一致）。
+_REV: str | None = None
+
+
+def _git_out(*args: str) -> tuple[int, str]:
+    p = subprocess.run(("git", *args), cwd=str(ROOT), capture_output=True,
+                       text=True, encoding="utf-8", errors="replace")
+    return p.returncode, (p.stdout or "")
+
+
+def tree_files(rev: str) -> list[str] | None:
+    """`rev` 这棵树里的全部文件路径（相对 posix）；取不到返回 None（不猜）。"""
+    rc, out = _git_out("ls-tree", "-r", "-z", "--name-only", rev)
+    if rc != 0:
+        return None
+    return [f for f in out.split("\0") if f]
+
+
+def tree_sha(rev: str) -> str:
+    """`rev` 对应**树的** sha（不是提交 sha）—— 作为"被检对象"的指纹。"""
+    rc, out = _git_out("rev-parse", f"{rev}^{{tree}}")
+    return out.strip() if rc == 0 else ""
+
+
+def show_blob(rev: str, rel: str) -> str | None:
+    """从提交里取某个文件的内容（**不读工作树**）。取不到返回 None。"""
+    rc, out = _git_out("show", f"{rev}:{rel}")
+    return out if rc == 0 else None
 
 
 def _project_terms() -> tuple[dict[str, set[str]], str]:
@@ -376,12 +412,49 @@ def _a3_hits(line: str, tiers: dict) -> list[str]:
     return [t for t in sorted(tiers.get("A3") or ()) if t in line]
 
 
-def _scan(rep: Report) -> tuple[int, int, list[str], list[str]]:
-    """返回 `(硬命中数, 例外命中数, 硬命中明细, 披露项明细)`。"""
+def _sources(rep: Report) -> list[tuple[str, str]] | None:
+    """受检文本的 `(相对路径, 内容)` 清单。取不到返回 None（**不猜、走 UNVERIFIED**）。
+
+    · 权威模式（`_REV` 非空）：取自**提交树本身**（`ls-tree` + `git show`）。
+    · 默认模式：取自工作树（索引 ∪ 未跟踪），供"提交前快速反馈"用。
+    ⚠ 两种模式的**结论强度不同**：只有权威模式能断言"将推上去的就是我扫过的"。
+    """
+    if _REV:
+        names = tree_files(_REV)
+        if names is None:
+            rep.unv(f"`git ls-tree -r {_REV}` 取不到 ⇒ 无法枚举**将推送的提交树**（拒推）")
+            return None
+        srcs: list[tuple[str, str]] = []
+        for n in names:
+            if Path(n).suffix.lower() not in TEXT_EXT:
+                continue
+            blob = show_blob(_REV, n)
+            if blob is None:
+                rep.unv(f"`git show {_REV}:{n}` 取不到 ⇒ 无法读取将推送的内容（拒推）")
+                return None
+            srcs.append((n, blob))
+        return srcs
     files = _tracked_files()
     if files is None:
         rep.unv("`git ls-files` 取不到 ⇒ **无法枚举会被推上去的文件**（拒推）")
-        return 0, 0, [], []
+        return None
+    out: list[tuple[str, str]] = []
+    for f in files:
+        if f.suffix.lower() not in TEXT_EXT:
+            continue
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        out.append((f.relative_to(ROOT).as_posix(), text))
+    return out
+
+
+def _scan(rep: Report) -> tuple[int, int, list[str], list[str], int]:
+    """返回 `(硬命中数, 例外命中数, 硬命中明细, 披露项明细, 受检文件数)`。"""
+    srcs = _sources(rep)
+    if srcs is None:
+        return 0, 0, [], [], 0
 
     tiers, st_a = _project_terms()
     terms_c, st_c = _load_terms(rep)
@@ -406,14 +479,7 @@ def _scan(rep: Report) -> tuple[int, int, list[str], list[str]]:
     allow_hits = 0
     hard: list[str] = []
     soft: list[str] = []
-    for f in files:
-        if f.suffix.lower() not in TEXT_EXT:
-            continue
-        try:
-            text = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        rel = f.relative_to(ROOT).as_posix()
+    for rel, text in srcs:
         for i, line in enumerate(text.splitlines(), 1):
             hits = _line_hits(line, tiers, terms_c)
             for tier, tok in hits:
@@ -425,7 +491,7 @@ def _scan(rep: Report) -> tuple[int, int, list[str], list[str]]:
             if not hits:
                 for t in _a3_hits(line, tiers):
                     soft.append(f"{rel}:{i}: [A3] {t}")
-    return len(hard), allow_hits, hard, soft
+    return len(hard), allow_hits, hard, soft, len(srcs)
 
 
 def _remote_slug() -> str:
@@ -447,7 +513,7 @@ def classify_visibility(status: int | None) -> str:
     · `404` → 匿名看不到。私有库与"不存在"在匿名视角下**同形**，
       而我们另有 SSH 推送路径能证明它存在，故按私有处理 ——
       ⚠ 这是**推断**，报告里如实写明，不写成"已确认为私有"。
-    · 其余（403 / 超时 / 域名不可达 / None）→ **判不定**。
+    · 其余（403 / 429 / 超时 / 域名不可达 / None）→ **判不定**。
     """
     if status == 200:
         return "PUBLIC"
@@ -456,8 +522,25 @@ def classify_visibility(status: int | None) -> str:
     return "INDETERMINATE"
 
 
-def probe_visibility(slug: str, timeout: int = 12) -> tuple[int | None, str]:
-    """匿名探 `https://github.com/<slug>` → (HTTP 状态 或 None, 说明)。"""
+def indeterminate_kind(status: int | None) -> str:
+    """把"判不定"再分档 —— **分档是为了给出正确的下一步，不是为了放行**。
+
+    ⭐ 由来（第八轮复检 · GLM#1 / GLM 建议1）："限流"与"不可达"是两回事 ——
+      限流说明**网络是通的**（重试/等一会儿即可），不可达说明**根本没连上**。
+      旧实现把它们都塞进同一个"披露不阻断"档，等于**用分档的形，行放行的实**。
+      ⇒ 分档只影响提示文案与重试策略；**三种判不定一律拒推**（见 check_visibility）。
+    """
+    if status in (429, 403):
+        return "疑似限流/被拒"
+    if status in (301, 302, 307, 308):
+        return "重定向（未跟到底）"
+    if status is None:
+        return "连接失败/超时/DNS"
+    return f"未知 HTTP 状态 {status}"
+
+
+def _probe_once(slug: str, timeout: int) -> tuple[int | None, str]:
+    """单次匿名 HEAD。返回 (HTTP 状态 或 None, 说明)。"""
     import urllib.error
     import urllib.request
     req = urllib.request.Request(f"https://github.com/{slug}", method="HEAD",
@@ -471,11 +554,44 @@ def probe_visibility(slug: str, timeout: int = 12) -> tuple[int | None, str]:
         return None, f"{type(exc).__name__}: {exc}"
 
 
+def probe_visibility(slug: str, timeout: int = 12,
+                     attempts: int = 3) -> tuple[int | None, str]:
+    """匿名探 `https://github.com/<slug>` → (HTTP 状态 或 None, 说明)；**带重试**。
+
+    ⭐ 重试的意义**不是**把"探不到"洗成"放行"（那是第八轮被判 fail-open 的旧行为）——
+      而是把"**瞬时抖动**"与"**真的不可达**"分开：
+      前者重试一两次就成（不会让每晚备份停摆）；后者重试完仍失败 ⇒ 按 fail-closed 拒推。
+      注：`curl` 直连 github.com 在本机失败、而经代理的 urllib 成功 —— 一次失败
+      不足以推断"永远探不到"，但也不足以推断"探不到没关系"。
+    """
+    last = ""
+    n = max(1, attempts)
+    for i in range(n):
+        status, why = _probe_once(slug, timeout)
+        if status is not None:
+            return status, why
+        last = why
+        if i + 1 < n:
+            time.sleep(1.0 + i)              # 1s / 2s 退避
+    return None, last
+
+
 def check_visibility(rep: Report, slug: str, probe=probe_visibility) -> str:
-    """P5 分支逻辑（抽出来是为了**能被自检直接注入**三种结果）。→ 判定词。"""
+    """P5 分支逻辑（抽出来是为了**能被自检直接注入**三种结果）。→ 判定词。
+
+    ⭐⭐ **fail-closed**（第八轮复检 · 混元 / DeepSeek#3 / GLM#1 三家一致）：
+      旧版把"探测不可达"列为"披露不阻断"，理由是"判不定 ⇒ 拒推会让本机每晚零备份"。
+      那条理由**只算了成本，没算风险**：探测失败时，匿名视角下「私有」与「公开」
+      **完全同形** —— 放行等于把「可能是公开库」的内容推上去。而本仓库历史含本机路径
+      与旧目录名，泄漏**不可逆**；少一晚备份**可恢复**。两者不对称 ⇒ 必须 fail-closed。
+      ⚠ 反面场景（GLM#1 点出）：若计划任务的运行环境缺代理，探测会**恒**失败 ——
+        旧实现下这意味着**唯一需要它的无人值守场景静默失效**（"本机生效"≠"生产生效"）。
+        这一条的正确处置是**让失败可见**（拒推 + 报错 + `--health` 报断供），
+        而不是让它静默通过。
+    """
     if not slug:
-        rep.unv_defer("P5 远端可见性：取不到远端 `OWNER/REPO`（无 remote 或 git 不可用）"
-                      "—— 披露不阻断")
+        rep.fail("P5 远端可见性：**取不到远端 `OWNER/REPO`**（无 remote / git 不可用）\n"
+                 "    ⇒ 无法证明远端不是公开库 ⇒ **拒推**（fail-closed）。")
         return "NO_SLUG"
     status, why = probe(slug)
     verdict = classify_visibility(status)
@@ -488,11 +604,58 @@ def check_visibility(rep: Report, slug: str, probe=probe_visibility) -> str:
                  f"（异地备份，不是对外发布）。⚠ 404 是推断：私有与不存在匿名视角同形，"
                  f"存在性由 SSH 推送路径另行证明。")
     else:
-        rep.unv_defer(f"P5 远端可见性：探测不可达（{why}）⇒ **披露不阻断**。"
-                      f"把它当『判不定 ⇒ 拒推』会让这台机器每晚零备份 —— 净负收益。"
-                      f"（注意：**不能**因为一次探测失败就推断「本机永远探不到」——"
-                      f"本机实测过 `curl` 直连 github.com 失败、而经代理的 urllib 成功。）")
+        kind = indeterminate_kind(status)
+        rep.fail(f"P5 远端可见性：**探测不可达**（{kind}；{why}）⇒ **拒推**（fail-closed）。\n"
+                 f"    为什么不能放行：探测失败时**无法区分**「私有」与「公开」——\n"
+                 f"    匿名视角下两者同形。放行等于把「可能是公开库」的内容推上去，\n"
+                 f"    而本仓库历史含本机路径与旧目录名，泄漏不可逆；少一晚备份可恢复。\n"
+                 f"    处置：确认本机到 github.com 的 **HTTPS 出站（含代理）** 可用后重跑。\n"
+                 f"    ⚠ 单纯 SSH 能推**不能**替代本项 —— SSH 回答不了「这个库公开吗」。\n"
+                 f"    ⚠ 若这一项在**无人值守环境**里恒失败，那本身就是要修的缺陷（缺代理），\n"
+                 f"      不该用「放行」把它盖住。")
     return verdict
+
+
+def _probe_untracked_enum(lister=None) -> bool:
+    """造一个**未跟踪**文件，断言它会被枚举到；**无论成败都不留残留**。
+
+    ⭐ `lister` 可注入：自检往里塞一个**会抛错的枚举器**，就能验证"异常路径也清干净了"
+      —— 而不是只断言 `try/finally` 这个语言特性本身（那是恒真的废话）。
+      残留的后果不是"多一个文件"，而是**污染后续枚举 ⇒ 假红**（GLM-V8-4）。
+    """
+    lister = lister or _tracked_files
+    probe = ROOT / "tools" / "_probe_untracked_enum.txt"
+    try:
+        probe.write_text("probe\n", encoding="utf-8")
+        return probe.name in {p.name for p in (lister() or [])}
+    finally:
+        probe.unlink(missing_ok=True)
+
+
+# 回执的**唯一合法键集** —— 推送侧只认这些键（多一个键就可能藏别的语义）。
+RECEIPT_KEYS = {"rev", "tree_sha", "files_scanned", "verdict", "mode", "at"}
+
+
+def write_receipt(path: str, *, rev: str | None, n_scanned: int,
+                  verdict: str) -> None:
+    """把**被检对象指纹**写成 JSON 回执；写不出去时抛 `OSError`（调用方按拒推处理）。
+
+    ⭐ 为什么需要（第八轮复检 · GLM#2）：
+      判据此前只有"输出里含固定标记"这一层 —— 那是**自声明**：标记没绑定被检对象，
+      一个 `sys.exit(0)` 的桩照样能打印它。⇒ 回执写入被检对象的 **tree sha**
+      （`git rev-parse <rev>^{tree}`），推送侧**自己**重算同一个值并比对。
+      要伪造它，桩就必须真的去读仓库 —— 而这已经不是"桩"了。
+    """
+    payload = {
+        "rev": rev or "",
+        "tree_sha": tree_sha(rev) if rev else "",
+        "files_scanned": int(n_scanned),
+        "verdict": verdict,
+        "mode": "rev" if rev else "worktree",
+        "at": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                          encoding="utf-8")
 
 
 def cmd_selftest() -> int:
@@ -582,42 +745,91 @@ def cmd_selftest() -> int:
        classify_visibility(200) == "PUBLIC", classify_visibility(200))
     ck("可见性判定：404 → 按私有处理",
        classify_visibility(404) == "PRIVATE_OR_ABSENT", classify_visibility(404))
-    for _st in (403, 500, 302, None):
+    for _st in (403, 429, 500, 302, None):
         ck(f"可见性判定：{_st} → 判不定（不冒充结论）",
            classify_visibility(_st) == "INDETERMINATE", classify_visibility(_st))
+    ck("判不定**要能分档**：限流 ≠ 不可达（文案与重试策略不同）",
+       indeterminate_kind(429) != indeterminate_kind(None)
+       and indeterminate_kind(None) == "连接失败/超时/DNS",
+       f"{indeterminate_kind(429)} / {indeterminate_kind(None)}")
 
     r_pub = Report()
     v_pub = check_visibility(r_pub, "own/repo", lambda s: (200, ""))
-    ck("反向自检：**探到公开** → 走硬失败（拒推），不是只提示",
-       v_pub == "PUBLIC" and len(r_pub.problems) == 1 and not r_pub.unverified,
-       f"problems={len(r_pub.problems)}")
+    ck("反向自检 ⑧：**探到公开** → 走硬失败（拒推），不是只提示",
+       v_pub == "PUBLIC" and len(r_pub.problems) == 1, f"problems={len(r_pub.problems)}")
     r_pri = Report()
     check_visibility(r_pri, "own/repo", lambda s: (404, ""))
-    ck("探到 404 → 记进 note（不影响 rc）",
-       not r_pri.problems and len(r_pri.notes) == 1, f"notes={len(r_pri.notes)}")
+    ck("探到 404 → 记进 note（**放行**）",
+       not r_pri.problems and not r_pri.unverified and len(r_pri.notes) == 1,
+       f"notes={len(r_pri.notes)}")
+    # ⭐⭐ 第八轮复检核心（三家一致）：**"探不到"必须是硬失败**（fail-closed）。
     r_un = Report()
     check_visibility(r_un, "own/repo", lambda s: (None, "URLError"))
-    ck("反向自检：探不到 → 进**披露档**，**不是** unverified"
-       "（否则本机 github 不可达 ⇒ 每晚备份永久停摆）",
-       not r_un.problems and not r_un.unverified and len(r_un.deferred) == 1,
-       f"unverified={len(r_un.unverified)} deferred={len(r_un.deferred)}")
-    ck("取不到远端 slug → 也是披露档，不是硬失败",
+    ck("反向自检 ⑨：**探不到 ⇒ 硬失败（拒推）**"
+       "（旧版当披露档放行 —— 探测失败时匿名视角下「私有」与「公开」同形）",
+       len(r_un.problems) == 1 and not r_un.unverified, f"problems={len(r_un.problems)}")
+    r_rl = Report()
+    check_visibility(r_rl, "own/repo", lambda s: (429, "HTTP 429"))
+    ck("反向自检 ⑩：**限流也拒推**（分档只改文案与重试，不改放行与否）",
+       len(r_rl.problems) == 1, f"problems={len(r_rl.problems)}")
+    ck("反向自检 ⑪：取不到远端 slug ⇒ 也拒推（无法证明它不是公开库）",
        (lambda r: (check_visibility(r, "") == "NO_SLUG"
-                   and not r.problems and len(r.deferred) == 1))(Report()))
+                   and len(r.problems) == 1))(Report()))
 
-    # ---- 7) 枚举口径：**未跟踪的新文件必须被扫到** ----
+    # ---- 7) 枚举口径 + 自检自身不得留残留 ----
     # 反向自检要真的造一个文件（不能只断言函数返回非空 —— 那是空洞断言）。
-    probe = ROOT / "tools" / "_probe_untracked_enum.txt"
-    try:
-        probe.write_text("probe\n", encoding="utf-8")
-        seen = {p.name for p in (_tracked_files() or [])}
-        ck("反向自检：**未跟踪但未被忽略**的新文件会被枚举到"
-           "（旧实现只取索引 ⇒ 新文件隐形 ⇒ 内容泄漏可从新文件出站）",
-           probe.name in seen, f"枚举到 {len(seen)} 个文件")
-    finally:
-        probe.unlink(missing_ok=True)
-    ck("反向自检：被 `.gitignore` 挡住的文件**不**进枚举（否则本机配置会产出假红）",
+    ck("反向自检 ⑫：**未跟踪但未被忽略**的新文件会被枚举到"
+       "（旧实现只取索引 ⇒ 新文件隐形 ⇒ 内容泄漏可从新文件出站）",
+       _probe_untracked_enum(), "没枚举到")
+    ck("反向自检 ⑬：被 `.gitignore` 挡住的文件**不**进枚举（否则本机配置会产出假红）",
        not any(p.name in {"host.toml", "project.txt"} for p in (_tracked_files() or [])))
+    # ⭐ 自检**自己**不得留残留（GLM-V8-4）：造了文件没删干净会污染后续枚举 = 假红。
+    #   **失败注入**：塞一个必抛错的枚举器，走真实函数的异常分支 ——
+    #   这样断言的是"这段代码的异常路径真的清了"，不是"Python 的 try/finally 有效"。
+    _probe_path = ROOT / "tools" / "_probe_untracked_enum.txt"
+
+    def _boom() -> None:
+        raise RuntimeError("injected enumeration failure")
+
+    try:
+        _probe_untracked_enum(lister=_boom)
+    except RuntimeError:
+        pass
+    ck("反向自检 ⑭：枚举**中途抛错也不残留**（失败注入；残留会污染后续枚举 ⇒ 假红）",
+       not _probe_path.exists(), "仍有残留")
+
+    # ---- 8) 权威树模式：扫「最终推送的那棵树」 ----
+    head_sha = (_git_out("rev-parse", "HEAD")[1] or "").strip()
+    tsha = tree_sha("HEAD")
+    ck("权威模式：能取到 `HEAD` 的 **tree sha**（= 回执里的『被检对象』指纹）",
+       len(tsha) == 40, tsha[:12] or "取不到")
+    tfiles = tree_files("HEAD")
+    ck("权威模式：能枚举提交树里的文件（不依赖工作树）",
+       bool(tfiles) and "proj.py" in tfiles, f"{len(tfiles or [])} 个")
+    ck("反向自检 ⑮：**tree sha 与提交 sha 不同**（相同说明取错了对象）",
+       bool(tsha) and bool(head_sha) and tsha != head_sha,
+       f"{tsha[:8]} vs {head_sha[:8]}")
+    # 内容取自**提交**而非工作树：拿一个"存在但未被提交"的文件反证。
+    _p_nt = "tools/_probe_not_in_tree.txt"
+    try:
+        (ROOT / _p_nt).write_text("y\n", encoding="utf-8")
+        ck("反向自检 ⑯：**未提交的文件不在树里** ⇒ 读提交内容必须取不到"
+           "（取得到 = 其实在读工作树，权威模式名不副实）",
+           show_blob("HEAD", _p_nt) is None)
+    finally:
+        (ROOT / _p_nt).unlink(missing_ok=True)
+
+    # ---- 9) 回执：结构 + 与推送侧共用同一套键 ----
+    import tempfile
+    with tempfile.TemporaryDirectory() as _td:
+        _rp = Path(_td) / "receipt.json"
+        write_receipt(str(_rp), rev="HEAD", n_scanned=7, verdict="pass")
+        got = json.loads(_rp.read_text(encoding="utf-8"))
+        ck("回执：键集与推送侧约定一致（多/少键都会让核对语义漂移）",
+           set(got) == RECEIPT_KEYS, str(sorted(got)))
+        ck("回执：**绑定被检对象**（tree_sha = 现算值；这是『标记可伪造』的正解）",
+           got["tree_sha"] == tree_sha("HEAD") and got["files_scanned"] == 7,
+           f"{str(got['tree_sha'])[:12]} / {got['files_scanned']}")
 
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0
@@ -628,32 +840,62 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--quiet", action="store_true", help="只打结论与失败明细")
     ap.add_argument("--selftest", action="store_true",
                     help="给本工具的判据自己做体检（会报/不报/例外语义 是否真的成立）")
+    ap.add_argument("--rev", default=None,
+                    help="权威模式：扫描**该提交树**（`git ls-tree -r <rev>` + `git show`），"
+                         "即「最终会被推送的那一份」（默认扫工作树，用于提交前快速反馈）")
+    ap.add_argument("--receipt", default=None,
+                    help="把本次扫描的**被检对象指纹**写成 JSON（tree sha / 受检文件数 / 结论），"
+                         "供推送侧**独立重算并比对**（防「桩成直接成功」）")
     args = ap.parse_args(argv)
 
     if args.selftest:
         return cmd_selftest()
+
+    global _REV
+    _REV = args.rev
 
     rep = Report()
     if not args.quiet:
         print(f"═══ 推送前预检 ═══　仓库 {ROOT}")
 
     # ---- P1 语法 ----
-    py_files = [p for p in (ROOT.rglob("*.py"))
-                if ".git" not in p.parts and "__pycache__" not in p.parts]
     bad_syntax: list[str] = []
-    for p in py_files:
-        try:
-            ast.parse(p.read_text(encoding="utf-8"))
-        except SyntaxError as exc:
-            bad_syntax.append(f"{p.relative_to(ROOT).as_posix()}:{exc.lineno}: {exc.msg}")
-        except OSError as exc:
-            bad_syntax.append(f"{p.relative_to(ROOT).as_posix()}: 读不动（{exc}）")
+    n_py = 0
+    if _REV:
+        for n in (tree_files(_REV) or []):
+            if not n.endswith(".py"):
+                continue
+            n_py += 1
+            src = show_blob(_REV, n)
+            if src is None:
+                bad_syntax.append(f"{n}: 取不到内容")
+                continue
+            try:
+                ast.parse(src)
+            except SyntaxError as exc:
+                bad_syntax.append(f"{n}:{exc.lineno}: {exc.msg}")
+    else:
+        for p in ROOT.rglob("*.py"):
+            if ".git" in p.parts or "__pycache__" in p.parts:
+                continue
+            n_py += 1
+            try:
+                ast.parse(p.read_text(encoding="utf-8"))
+            except SyntaxError as exc:
+                bad_syntax.append(f"{p.relative_to(ROOT).as_posix()}:{exc.lineno}: {exc.msg}")
+            except OSError as exc:
+                bad_syntax.append(f"{p.relative_to(ROOT).as_posix()}: 读不动（{exc}）")
     if bad_syntax:
         rep.fail(f"P1 语法：{len(bad_syntax)} 个文件**解析不了**\n" + "\n".join(bad_syntax[:10]))
     else:
-        rep.note(f"P1 语法：{len(py_files)} 个 .py 全部可解析")
+        rep.note(f"P1 语法：{n_py} 个 .py 全部可解析" + ("（取自提交树）" if _REV else ""))
 
     # ---- P2 断链 ----
+    # ⚠ 权威模式下 P2/P3 仍以**工作树**为对象（它们是既有判据脚本，入口是路径遍历）。
+    #   这与 P4 的"提交树"口径不完全一致 ⇒ **如实声明**，不假装等价。
+    if _REV:
+        rep.note(f"P2/P3 口径提示：以**工作树**为对象（非 `{_REV}` 提交树）；"
+                 f"P4 才是权威树扫描。")
     _run_script("tools/check_refs.py", rep, "P2 交叉引用断链")
 
     # ---- P3 内容解耦守卫（依赖项目数据；取不到则跳过并声明）----
@@ -666,7 +908,7 @@ def main(argv: list[str] | None = None) -> int:
             _run_script(rel, rep, f"P3 内容解耦（{Path(rel).name}）")
 
     # ---- P4 内容泄漏扫描 ----
-    n_hit, n_allow, hits, soft = _scan(rep)
+    n_hit, n_allow, hits, soft, n_scanned = _scan(rep)
     if n_hit:
         _cap = 60
         rep.fail(f"P4 内容泄漏：**{n_hit} 处**命中（会被推上远端）\n"
@@ -694,23 +936,40 @@ def main(argv: list[str] | None = None) -> int:
     check_visibility(rep, _remote_slug())
 
     print("== 结论 ==")
+    print(f"  · 扫描口径：{'提交树 ' + _REV if _REV else '工作树（索引 ∪ 未跟踪）'}"
+          f"　受检文本文件 {n_scanned} 个")
     for n in rep.notes:
         print(f"  · {n}")
-    for d in rep.deferred:
-        print(f"  △ 披露（不阻断）：{d}")
     for u in rep.unverified:
         print(f"  △ UNVERIFIED：{u}")
     for p in rep.problems:
         print(f"  ✗ {p}")
 
-    if rep.problems:
+    verdict = ("fail" if rep.problems
+               else "unverified" if rep.unverified
+               else "pass")
+
+    # ---- P6 回执（`--receipt`）：把「我扫的是哪一棵树」变成**可核对的凭据** ----
+    # ⭐ 由来（第八轮复检 · GLM#2）：光有"输出里带标记"仍是**自声明** —— 标记没绑定
+    #   被检对象，一个 `sys.exit(0)` 的桩照样能打印它。⇒ 回执记录被检对象的 **tree sha**，
+    #   推送侧**自己**重算 `git rev-parse HEAD^{tree}` 并与回执比对。
+    if args.receipt:
+        try:
+            write_receipt(args.receipt, rev=_REV, n_scanned=n_scanned, verdict=verdict)
+        except OSError as exc:
+            print(f"\n✗ `--receipt` 写不出去（{exc}）⇒ **拒推**"
+                  f"（推送侧无法核对被检对象 ⇒ 等同没有权威扫描）")
+            print(f"{VERDICT_MARK} fail")
+            return 1
+
+    if verdict == "fail":
         print("\n✗ 预检未通过 ⇒ **拒推**")
         print(f"{VERDICT_MARK} fail")
         return 1
-    if rep.unverified:
+    if verdict == "unverified":
         # 判不定 ≠ 通过。此处**判不定即拒推**：理由是这一项在本机**本不该**判不定
-        # （词表/仓库枚举都是仓库或项目侧应有的资产），出现了就是环境异常，
-        # 而"内容有没有泄漏"恰恰是**不能靠猜**的那类结论。
+        # （词表/仓库枚举都是项目或仓库侧应有的资产），出现了就是环境异常，
+        # 而"内容有没有泄漏 / 远端是不是公开"恰恰是**不能靠猜**的那类结论。
         print("\n△ 存在无法判定的项 ⇒ **拒推**（判不定不得读作通过）")
         print(f"{VERDICT_MARK} unverified")
         return 3
