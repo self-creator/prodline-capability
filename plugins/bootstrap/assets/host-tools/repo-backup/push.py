@@ -434,6 +434,118 @@ def _selftest_ahead(ck) -> None:
         d.cleanup()
 
 
+def _selftest_guard(ck) -> None:
+    """端到端真演练：**守卫前置 + 失败即中止 + 推送后用外部事实核对**。
+
+    ⭐ 2026-10-01 第五轮复检（DeepSeek）：
+      · "守卫是否**前置**到 push 之前、失败是否**中止** push" —— 若只是"检查后放行"，
+        守卫失败不影响已执行的 push ⇒ **仍可能推未过守卫的内容**；
+      · "断言必须来自**独立读到的外部事实**（如远端 sha），
+        禁止用**被验证方自己写下的状态**作为断言依据"。
+    ⭐ 复检（GLM）同向：无人值守通路必须**定期真跑一次端到端并核对远端 sha**，
+      否则"SSH 坏路径导致从未推成功"这类问题会**一直没人发现**（本轮就是这样）。
+
+    ⇒ 这里**真的**建一个裸库当远端、真的跑完整 `main()`：
+      · 注入一个**媒体文件** → 必须 rc=3 且**远端 sha 不变**（不是空洞断言：
+        因为我们确实调用了会推送的那条代码路径，只是它被拦下了）；
+      · 再放行一次正常提交 → 必须 rc=0 且 `remote_head() == local_head()`
+        （**外部事实**，不是读自己写的 last_success）。
+    """
+    import tempfile
+    global REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE
+    global log, rotate_log, ensure_remote
+    real = (REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE)
+    real_log, real_rotate, real_ensure = log, rotate_log, ensure_remote
+    d = tempfile.TemporaryDirectory()
+    try:
+        root = Path(d.name)
+        bare, work = root / "remote.git", root / "work"
+        if subprocess.run(("git", "init", "--bare", "-q", str(bare)),
+                          capture_output=True).returncode != 0:
+            print("  · 跳过（本机 git 不可用）")
+            return
+        subprocess.run(("git", "init", "-q", str(work)), capture_output=True)
+        REPO, REMOTE, BRANCH = work, "origin", "main"
+        STATE = root / "push_state.json"
+        LOCATED, LOCATE_SOURCE = True, "selftest"
+        # 静音副作用：不写真实 push.log、不把远端改回 GitHub（否则演练会真的推到生产远端！
+        # ⚠ 这一步是本自检能安全存在的前提，不是"为了好看"）。
+        log = lambda *_a, **_k: None
+        rotate_log = lambda: None
+        ensure_remote = lambda: None
+        subprocess.run(("git", "checkout", "-q", "-b", "main"), cwd=str(work),
+                       capture_output=True)
+        subprocess.run(("git", "config", "user.email", "selftest@local"), cwd=str(work),
+                       capture_output=True)
+        subprocess.run(("git", "config", "user.name", "selftest"), cwd=str(work),
+                       capture_output=True)
+        for m in CAPABILITY_MARKERS:                       # 让守卫**只因媒体**拒绝
+            p = work / m
+            if m == "plugins":
+                p.mkdir(parents=True, exist_ok=True)
+            else:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("x\n", encoding="utf-8")
+        (work / "README.md").write_text("v1\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-q", "-m", "first")
+        git("remote", "add", "origin", str(bare))
+        git("push", "-q", "-u", "origin", "main")
+        base = remote_head()
+
+        # ---- ① 静态顺序断言：守卫必须出现在 push 之前 ----
+        import ast as _ast
+        src = Path(__file__).read_text(encoding="utf-8")
+        tree = _ast.parse(src)
+        main_fn = next((n for n in tree.body
+                        if isinstance(n, _ast.FunctionDef) and n.name == "main"), None)
+        gl, pl, cl = [], [], []
+        for n in _ast.walk(main_fn) if main_fn else []:
+            if not (isinstance(n, _ast.Call) and isinstance(n.func, _ast.Name)):
+                continue
+            if n.func.id == "guard_capability_repo":
+                gl.append(n.lineno)
+            elif n.func.id == "git" and n.args and getattr(n.args[0], "value", None) == "push":
+                pl.append(n.lineno)
+            elif n.func.id == "git" and n.args and getattr(n.args[0], "value", None) == "commit":
+                cl.append(n.lineno)
+        ck("守卫调用出现在 `git commit` 与 `git push` **之前**（静态顺序断言）",
+           bool(gl) and bool(pl) and bool(cl) and max(gl) < min(cl) and max(gl) < min(pl),
+           f"guard@{gl} commit@{cl} push@{pl}")
+
+        # ---- ② 失败注入：媒体文件必须被拦下，且**远端 sha 不变** ----
+        mp4 = work / "shot.mp4"
+        mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128)
+        old = time.time() - 3600                           # 避开"疑似在写"的跳过逻辑
+        os.utime(mp4, (old, old))
+        sys.argv = ["push.py"]
+        rc_bad = main()
+        ck("注入媒体 → 主流程 rc=3（守卫**中止**推送，而非'检查后照推'）",
+           rc_bad == 3, f"rc={rc_bad}")
+        ck("守卫拒绝后**远端 sha 未变**（真的没推上去 —— 来自外部事实，非自证）",
+           remote_head() == base, f"{base[:8]} vs {remote_head()[:8]}")
+
+        # ---- ③ 正向端到端：正常内容必须真推上去，且以**远端 sha** 为准 ----
+        mp4.unlink()
+        note = work / "notes.md"
+        note.write_text("v2\n", encoding="utf-8")
+        # ⚠ 必须把 mtime 拨老：刚写的文件会被"疑似正在被写"逻辑（坑 3）跳过，
+        #   那样主流程会走"无变更（已同步）"分支并**正常返回 0** ——
+        #   演练就成了**空洞断言**（rc=0 了，但其实什么都没推）。
+        #   （第一版演练正是这样"通过"的，靠下面那条"远端确实前进了"才抓出来。）
+        os.utime(note, (old, old))
+        rc_ok = main()
+        ck("正常内容 → 主流程 rc=0", rc_ok == 0, f"rc={rc_ok}")
+        ck("推送后 **remote_head() == local_head()**（外部事实核对，不是读自己写的状态）",
+           remote_head() == local_head() != "", f"{local_head()[:8]} vs {remote_head()[:8]}")
+        ck("且远端确实前进了（防「空转也报 0」的空洞通过）",
+           remote_head() != base, f"{base[:8]} vs {remote_head()[:8]}")
+    finally:
+        REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE = real
+        log, rotate_log, ensure_remote = real_log, real_rotate, real_ensure
+        d.cleanup()
+
+
 def cmd_selftest() -> int:
     """**给健康判据自己做体检** —— 四态必须真的互不相同。
 
@@ -519,6 +631,9 @@ def cmd_selftest() -> int:
 
     # ⭐ 「本地领先远端」必须可判（2026-10-01 修的真缺陷，见 _selftest_ahead 文档）
     _selftest_ahead(ck)
+
+    # ⭐ 第五轮复检（DeepSeek / GLM）：端到端真演练 + 失败注入 + 外部事实断言。
+    _selftest_guard(ck)
 
     # ⭐ SSH 命令里的 config 路径**不能有反斜杠**（会被 shell 当转义吃掉）
     #    —— 这正是"每晚备份从未真正推成功过"的根因，必须锁死。
@@ -718,5 +833,12 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as exc:                      # 任何异常都要留痕，绝不静默
+        # ⭐ 第五轮复检（DeepSeek）：关键失败**不能只写在日志文件里** ——
+        #   日志是单向增长的长文件，没人主动看；而 `push_state.json` 是**体检会读**的地方。
+        #   ⇒ 未捕获异常同样落进 last_error（--health / doctor 才看得见失败原因）。
         log(f"✗ 未捕获异常：{type(exc).__name__}: {exc}")
+        try:
+            write_state(last_error=f"未捕获异常 {type(exc).__name__}: {exc}")
+        except Exception:                         # noqa: BLE001 —— 连状态都写不了时，
+            log("✗ 连 push_state.json 都写不进去（磁盘/权限问题？）")   # 至少别静默
         sys.exit(1)

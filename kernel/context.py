@@ -31,7 +31,7 @@ from typing import Any, Callable, Iterable, Sequence
 
 __all__ = [
     "Context", "Fiber", "Plugin", "Disposable",
-    "ServiceExistsError", "ServiceMissingError", "PluginError",
+    "ServiceExistsError", "ServiceMissingError", "PluginError", "DispatchThreadError",
 ]
 
 Disposable = Callable[[], None]
@@ -39,6 +39,22 @@ Disposable = Callable[[], None]
 
 class ServiceExistsError(RuntimeError):
     """同一个 Context 作用域内重复提供同名服务且未声明 replace。"""
+
+
+class DispatchThreadError(RuntimeError):
+    """在**非主线程**里分发事件。
+
+    ⭐ 2026-10-01 第五轮复检（GLM）：本内核的 `emit` / `parallel` / `bail` / `waterfall`
+      全是**同线程同步循环**（无 threading / asyncio / executor —— 已核实）。
+      于是"在子线程里分发"的后果是**静默**的，而且两条都是本项目最怕的那类：
+        · 订阅者里抛出的 `KeyboardInterrupt` / `SystemExit` 停在子线程，
+          **主线程收不到** ⇒ 进程停不下来，而人以为已经停了；
+        · `events.emit` 的"留痕后重抛"在子线程里重抛 ⇒ **没人接**，等于白留痕。
+
+      ⚠ 同理，**在子线程里注册/卸载插件**也会让"可逆副作用"的 LIFO 撤销次序错乱。
+      ⇒ 与其等它以后静默失效，不如现在就把"**只在主线程分发**"变成**显式契约**。
+        这是"**把隐含前提写成可执行断言**"，不是新增功能。
+    """
 
 
 class ServiceMissingError(KeyError):
@@ -56,6 +72,23 @@ class PluginError(RuntimeError):
         self.plugin = plugin
         self.cause = cause
         self.traceback = "".join(traceback.format_exception(type(cause), cause, cause.__traceback__))
+
+
+def _assert_dispatch_thread(api: str) -> None:
+    """把"事件分发只在主线程"这条**隐含前提**变成**可执行断言**。
+
+    ⭐ 2026-10-01 第五轮复检（GLM）：内核分发全为同线程同步循环，
+      一旦有人在子线程里分发，中断/退出信号会**静默失效**（见 `DispatchThreadError`）。
+      ⚠ 只在**分发入口**断言：注册（`on`）不受限 —— 它不涉及时序语义，
+        而"必须主线程注册"会把某些合法用法一刀切掉，属过度约束。
+    """
+    import threading
+    cur = threading.current_thread()
+    if cur is not threading.main_thread():
+        raise DispatchThreadError(
+            f"{api}() 被从**非主线程**调用（当前线程 {cur.name!r}）—— "
+            f"本内核的事件分发是同步循环，跨线程分发会让停止/退出信号静默失效。"
+            f"若确实需要异步，请在子线程里只做计算，把分发**交回主线程**执行。")
 
 
 # --------------------------------------------------------------------------- #
@@ -415,6 +448,7 @@ class Context:
         用途：关停、统一遥测这类"我要通知所有人"的场景。Cordis 原生只有向上冒泡，
         这里的向下广播是为上面那类场景显式补的一条路径，不改变 `emit` 的语义。
         """
+        _assert_dispatch_thread("broadcast")
         for ctx in self._walk():
             for fn in ctx._bus.listeners(name):
                 fn(*args, **kwargs)
@@ -445,16 +479,19 @@ class Context:
 
     def emit(self, name: str, *args: Any, **kwargs: Any) -> None:
         """触发事件，**丢弃返回值**。近处（本作用域）优先于远处（祖先）。"""
+        _assert_dispatch_thread("emit")
         for ctx in self._chain():
             for fn in ctx._bus.listeners(name):
                 fn(*args, **kwargs)
 
     def parallel(self, name: str, *args: Any, **kwargs: Any) -> list[Any]:
         """触发事件并**收集全部返回值**（用于"各插件各自投一票"这类场景）。"""
+        _assert_dispatch_thread("parallel")
         return [fn(*args, **kwargs) for ctx in self._chain() for fn in ctx._bus.listeners(name)]
 
     def bail(self, name: str, *args: Any, **kwargs: Any) -> Any:
         """**短路**：第一个非 None 返回值即终止（用于"谁能处理谁处理"）。"""
+        _assert_dispatch_thread("bail")
         for ctx in self._chain():
             for fn in ctx._bus.listeners(name):
                 result = fn(*args, **kwargs)
@@ -464,6 +501,7 @@ class Context:
 
     def waterfall(self, name: str, *args: Any, **kwargs: Any) -> Any:
         """**串接**：上一个监听器的返回值作为下一个的入参（dsh 的中间件式改写）。"""
+        _assert_dispatch_thread("waterfall")
         value = args[0] if args else None
         for ctx in reversed(self._chain()):
             for fn in ctx._bus.listeners(name):

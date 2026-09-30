@@ -334,6 +334,49 @@ def t14_lock_verdict_single_source() -> None:
     assert classify_lock(99999999, None)[0] == "dead", "不存在的 pid → 应 dead"
 
 
+def t15_dispatch_is_main_thread_only() -> None:
+    """事件分发**只在主线程**：非主线程分发必须**显式报错**，而不是静默失效。
+
+    ⭐ 2026-10-01 第五轮复检（GLM）。本内核分发全为同步循环 ⇒ 子线程分发会让
+      `KeyboardInterrupt` / `SystemExit` 停在子线程、主线程收不到（**停不下来**），
+      且 `events.emit` 的"留痕后重抛"在子线程里**没人接**（等于白留）。
+      与其留一个静默失效的口子，不如把"只在主线程分发"写成显式契约。
+
+    ⚠ 同时断言**主线程分发照常工作** —— 否则这条守卫可能"用力过猛把正常路径也拦了"
+      （一个恒真的守卫和一个恒假的守卫一样没用）。两条一起才是反向自检。
+    """
+    import threading
+
+    from kernel.context import DispatchThreadError
+
+    root = Context(name="root")
+    seen: list[str] = []
+    root.on("e", lambda *a: seen.append("hit"))
+
+    # ① 反向自检：主线程分发必须正常
+    root.emit("e")
+    assert seen == ["hit"], f"主线程分发被误拦：{seen}"
+
+    # ② 正向：子线程分发必须报错（四种分发入口都要拦）
+    errs: list[str] = []
+
+    def worker():
+        for api in ("emit", "parallel", "bail", "waterfall", "broadcast"):
+            try:
+                getattr(root, api)("e")
+                errs.append(f"{api}:未拦")
+            except DispatchThreadError:
+                errs.append(f"{api}:OK")
+            except Exception as exc:                   # noqa: BLE001
+                errs.append(f"{api}:错类型 {type(exc).__name__}")
+
+    th = threading.Thread(target=worker, name="rogue-dispatcher")
+    th.start()
+    th.join(timeout=5)
+    bad = [e for e in errs if not e.endswith(":OK")]
+    assert not bad, f"非主线程分发未被拦下（或拦成了别的异常）：{bad}"
+
+
 def main() -> int:
     print("内核契约自测\n" + "=" * 60)
     check("1 服务默认全局可见 / isolate 才就近遮蔽", t1_service_visibility_and_isolate)
@@ -351,6 +394,7 @@ def main() -> int:
     check("12 锁四态分类（判不出 ≠ 可清理）", t12_lock_classify_four_states)
     check("13 挂载中途失败即回滚（不留半装配态）", t13_mount_failure_rolls_back)
     check("14 锁判据单源 + 四态分明（人可读时间指纹→unknown）", t14_lock_verdict_single_source)
+    check("15 事件分发仅限主线程（+ 主线程照常）", t15_dispatch_is_main_thread_only)
     print("=" * 60)
     if FAILED:
         print(f"✗ {len(FAILED)} 条契约被打破：{FAILED}")

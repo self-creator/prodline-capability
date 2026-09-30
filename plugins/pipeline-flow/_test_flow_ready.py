@@ -308,6 +308,14 @@ def main() -> int:
             kinds = {a["kind"] for a in flow.event_anomalies()}
             ck("**编号碰撞**（同一编号挂多个结果）被报出来 ⇒ 配对不再一对一，是假绿的来源",
                "duplicate_result" in kinds, str(sorted(kinds)))
+            # ⭐ 第五轮复检（DeepSeek）：碰撞必须**硬失败** ——
+            #   "报而不阻断" = 把 fail-open 从静默降级成"有噪音的放行"。
+            dups = [a for a in flow.event_anomalies() if a["kind"] == "duplicate_result"]
+            ck("碰撞被定为**硬失败**（不是'有噪音的放行'）",
+               bool(dups) and all(a.get("severity") == "hard" for a in dups), str(dups))
+            ck("`hard_anomalies()` 把碰撞计入（体检 rc 真的会因它变红）",
+               any(a["kind"] == "duplicate_result" for a in flow.hard_anomalies()),
+               str(flow.hard_anomalies()))
         finally:
             flow.event_log_path = real_log
 
@@ -475,6 +483,104 @@ def main() -> int:
            got3 == "SystemExit", got3)
         ck("**重抛时退出码原样保留**（V4 复检 · GLM：要能区分到底是哪一类中止）",
            code3 == 3, repr(code3))
+
+    # ---------- T9：判据「读取面」+ 语义版本 + 条目自摘要 + 锁残留 ----------
+    print("\nT9-① 判据实现指纹必须覆盖**运行期读取面**（不只是 import 图）")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "svc").mkdir()
+        (root / "svc" / "helper.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (root / "anchor.json").write_text("{}", encoding="utf-8")
+        (root / "doc_only.json").write_text("{}", encoding="utf-8")   # 只出现在 docstring 里
+        probe = root / "readsurface_probe.py"
+        # ⚠ 文件名刻意取得与仓库内任何真实脚本都不同：`check_refs.py` 会把
+        #   `X / "某个已存在的脚本名"` 判为跨插件引用断链（`probe.py` 就撞过），
+        #   那是**它该报的**，只是与本用例无关 ⇒ 换个不会撞名的名字，别去放宽那条检查。
+        probe.write_text(
+            '"""示例：读 doc_only.json 与 import_module("svc.helper") 都只是**文档**。"""\n'
+            "import importlib\n"
+            'DYN = importlib.import_module("svc.helper")\n'
+            'ANCHOR = "anchor.json"\n'
+            'ENV = os.environ.get("PRODLINE_FAKE_TEST")\n'
+            'ENV2 = os.environ["PRODLINE_FAKE_TEST2"]\n',
+            encoding="utf-8")
+
+        class _FakeProj:
+            CAPABILITY_ROOT = root
+
+        real_pm = flow._proj_mod
+        flow._proj_mod = lambda: _FakeProj                       # 只在本用例内重定向
+        try:
+            surf, envs = flow._read_surface(probe)
+            names = sorted(p.name for p in surf)
+            ck("**动态导入**（import_module 字符串）被纳入（旧闭包看不见它）",
+               "helper.py" in names, str(names))
+            ck("**路径字面量**（判据按名去读的锚点/阈值文件）被纳入",
+               "anchor.json" in names, str(names))
+            ck("**docstring 里的路径**被排除（用 AST 不用 grep：示例不该变依赖）",
+               "doc_only.json" not in names, str(names))
+            ck("**环境变量名**被采集（两种写法：environ.get / environ[]）",
+               envs == ["PRODLINE_FAKE_TEST", "PRODLINE_FAKE_TEST2"], str(envs))
+        finally:
+            flow._proj_mod = real_pm
+
+    print("\nT9-② 真实仓库上的读取面：环境变量名进指纹，且改动会真的改变指纹")
+    _fp = flow.gate_code_fingerprint()
+    ck("指纹里含『判据读取的环境变量名』这一项（不是只有文件哈希）",
+       flow.ENV_READS_KEY in _fp, str(sorted(_fp)[:3]))
+    ck("真实判据确实读了 PRODLINE_INTENT_GRACE_HOURS（说明这项不是空占位）",
+       "PRODLINE_INTENT_GRACE_HOURS" in flow.read_surface_envs(),
+       str(flow.read_surface_envs()))
+    ck("指纹的键只含**已知后缀**的仓库内文件 + 环境变量项（不含无后缀目录名/日志文案）",
+       all(k == flow.ENV_READS_KEY or k.endswith((".py", ".toml", ".json", ".jsonl"))
+           for k in _fp), str([k for k in _fp if not k.endswith((".py", ".toml", ".json", ".jsonl"))]))
+    ck("读取面确实抓到了**非 .py 的判据输入**（如 host.toml：只靠 import 闭包永远拿不到）",
+       any(k.endswith(".toml") for k in _fp), str(sorted(_fp)[:6]))
+
+    print("\nT9-③ 判据指纹**语义版本化**：加宽定义不得让旧结论全表作废")
+    _gc2 = flow.gate_code_fingerprint()
+    _base = {"products": {}, "inputs": {}, "gate_code": dict(_gc2), "ts": "x"}
+    ck("同版本 + 指纹未变 → 不报 STALE",
+       flow._stale(_base, {}, {}) == [], str(flow._stale(_base, {}, {})))
+    _older = {"products": {}, "inputs": {},
+              "gate_code": {k: v for k, v in _gc2.items()
+                            if k not in sorted(_gc2)[:3]}}          # 模拟"当时少看了 3 个"
+    _bad3 = flow._stale(_older, {}, {})
+    ck("**加宽定义**（旧台账少记了几个文件）→ **不判 STALE**（这是本轮要消除的痛点）",
+       _bad3 == [], str(_bad3))
+    ck("但缺口必须**可见**：`coverage_gaps` 列出那 3 项（不判红 ≠ 假装没这回事）",
+       len(flow.coverage_gaps(_older)) == min(3, len(_gc2)),
+       str(flow.coverage_gaps(_older)))
+    _v1 = {"products": {}, "inputs": {}, "gate_code": dict(_gc2), "gate_code_schema": 1}
+    ck("**语义版本不同**（旧 schema）→ 硬 STALE（判定语义变了，fail-closed 不变）",
+       any("语义版本" in b for b in flow._stale(_v1, {}, {})), str(flow._stale(_v1, {}, {})))
+    _nofp = {"products": {}, "inputs": {}}
+    ck("台账**根本没有**判据实现指纹 → 仍判 STALE（那不是'少看几个'，是当时没有这条判据）",
+       any("根本没有" in b for b in flow._stale(_nofp, {}, {})),
+       str(flow._stale(_nofp, {}, {})))
+
+    print("\nT9-④ 台账条目自摘要：事后被改动 ⇒ 条文不可信（须重验）")
+    _e = {"stage": "4", "ep": 1, "status": "PASS"}
+    _e["self_digest"] = flow._self_digest(_e)
+    ck("自摘要对原样条目成立（不是恒不等）", flow._self_digest(_e) == _e["self_digest"])
+    _e2 = dict(_e, status="FAIL")                       # 事后被改
+    ck("条目被事后改动 → 自摘要不符（⇒ 体检判 CORRUPT，不静默沿用）",
+       flow._self_digest(_e2) != _e2["self_digest"])
+
+    print("\nT9-⑤ 台账锁残留可见（否则残缺锁会让写入按设计卡住十倍超时而无从察觉）")
+    with tempfile.TemporaryDirectory() as td:
+        real_dir = flow.state_dir
+        flow.state_dir = lambda: Path(td)
+        try:
+            flow.lock_path(9, "5").write_text("999999\n12345\n", encoding="utf-8")
+            res = flow.lock_residue()
+            ck("残留锁被列出且**标为可疑**（持有者已死）",
+               len(res) == 1 and res[0]["suspicious"] and res[0]["holder_state"] == "dead",
+               str(res))
+            ck("残留锁**只报不删**（清理必须走夺锁路径，且基于『确定是残留』）",
+               flow.lock_path(9, "5").exists())
+        finally:
+            flow.state_dir = real_dir
 
     print("\n" + "─" * 72)
     print(f"通过 {_ok} ／ 失败 {_bad}")

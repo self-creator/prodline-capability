@@ -245,8 +245,12 @@ def cmd_doctor(ctx: Context, report: dict, metas: dict, args) -> int:
         #      与"编号碰撞"（同一编号挂多个结果 ⇒ "配对成功"是**假绿**）。
         if flow_mod is not None:
             anomalies = flow_mod.event_anomalies()
-            hard = [a for a in anomalies if a["kind"] in ("unfinished", "orphan_result")]
-            soft = [a for a in anomalies if a["kind"] not in ("unfinished", "orphan_result")]
+            # ⭐ 第五轮复检（DeepSeek）：`duplicate_*` 已由"警告"升为**硬失败** ——
+            #   编号碰撞时配对结论不可信，"报而不阻断 = 有噪音的放行"。
+            #   ⇒ 这里改按**判据自己的 severity 字段**分流，而不是在调用方再抄一份名单
+            #     （名单抄两份，早晚会有一次只改了其中一份）。
+            hard = [a for a in anomalies if a.get("severity") == "hard"]
+            soft = [a for a in anomalies if a.get("severity") != "hard"]
             for a in hard:
                 last = f"（最近 {a.get('ts')} 阶段 {a.get('stage')}"
                 if a["kind"] == "unfinished":
@@ -262,17 +266,31 @@ def cmd_doctor(ctx: Context, report: dict, metas: dict, args) -> int:
             if not hard and not soft:
                 print("  · 证据链无异常（无未执行的验证 / 无孤儿结果 / 无编号碰撞）")
 
-            # ②b **宽限期内、尚未有结果**的意图：信息级列出（不判失败）。
+            # ②b **宽限期内、尚未有结果**的意图：信息级列出 + **卡住时长可见**。
             #    ⭐ V4 复检（DeepSeek/GLM）：固定宽限期两头都会错 ——
             #      跑很久的阶段被假红，被杀时又晚发现。⇒ 让它**可见**，
             #      而不是靠把阈值调大来掩盖。
+            #    ⭐ 第五轮复检（DeepSeek）：只"列出"不够，要报出**到底等了多久**。
+            #    ⚠ 刻意**不**把"超过宽限期一半"计入 problems（那会改 rc）：
+            #      "在宽限期内"按定义就是"我们已约定这属正常"，再据此报红
+            #      等于把上一轮刚消掉的**假红灯**重新装回来。
+            #      故这里的定位是**可观测**（每次体检都打印具体时长），
+            #      而"真的卡住"由 `unfinished`（超过宽限期）硬失败承接。
             pend = flow_mod.pending_intents()
             if pend:
+                g = flow_mod.intent_grace_hours()
+                longest = flow_mod.longest_pending_hours()
                 print(f"  · 宽限期内、尚无结果的验证 {len(pend)} 次"
-                      f"（{flow_mod.intent_grace_hours():g}h 内，视为正在跑）：")
+                      f"（{g:g}h 内，视为正在跑）：")
                 for p in pend[:3]:
                     print(f"      阶段 {p.get('stage')}　{p.get('ts')}　"
                           f"{p.get('age_hours')} 小时前")
+                if longest is not None:
+                    mark = "⚠ 已超过宽限期一半，接近硬失败" if longest > g / 2 else "正常"
+                    print(f"      最长等待 {longest:.2f}h / 宽限 {g:g}h —— {mark}")
+                    if longest > g / 2:
+                        notes.append(f"有验证意图已等待 {longest:.2f}h（宽限 {g:g}h）："
+                                     f"接近卡住，但仍在约定宽限内（不判失败）")
 
         # ②c **兜底留痕**：证据彻底写不进事件日志时，flowhook 会落一份到临时目录。
         #    ⭐ V4 复检（GLM）：只打 stdout 标记，采集没覆盖那个终端时等效无人看见。
@@ -313,18 +331,70 @@ def cmd_doctor(ctx: Context, report: dict, metas: dict, args) -> int:
                     # 非 CORRUPT 的条目还必须带判据实现指纹（否则是"未经新判据校验"）
                     if e.get("status") != "CORRUPT" and "gate_code" not in e:
                         miss.append("gate_code")
+                    # ⭐ 第五轮复检（DeepSeek / GLM）：条目**自摘要**由写方落盘，
+                    #   体检端**独立重算**比对 —— 防"文件事后被改动/截断/手工编辑"。
+                    #   ⚠ 与"写后读回"互补而非重复：那个查"写的当时有没有被覆盖"。
+                    if e.get("status") != "CORRUPT":
+                        if "self_digest" not in e:
+                            miss.append("self_digest")
+                        elif e["self_digest"] != flow_mod._self_digest(e):
+                            miss.append("self_digest**不符**（条目被事后改动）")
                     if miss:
                         broken.append(f"{k}（缺 {'/'.join(miss)}）")
                 if broken:
-                    print(f"  ⚠ 台账有 {len(broken)} 条**结构不完整**：{'；'.join(broken[:3])}")
+                    print(f"  ⚠ 台账有 {len(broken)} 条**结构不完整/被改过**："
+                          f"{'；'.join(broken[:3])}")
                     print("      → 修法：`flow.py --rebuild`（批量重验，按风险排序；"
                           "**不动判据**）。典型成因是升级后旧台账缺新字段。")
                     problems.append(
-                        f"验证台账 {len(broken)} 条结构不完整"
-                        f"（缺 status/stage/ts/指纹 等）→ 这些结论**不得当作有效**："
+                        f"验证台账 {len(broken)} 条结构不完整或自摘要不符"
+                        f"（缺 status/stage/ts/指纹/自摘要 等）→ 这些结论**不得当作有效**："
                         f"{'、'.join(broken[:5])}（修法：flow.py --rebuild）")
+                else:
+                    print(f"  · 台账 {len(ent)} 条结构完整，自摘要独立复核一致")
+
+                # ③c **判据覆盖缺口**（指纹定义曾加宽）：不判 STALE，但**必须可见**。
+                #    ⭐ 第五轮复检（三家一致）把"加宽定义 ⇒ 全表作废"判为痛点。
+                #      放宽之后**不能**顺手把缺口藏起来 —— 那只是把"红色可闻"
+                #      换成"绿色静默"。⇒ 这里显式列出，并指向差分重验通道。
+                gapped = []
+                for k, e in ent.items():
+                    if e.get("status") != "PASS":
+                        continue
+                    gaps = flow_mod.coverage_gaps(e)
+                    if gaps:
+                        gapped.append(f"{k}（{len(gaps)} 项）")
+                if gapped:
+                    print(f"  ⚠ 台账 {len(gapped)} 条的判据覆盖有缺口（指纹定义后加宽）："
+                          f"{'、'.join(gapped[:4])}")
+                    print("      → 不判 STALE（只是「当时少看了几个文件」），"
+                          "但建议跑 `flow.py --rebuild` 做**差分重验**")
+                    notes.append(f"判据覆盖缺口 {len(gapped)} 条（"
+                                 f"{'、'.join(gapped[:4])}）→ 建议 --rebuild 差分复核")
             except Exception as exc:                          # noqa: BLE001
                 notes.append(f"台账结构复核失败（{type(exc).__name__}: {exc}）")
+
+        # ③d **台账锁残留**（第五轮复检 · DeepSeek）：`_EntryLock` 在"身份判不出"时
+        #    要等到 timeout×10 才夺锁 —— 这是**刻意**用可用性换"不误夺活锁"。
+        #    但那个代价必须**可观测**，否则夜里一个残缺锁文件就能让写入按设计卡住，
+        #    而没有任何地方看得出来。
+        if flow_mod is not None:
+            try:
+                residue = flow_mod.lock_residue()
+                suspicious = [r for r in residue if r.get("suspicious")]
+                if residue:
+                    print(f"  · 发现 {len(residue)} 个台账锁文件"
+                          f"（可疑 {len(suspicious)}）：")
+                    for r in residue[:4]:
+                        print(f"      {r['name']}　龄期 {r['age_s']}s　"
+                              f"持有者 {r['holder_state']}（{r['why']}）")
+                if suspicious:
+                    problems.append(
+                        f"有 {len(suspicious)} 个**疑似残留**的台账锁（持有者已死/编号被复用）"
+                        f"→ 会阻塞后续验证写入：{'、'.join(r['name'] for r in suspicious[:3])}"
+                        f"（修法：确认无在跑的验证后删掉这些 .lock）")
+            except Exception as exc:                          # noqa: BLE001
+                notes.append(f"台账锁残留检查失败（{type(exc).__name__}: {exc}）")
 
         if not problems and state == "OK" and not missing:
             print("  · 无「未执行的验证」、无证据链异常")

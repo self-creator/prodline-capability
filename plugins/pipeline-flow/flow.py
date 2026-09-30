@@ -173,8 +173,15 @@ class _EntryLock:
                         pass
                     continue
                 if time.time() - t0 > self.timeout:
+                    # ⭐ 第五轮复检（DeepSeek）：把"**卡了多久**"写进报错 ——
+                    #   只报"超时"无法区分"刚超"与"按硬阈值卡了十倍"。
+                    waited = time.time() - t0
                     raise TimeoutError(
-                        f"等台账锁超时 {self.timeout}s：{self.path.name}（{state}：{why}）")
+                        f"等台账锁超时：已等待 {waited:.1f}s（阈值 {self.timeout}s）；"
+                        f"锁 {self.path.name} 年龄 "
+                        f"{'未知' if age is None else f'{age:.1f}s'}；"
+                        f"持有者判定 = {state}（{why}）"
+                        f"{'；怀疑残留锁：可核对后手工删除该 .lock' if state == 'unknown' else ''}")
                 time.sleep(0.05)
 
     def __exit__(self, *exc):
@@ -190,6 +197,41 @@ class _EntryLock:
 
 def lock_path(ep: int, stage_id: str) -> Path:
     return state_dir() / f"E{ep}_{stage_id}.lock"
+
+
+def lock_residue() -> list[dict]:
+    """扫描残留的台账锁（`E*_*.lock`）→ 每条含龄期与持有者判定。
+
+    ⭐ 第五轮复检（DeepSeek）：`_EntryLock` 在"身份判不出（`unknown`）"时会等到
+      `timeout*10` 才夺锁 —— 也就是**引入了"可用性损失"**换取"不误夺活锁"。
+      这个取舍本身正确，但**它必须可观测**：否则无人值守的夜里，
+      一个残缺锁文件就能让写入**按设计卡住十倍超时**，而没有任何地方看得出来。
+      ⇒ 锁龄期 + 持有者四态在这里被**显式报出**，体检据此报警。
+    ⚠ 本函数**只读、只报**，绝不清理（清理属于 `_EntryLock` 的夺锁路径，
+      且必须基于"确定是残留"）。
+    """
+    import time
+    from services import process as _proc
+    d = state_dir()
+    if not d.is_dir():
+        return []
+    out: list[dict] = []
+    for f in sorted(d.glob("E*_*.lock")):
+        try:
+            age = time.time() - f.stat().st_mtime
+        except OSError:
+            continue
+        try:
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        pid = int(lines[0]) if lines and lines[0].strip().isdigit() else None
+        tok = int(lines[1]) if len(lines) > 1 and lines[1].strip().isdigit() else None
+        state, why = _proc.classify_lock(pid, tok)
+        out.append({"name": f.name, "age_s": round(age, 1),
+                    "holder_pid": pid, "holder_state": state, "why": why,
+                    "suspicious": state in ("dead", "stale") or age > 20 * 10})
+    return out
 
 
 def save_entry(ep: int, stage_id: str, entry: dict) -> None:
@@ -306,6 +348,24 @@ def _md5_of(p: Path) -> str:
 GATE_PLUGIN_DIRS = ("stage-gates", "qc-gate")
 
 
+#: 判据实现指纹的**语义版本**（**人工递增**，只在"判定语义"变了时才 +1）。
+#:
+#: ⭐ 2026-10-01 第五轮复检（混元 / DeepSeek / GLM **三家一致**）：
+#:   之前"**完善指纹定义本身 ⇒ 全部既有结论作废**"（本轮已实际触发第二次）。
+#:   根因是把"**指纹集合加宽**"也当成 STALE 信号 —— 于是每改一次判据，
+#:   整张台账全红，而**红得没有信息量**（它并没有指出任何一条结论真的变过）。
+#:   ⇒ 分离两件事：
+#:     · **语义版本**（本常量）：判定**语义**变化 ⇒ 旧结论**真的**不再可靠 ⇒ 全表作废（fail-closed 不变）；
+#:     · **实现指纹**（`gate_code_fingerprint`）：同一语义下的实现变化 ⇒
+#:       只作废"**已被旧台账记录过的文件**"确实变了的那些阶段；
+#:       只是"**指纹集合加宽**"（验证后才纳入的文件）⇒ **不判 STALE**，
+#:       转为 `coverage_gaps()` 信息级 + `--rebuild` 差分重验。
+#:   ⚠ **递增纪律**：改了 `_stale` 的比较语义、`STAGES` 的关卡区间、
+#:     或任何门禁的**判定阈值**，都必须 +1；只做重构/日志/性能优化则**不动**。
+#:     台账里没有 `gate_code_schema` 的旧条目按"视同现行"处理（否则会再触发一次全表红）。
+GATE_CODE_SCHEMA = 2
+
+
 def _under_root(p: Path, root: Path) -> bool:
     try:
         return root == p or root in p.parents
@@ -361,7 +421,149 @@ def _repo_imports(src: Path) -> list[Path]:
 
 
 #: 依赖闭包缓存（进程内一次算完；跨进程重算，故不存在"改了代码还用旧闭包"）
-_GATE_CODE_CACHE: list[Path] | None = None
+_GATE_CODE_CACHE: tuple[list[Path], list[str]] | None = None
+
+
+#: 路径字面量只有**像仓库内文件**才纳入读取面（后缀白名单）——
+#: 否则每条日志文案都会被当成依赖，指纹虚胖 ⇒ 改一句提示就 STALE（等于另一种伪红）。
+_READ_PATH_SUFFIXES = (".py", ".toml", ".json", ".jsonl")
+
+
+def _string_constants(src: Path) -> list[str]:
+    """AST 取该文件的字符串常量（**排除文档字符串**）。
+
+    ⚠ 排除 docstring 是刻意的：本项目已有"**正则扫原文会把注释/示例当真实引用**"的教训，
+      docstring 里的路径示例同理 —— 把它当依赖会让指纹虚胖。
+      所以"扫字符串常量"必须用 **AST + 排除 docstring**，不是 grep 原文。
+    """
+    import ast
+    try:
+        tree = ast.parse(src.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return []
+    doc_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = getattr(node, "body", None) or []
+            if (body and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                doc_ids.add(id(body[0].value))
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                and id(node) not in doc_ids):
+            out.append(node.value)
+    return out
+
+
+def _dyn_import_names(src: Path) -> list[str]:
+    """`importlib.import_module("x")` / `__import__("x")` 里的**模块名**。
+
+    ⭐ 这类"动态导入"不是 AST `Import` 节点 ⇒ 旧闭包**永远看不到它**，
+      而它是**真实运行期依赖**（本项目的插件按名加载）。这就是复检所说的残留洞之一。
+    """
+    import ast
+    try:
+        tree = ast.parse(src.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return []
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        a0 = node.args[0]
+        if not (isinstance(a0, ast.Constant) and isinstance(a0.value, str)):
+            continue
+        fn = node.func
+        fname = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+        if fname in ("import_module", "__import__"):
+            out.append(a0.value)
+    return out
+
+
+def _env_read_names(src: Path) -> list[str]:
+    """判据**读取的环境变量名**（`os.environ.get("X")` / `os.environ["X"]` / `os.getenv("X")`）。
+
+    ⭐ 进指纹的是**变量名**（判据的"读取面"），**不是它的值**：
+      名字变了 = 判据改了看法（语义面）；值变了 = 运行参数变了（那是**输入**，
+      另有 `stage_inputs` 管）。二者混在一起会让"今晚改了环境变量"也刷出伪 STALE。
+    """
+    import ast
+    try:
+        tree = ast.parse(src.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return []
+    out: list[str] = []
+    for node in ast.walk(tree):
+        # 形态一：os.environ["X"] / environ["X"]
+        if isinstance(node, ast.Subscript):
+            base = node.value
+            bname = base.attr if isinstance(base, ast.Attribute) else (
+                base.id if isinstance(base, ast.Name) else "")
+            if bname == "environ" and isinstance(node.slice, ast.Constant) \
+                    and isinstance(node.slice.value, str):
+                out.append(node.slice.value)
+            continue
+        # 形态二：os.environ.get("X") / os.getenv("X") / environ.setdefault("X", ...)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                and node.func.attr in ("get", "getenv", "setdefault") and node.args:
+            base = node.func.value
+            bname = base.attr if isinstance(base, ast.Attribute) else (
+                base.id if isinstance(base, ast.Name) else "")
+            if bname == "environ" or node.func.attr == "getenv":
+                a0 = node.args[0]
+                if isinstance(a0, ast.Constant) and isinstance(a0.value, str):
+                    out.append(a0.value)
+    return out
+
+
+def _module_to_file(mod: str, root: Path, near: Path) -> Path | None:
+    """模块名 → 仓库内文件（与 `_repo_imports` 同一套解析规则，避免两处口径不一）。"""
+    rel = mod.replace(".", "/")
+    for c in (root / (rel + ".py"), root / rel / "__init__.py",
+              near / (rel + ".py"), near / rel / "__init__.py"):
+        try:
+            if c.is_file() and _under_root(c.resolve(), root):
+                return c.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _read_surface(src: Path) -> tuple[list[Path], list[str]]:
+    """单个文件的**非 import 读取面** → `(仓库内文件, 环境变量名)`。
+
+    ⭐ 2026-10-01 第五轮复检（DeepSeek 与 GLM **各自独立**命中同一洞）：
+      只沿 AST import 传播的闭包**漏掉运行期耦合** ——
+        · `import_module("插件名")` 式**动态导入**；
+        · 按**路径字面量**去读的阈值/锚点文件（如 `_identity_anchors.json`）——
+          它是**判据输入**却没有任何 `stage_inputs` 声明，于是"改了锚点、台账还绿"；
+        · 判据据以改变行为的**环境变量名**。
+      改这些都不动 import 图 ⇒ 指纹不变 ⇒ V3-② 那条判据的洞可以原样复现。
+      ⇒ 把这三类都纳入闭包；并对每条加**注入必红**元测试（见 `_test_flow_ready.py`）。
+    """
+    root = _proj_mod().CAPABILITY_ROOT.resolve()
+    near = src.parent
+    files: list[Path] = []
+    for mod in _dyn_import_names(src):
+        f = _module_to_file(mod, root, near)
+        if f and f not in files:
+            files.append(f)
+    for s in _string_constants(src):
+        t = s.strip()
+        if not t or len(t) > 200 or any(ch in t for ch in "\n\r\t"):
+            continue
+        if not t.endswith(_READ_PATH_SUFFIXES):
+            continue
+        for c in ((root / t), (near / t)):
+            try:
+                if c.is_file() and _under_root(c.resolve(), root) and c.resolve() not in files:
+                    files.append(c.resolve())
+                    break
+            except OSError:
+                continue
+    return files, sorted(set(_env_read_names(src)))
 
 
 def gate_code(use_cache: bool = True) -> list[Path]:
@@ -379,7 +581,7 @@ def gate_code(use_cache: bool = True) -> list[Path]:
     """
     global _GATE_CODE_CACHE
     if use_cache and _GATE_CODE_CACHE is not None:
-        return _GATE_CODE_CACHE
+        return _GATE_CODE_CACHE[0]
     P = _proj_mod()
     root = P.CAPABILITY_ROOT.resolve()
     # ⚠ 种子必须包含 **flow.py 自己**：它才是"结论是否仍然有效"的判定实现
@@ -397,6 +599,7 @@ def gate_code(use_cache: bool = True) -> list[Path]:
             seeds += [p.resolve() for p in dd.glob("*.py")
                       if not p.name.startswith("_test_")]
     seen: set[Path] = set()
+    envs: set[str] = set()
     queue = list(seeds)
     while queue and len(seen) <= 400:                  # 上限：防止依赖环/意外爆量
         f = queue.pop()
@@ -404,12 +607,22 @@ def gate_code(use_cache: bool = True) -> list[Path]:
             continue
         seen.add(f)
         queue += [d for d in _repo_imports(f) if d not in seen]
-    _GATE_CODE_CACHE = sorted(p for p in seen if _under_root(p, root))
-    return _GATE_CODE_CACHE
+        # ⭐ 运行期读取面（动态导入 / 路径字面量 / 环境变量名）—— 见 `_read_surface`
+        rf, re_ = _read_surface(f)
+        queue += [d for d in rf if d not in seen]
+        envs |= set(re_)
+    _GATE_CODE_CACHE = (sorted(p for p in seen if _under_root(p, root)), sorted(envs))
+    return _GATE_CODE_CACHE[0]
+
+
+def read_surface_envs() -> list[str]:
+    """判据读取的环境变量**名**（进指纹；进的是名字，不是值）。"""
+    gate_code()
+    return list(_GATE_CODE_CACHE[1]) if _GATE_CODE_CACHE else []
 
 
 def gate_code_fingerprint() -> dict:
-    """判据实现的内容指纹（md5）。
+    """判据实现的内容指纹（md5）+ **读取面**（环境变量名，见 `_read_surface`）。
 
     ⭐ 2026-10-01 V3 复检（GLM）指出：旧台账只记"判据**输入**指纹"，
       漏了"判据**实现**指纹" —— 于是**门禁代码修完之后，之前那个 PASS 仍被当成有效**，
@@ -418,6 +631,11 @@ def gate_code_fingerprint() -> dict:
     ⚠ 用 **md5 而不是 mtime**：门禁脚本都是小文件，哈希成本可忽略；
       而 mtime 会因为重新检出/复制整片变化 → 制造**伪 STALE**，
       把总闸长期刷红之后就没人看了（这正是 DeepSeek 提醒的反面风险）。
+
+    ⭐ 第五轮复检（DeepSeek / GLM）把"依赖闭包只收 import"判为**残留洞** ⇒
+      现为"**import 闭包 ∪ 运行期读取面**"。⚠ 注意断言与实现的错位：
+      指纹**不含**判据读取的**文件内容**（那是 `stage_inputs` 的职责），
+      它含的是"**读了哪些东西**"这个集合本身。
     """
     P = _proj_mod()
     out = {}
@@ -426,7 +644,29 @@ def gate_code_fingerprint() -> dict:
             out[f.relative_to(P.CAPABILITY_ROOT).as_posix()] = _md5_of(f)
         except OSError:
             out[f.name] = "UNREADABLE"
+    envs = read_surface_envs()
+    if envs:
+        # 值是**名字的拼接**（不是哈希）：STALE 消息里要能直接看出"多了/少读了哪个变量"。
+        out[ENV_READS_KEY] = ",".join(envs)
     return out
+
+
+#: 指纹里代表"判据读取的环境变量名清单"的伪条目（不是文件，故用醒目键名）
+ENV_READS_KEY = "__env_reads__"
+
+
+def coverage_gaps(entry: dict) -> list[str]:
+    """台账**没覆盖到**的现行判据实现项（指纹定义曾被加宽）。
+
+    ⭐ 2026-10-01 第五轮复检（混元 / DeepSeek / GLM 三家一致）：
+      **加宽指纹定义本身不应让旧结论作废** —— 那只是"当时少看了几个文件"，
+      并不能推出"结论已错"。但**也不能假装没这回事**：
+      ⇒ 不判 STALE，改为**显式列出**（信息级），并让 `--rebuild` 对存在缺口的阶段
+        做**差分重验**（新旧结论不一致才升级处理）。**缺口可见 + 可重验**，而非一刀切全红。
+    """
+    now = set(gate_code_fingerprint())
+    old = set(entry.get("gate_code") or {})
+    return sorted(now - old)
 
 
 def _stale(entry: dict, now_fp: dict, now_ifp: dict | None = None,
@@ -436,15 +676,32 @@ def _stale(entry: dict, now_fp: dict, now_ifp: dict | None = None,
     `now_fp` = 产物指纹；`now_ifp` = **非产物输入**指纹（声明表/台账/数据包）。
     两者任一变化都必须让结论失效 —— 「产物没变」不等于「结论仍然成立」。
     **再加上判据实现指纹** —— 「判据代码变了」同样让旧结论失效。
+
+    ⭐ 2026-10-01 第五轮复检（三家一致）修订判据实现那一段：**加宽定义 ≠ 结论作废**。
+      · 语义版本（`gate_code_schema`）**不同** → 硬 STALE（判定语义变了，fail-closed 不变）；
+      · 同版本下，**已被旧台账记录过的文件** md5 变了 → 硬 STALE（真的改过）；
+      · 同版本下，**只在现行集合里、旧台账没记过** → **不判 STALE**
+        （只是"当时少看了几个文件"）→ 由 `coverage_gaps()` 显式列出 + `--rebuild` 差分重验。
+    ⚠ 旧条目若**完全没有** `gate_code`（早于该判据引入）→ 仍判 STALE：那不是"少看几个"，
+      是"当时根本没有这条判据"，两种情形不能混。
     """
     bad = _diff(entry.get("products") or {}, now_fp, use_md5, "产物")
     if now_ifp is not None:
         bad += _diff(entry.get("inputs") or {}, now_ifp, False, "判据输入")
+    old_schema = entry.get("gate_code_schema")
+    if old_schema is not None and int(old_schema) != GATE_CODE_SCHEMA:
+        bad.append(f"判据语义版本变更（台账 {old_schema} → 现行 {GATE_CODE_SCHEMA}）")
     old_code = entry.get("gate_code") or {}
     now_code = gate_code_fingerprint()
+    if not old_code:
+        bad.append("判据实现指纹（台账**根本没有**该字段 ⇒ 早于本判据引入，须重验）")
+        return bad
     for rel, h in now_code.items():
-        if old_code.get(rel) != h:
-            bad.append(f"判据实现 {rel}（{'验证后被改动' if rel in old_code else '验证后才纳入指纹'}）")
+        if rel not in old_code:
+            continue                       # ⭐ 加宽指纹不判 STALE（见 coverage_gaps）
+        if old_code[rel] != h:
+            label = "读取的环境变量名" if rel == ENV_READS_KEY else f"判据实现 {rel}"
+            bad.append(f"{label}（验证后被改动）")
     for rel in old_code:
         if rel not in now_code:
             bad.append(f"判据实现 {rel}（验证后已消失）")
@@ -529,6 +786,23 @@ def verify_stage(st: dict, ep: int, use_md5: bool = False, timeout: int = 3600) 
     return _record(st, ep, status, p.returncode, tail, prods, use_md5)
 
 
+def _self_digest(entry: dict) -> str:
+    """条目**自身**的内容摘要（算的时候排除 `self_digest` 键本身）。
+
+    ⭐ 2026-10-01 第五轮复检（DeepSeek / GLM 各自建议）：写方把内容摘要随条目落盘，
+      体检端**独立重算**并比对 —— 这与"写后读回"互补：
+        · 写后读回：防"我写的和别人并发覆盖"（**当时**）；
+        · 自摘要：防"文件**事后**被改动/截断/手工编辑"（**之后**）。
+      两者都不能替代对方，所以都要有。
+    ⚠ 摘要不是防篡改（没有密钥），它是**完整性**判据：不一致 ⇒ 条文不可信 ⇒ 须重验。
+    """
+    import hashlib
+    import json as _json
+    body = {k: v for k, v in entry.items() if k != "self_digest"}
+    blob = _json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.md5(blob.encode("utf-8")).hexdigest()
+
+
 def _record(st: dict, ep: int, status: str, rc: int, note: str,
             prods: list[Path] | None = None, use_md5: bool = False) -> dict:
     import time
@@ -545,7 +819,10 @@ def _record(st: dict, ep: int, status: str, rc: int, note: str,
              "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
              "products": fp, "inputs": ifp,
              # ⭐ 判据**实现**指纹（2026-10-01 V3 复检）：门禁代码一改，旧 PASS 即作废。
-             "gate_code": gate_code_fingerprint()}
+             "gate_code": gate_code_fingerprint(),
+             # ⭐ 判据实现指纹的**语义版本**（第五轮复检）：让"完善定义"不再全表清空。
+             "gate_code_schema": GATE_CODE_SCHEMA}
+    entry["self_digest"] = _self_digest(entry)   # 条目自摘要（体检端独立重算比对）
     save_entry(ep, st["id"], entry)          # 一阶段一文件，原子替换
     return entry
 
@@ -574,6 +851,11 @@ def ready(ep: int, stages: list[dict] | None = None, use_md5: bool = False) -> t
         elif entry.get("status") != STATUS_PASS:
             row["status"] = entry.get("status") or "ERROR"
             row["why"] = (entry.get("note") or "")[:200] or f"rc={entry.get('rc')}"
+        elif entry.get("self_digest") and entry.get("self_digest") != _self_digest(entry):
+            # ⭐ 条目**事后被改动**（手工编辑/截断/并发覆盖的尾巴）⇒ 条文不可信 ⇒ 须重验。
+            #   不是 STALE（那说的是"前提变了"），而是"**这条结论本身不可信**"。
+            row["status"] = "CORRUPT"
+            row["why"] = "台账条目自摘要不符（文件被事后改动）⇒ 须重跑该阶段验证"
         else:
             # 最后阶段放行前**复核内容哈希**（其余阶段用 mtime+size，够用且快）。
             bad = _stale(entry, fingerprint(prods), fingerprint(inps),
@@ -584,6 +866,12 @@ def ready(ep: int, stages: list[dict] | None = None, use_md5: bool = False) -> t
             else:
                 row["status"] = STATUS_PASS
                 row["why"] = f"验证于 {entry.get('ts')}"
+                # ⭐ 指纹**覆盖缺口**（定义加宽）→ 不判 STALE，但必须**可见**，
+                #   由 `--rebuild` 差分重验。藏起来 = 把"少看了几个文件"变成永久的静默。
+                gaps = coverage_gaps(entry)
+                if gaps:
+                    row["coverage_gaps"] = gaps
+                    row["why"] += f"（⚠ 判据覆盖缺口 {len(gaps)} 项，建议 --rebuild 差分复核）"
         rows.append(row)
     return all(r["status"] == STATUS_PASS for r in rows), rows
 
@@ -649,20 +937,27 @@ def _pair_events(rows: list[dict]) -> tuple[dict, dict]:
 
 
 def event_anomalies(grace_hours: float | None = None) -> list[dict]:
-    """证据链的**异常清单**（三类）—— 体检据此判硬失败/警告。
+    """证据链的**异常清单**（四类）—— 体检据此判硬失败/警告。
 
     | kind | 含义 | 严重度 |
     |---|---|---|
     | `unfinished` | 有意图、无结果、且超过宽限期 | **硬失败**（产出方或验证中途死了） |
     | `orphan_result` | 有结果、**却找不到对应意图** | **硬失败**（意图写失败/日志被截断 ⇒ 配对链断了） |
-    | `duplicate_result` | 同一 `run_id` 挂了**多个**结果 | 警告（配对不再是一对一 ⇒ 可能是碰撞） |
-    | `duplicate_intent` | 同一 `run_id` 出现**多次意图** | 警告（同上） |
+    | `duplicate_result` | 同一 `run_id` 挂了**多个**结果 | **硬失败**（配对不再一对一 ⇒ 结论不可信） |
+    | `duplicate_intent` | 同一 `run_id` 出现**多次意图** | **硬失败**（同上） |
 
     ⭐ 2026-10-01 **V4 复检（DeepSeek / GLM）**：
       · 旧版只判"有意图无结果"，**没定义"有结果无意图"** ——
         而意图写失败（或日志被截断）时，那半条链会**静默消失**，
         与 V3-① 要堵的 fail-open 同型；
       · 编号若碰撞，"配对成功"仍是**假绿** ⇒ 必须做**一对一**校验。
+
+    ⭐ **第五轮复检（DeepSeek）把两条 `duplicate_*` 从"警告"改判为硬失败**，理由成立：
+      "**报出但不阻断 = 把 fail-open 从静默降级成「有噪音的放行」**"。
+      编号碰撞时**配对结论本身不可信**，而这一对判据存在的全部意义就是"配对可信" ——
+      放过它，等于给 V4-2（防碰撞）开了个后门。⇒ 四类**同为硬失败**。
+      （`severity` 字段保留并显式写出，是为了让"哪类多严重"是**可读的契约**，
+        而不是散在调用方的 if 里；改策略时只改这一处。）
     """
     g = intent_grace_hours() if grace_hours is None else grace_hours
     rows, _diag = read_events()
@@ -671,24 +966,45 @@ def event_anomalies(grace_hours: float | None = None) -> list[dict]:
     for rid, rs in results.items():
         if rid not in intents:
             first = rs[0]
-            out.append({"kind": "orphan_result", "run_id": rid,
+            out.append({"kind": "orphan_result", "severity": "hard", "run_id": rid,
                         "stage": first.get("stage"), "ep": first.get("ep"),
                         "why": "有结果、但没有对应意图（意图写失败或日志被截断 ⇒ 配对链断了）"})
         if len(rs) > 1:
-            out.append({"kind": "duplicate_result", "run_id": rid, "count": len(rs),
-                        "why": f"同一编号挂了 {len(rs)} 个结果（配对不再一对一，疑编号碰撞）"})
+            out.append({"kind": "duplicate_result", "severity": "hard", "run_id": rid,
+                        "count": len(rs),
+                        "why": f"同一编号挂了 {len(rs)} 个结果（配对不再一对一 ⇒ 结论不可信）"})
     for rid, ins in intents.items():
         if len(ins) > 1:
-            out.append({"kind": "duplicate_intent", "run_id": rid, "count": len(ins),
-                        "why": f"同一编号出现 {len(ins)} 次意图（疑编号碰撞）"})
+            out.append({"kind": "duplicate_intent", "severity": "hard", "run_id": rid,
+                        "count": len(ins),
+                        "why": f"同一编号出现 {len(ins)} 次意图（配对不再一对一 ⇒ 结论不可信）"})
         if rid in results:
             continue
         age = _age_hours(ins[0].get("ts"))
         if age is not None and age < g:
             continue                      # 可能正在跑，不算异常（下面 pending 会列出来）
-        out.append({**ins[0], "kind": "unfinished", "age_hours": None if age is None else round(age, 2),
+        out.append({**ins[0], "kind": "unfinished", "severity": "hard",
+                    "age_hours": None if age is None else round(age, 2),
                     "why": "有意图、无结果、且超过宽限期 ⇒ 产出方或验证中途死了"})
     return out
+
+
+def hard_anomalies(grace_hours: float | None = None) -> list[dict]:
+    """`event_anomalies` 里**硬失败**那些（体检 rc 据此判）。"""
+    return [a for a in event_anomalies(grace_hours) if a.get("severity") == "hard"]
+
+
+def longest_pending_hours(grace_hours: float | None = None) -> float | None:
+    """宽限期内未完成意图的**最长已等待时长**（小时）；没有则 `None`。
+
+    ⭐ 第五轮复检（DeepSeek / GLM）：只"列出" pending 意图不够 ——
+      报不出"**到底卡了多久**"就等于没有可观测的卡住度量。
+      体检据此在超过宽限期一半时发**警告**（还没到硬失败，但已经不正常）。
+      ⚠ 阈值取 `g/2` 而非固定值：宽限期本身可配，硬编码一半的绝对值会与之脱节。
+    """
+    pend = pending_intents(grace_hours)
+    ages = [p.get("age_hours") for p in pend if p.get("age_hours") is not None]
+    return max(ages) if ages else None
 
 
 def pending_intents(grace_hours: float | None = None) -> list[dict]:
@@ -858,10 +1174,14 @@ def main(argv: list[str] | None = None) -> int:
             return ready(a.ep, use_md5=a.md5)
 
         ok, rows = _run()
+        # ⭐ 第五轮复检：**覆盖缺口**也要进重验队列（差分重验）——
+        #   它们现在是 PASS（不判 STALE），但"当时少看了几个文件"必须被**实际复核一次**，
+        #   否则"加宽指纹"就只是把缺口从"红色可闻"改成了"绿色静默"。
         order = {"FAIL": 0, "ERROR": 1, "CORRUPT": 2, "UNVERIFIED": 3,
-                 "STALE": 4, "NEVER": 5, "MISSING": 9}
-        todo = sorted((r for r in rows if r["status"] != STATUS_PASS),
-                      key=lambda r: order.get(r["status"], 6))
+                 "STALE": 4, "GAPPED": 5, "NEVER": 6, "MISSING": 9}
+        todo = sorted((r for r in rows
+                       if r["status"] != STATUS_PASS or r.get("coverage_gaps")),
+                      key=lambda r: order.get(r.get("coverage_gaps") and "GAPPED" or r["status"], 6))
         if not todo:
             print(f"✓ 第 {a.ep} 集全部阶段已新鲜 PASS，无需重验。")
             return 0
@@ -873,7 +1193,8 @@ def main(argv: list[str] | None = None) -> int:
             if r["status"] == "MISSING":
                 print(f"  · [阶段 {r['id']}] {r['status']} —— {r['why']}（跳过）")
                 continue
-            print(f"  ─ 重验 [阶段 {r['id']}]（{r['name']}）　原状态 {r['status']}：{r['why'][:80]}")
+            tag = "差分重验（判据覆盖缺口）" if r.get("coverage_gaps") else "重验"
+            print(f"  ─ {tag} [阶段 {r['id']}]（{r['name']}）　原状态 {r['status']}：{r['why'][:80]}")
             res = verify_stage(STAGE_BY_ID[r["id"]], a.ep, use_md5=a.md5)
             print(f"     → {res['status']}　{(res.get('note') or '')[:160]}")
         ok, rows = _run()
