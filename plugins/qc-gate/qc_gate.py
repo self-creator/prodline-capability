@@ -547,7 +547,7 @@ def do_erase_exec(src, r5):
         return {"status": "SKIP"}
     f0, f1 = max(0, hot[0] - 2), hot[-1] + 2
     out = src.with_name(src.stem + "_擦字.mp4")
-    cmd = [VSR_PY, str(HERE / "erase_text.py"), "--video", str(src),
+    cmd = [VSR_PY, str(_proj_mod().plugin_file("erase_text.py")), "--video", str(src),
            "--out", str(out), "--frames", f"{f0}-{f1}", "--fast-det"]
     print(f"  ⇢ 调擦字：{os.path.basename(VSR_PY)} erase_text.py --frames {f0}-{f1}")
     p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")

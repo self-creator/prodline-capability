@@ -84,6 +84,30 @@ SCRIPT = PROJ / "编剧"
 STORYBOARD = PROJ / "分镜"
 
 
+def plugin_file(name: str) -> Path:
+    """按文件名在 `plugins/*/` 下定位脚本/资源（**跨插件引用的唯一正确写法**）。
+
+    ⚠ 为什么必须有这个（2026-09-30 实测教训）：
+    脚本被拆进不同插件目录后，**「同目录假设」全部失效** —— 迁移那一刻起，
+    形如 `HERE / "gate_style.py"` 的引用就断了。这类断链有三个恶劣特征：
+      ① **静默**：`HERE` 是变量，grep 硬编码路径**抓不到**；
+      ② **伪装成正常**：调用处多是 fail-closed / SKIP 分支，
+         看起来像"条件不满足"，不像报错；
+      ③ **只在真实业务路径暴露**：`--help`、`doctor`、`import` 全都发现不了
+         （本项目 `assemble_e1.py` 的装配就是这么被拒的 —— 一次性抓出 5 处）。
+    ⇒ **凡跨插件引用，一律走这里；不要写同目录拼接。**
+
+    同名文件多于一个时取路径排序第一个，并跳过 `__pycache__`。
+    """
+    hits = sorted(p for p in (CAPABILITY_ROOT / "plugins").rglob(name)
+                  if "__pycache__" not in p.parts)
+    if not hits:
+        raise FileNotFoundError(
+            f"plugins/ 下找不到 {name!r} —— 跨插件引用失效"
+            f"（勿用同目录拼接，改用 proj.plugin_file()）")
+    return hits[0]
+
+
 def describe() -> dict[str, str]:
     return {
         "capability_root": str(CAPABILITY_ROOT),

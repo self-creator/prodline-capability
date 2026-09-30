@@ -506,7 +506,9 @@ def precheck_style(ep: int = 1) -> tuple[bool, str]:
 
     返回 (是否放行, 说明)。
     """
-    gp = HERE / "gate_style.py"
+    # ⚠ **跨插件引用**：gate_style.py 属 stage-gates 插件，与本文件不同目录 ——
+    #   迁移后 `HERE / "gate_style.py"` 是断链（2026-09-30 实测：装配被 fail-closed 拒收）。
+    gp = _proj_mod().plugin_file("gate_style.py")
     if not gp.exists():
         return False, "缺 gate_style.py → 画风**无法验证**（fail-closed：不予放行）"
     if not CV_PY.exists():

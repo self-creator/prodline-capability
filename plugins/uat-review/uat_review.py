@@ -170,7 +170,7 @@ def find_node() -> str:
 def run_sit_gate() -> tuple[bool, str]:
     """跑 SIT 全量质检，返回 (是否通过, 摘要文本)。"""
     py = sys.executable
-    qc = HERE / "qc_gate.py"
+    qc = _proj_mod().plugin_file("qc_gate.py")   # 跨插件（qc-gate）
     print(f"[SIT] 先跑全量质检：{qc.name} --all （不占 GPU，可能需数分钟）", flush=True)
     r = subprocess.run([py, str(qc), "--all"], cwd=str(HERE), capture_output=True,
                        text=True, encoding="utf-8", errors="replace")

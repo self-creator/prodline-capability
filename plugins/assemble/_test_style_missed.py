@@ -49,7 +49,7 @@ HERE = Path(__file__).resolve().parent
 PROJ = HERE.parents[2]
 E = PROJ / "成片"
 CV_PY = Path(str(_proj_mod().LATENTSYNC_ROOT) + r"\.venv\Scripts\python.exe")
-GATE = HERE / "gate_style.py"
+GATE = _proj_mod().plugin_file("gate_style.py")   # 跨插件（stage-gates）
 
 # 与 gate_style.VID_RE 同源（此处**独立重写**一份，避免"测试跟着实现一起错"）
 VID_RE = re.compile(r"^(?P<seg>\d+-\d+[A-Za-z]?(?:-[A-Za-z]+)*)_(?P<var>红果规格|raw|无原声)\.mp4$")
