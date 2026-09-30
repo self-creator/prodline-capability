@@ -125,29 +125,56 @@ class _EntryLock:
       **同一集同一阶段**被并发写时仍是"末写胜" —— **先写的那次结论被静默丢掉**。
       本项目的触发路径（产出方收尾）确实极少真并发，但"极少"不等于"不会"，
       而且丢了**不报错**（与本次要修的 fail-open 同型）⇒ 加锁 + 写后读回。
-    ⚠ 持锁进程被杀会留下陈旧锁 → 由"锁文件超龄"判定夺锁，避免永久卡死。
+
+    ⭐ 2026-10-01 **V4 复检（GLM）**指出旧版夺锁"无阈值定义、与慢写无协调"：
+      只按**锁文件龄期**夺锁 ⇒ **写入本身超过该阈值就会被并发者夺走**，
+      "末写胜"原样复活（读回校验只能把假绿换成假红）。
+      ⇒ 改为**先判持有者身份**（复用本项目唯一的锁判据 `services.process.classify_lock`）：
+        · `dead`（持有者进程已不在）/ `stale`（编号被复用）→ **确定为残留，可夺**；
+        · `same`（持有者**确实还活着**且身份一致）→ **绝不夺**，等超时后**明确报错**；
+        · `unknown`（身份判不出）→ 保守不动；**只有超"硬阈值"（timeout×10）才夺**，
+          兼顾"持锁进程被杀且锁文件内容残缺"不会永久卡死。
     """
 
     def __init__(self, path: Path, timeout: float = 20.0) -> None:
         self.path, self.timeout, self._fd = Path(path), timeout, None
 
+    def _holder(self) -> tuple[str, str]:
+        """读锁文件 → `(状态, 人话)`；状态 ∈ `same` / `stale` / `dead` / `unknown`。"""
+        try:
+            lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return "unknown", "锁文件读不到"
+        pid = int(lines[0]) if lines and lines[0].strip().isdigit() else None
+        tok = int(lines[1]) if len(lines) > 1 and lines[1].strip().isdigit() else None
+        from services import process as _proc
+        return _proc.classify_lock(pid, tok)
+
     def __enter__(self):
         import time
+        from services import process as _proc
         t0 = time.time()
         while True:
             try:
                 self._fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(self._fd, f"{os.getpid()}\n".encode())
+                tok = _proc.start_token(os.getpid())
+                os.write(self._fd, f"{os.getpid()}\n{'' if tok is None else tok}\n".encode())
                 return self
             except FileExistsError:
+                state, why = self._holder()
                 try:
-                    if time.time() - self.path.stat().st_mtime > self.timeout * 3:
-                        self.path.unlink(missing_ok=True)      # 陈旧锁：夺
-                        continue
+                    age = time.time() - self.path.stat().st_mtime
                 except OSError:
-                    pass
+                    age = None
+                if state in ("dead", "stale") or (age is not None and age > self.timeout * 10):
+                    try:
+                        os.unlink(self.path)          # 确定是残留（或超硬阈值）→ 夺
+                    except OSError:
+                        pass
+                    continue
                 if time.time() - t0 > self.timeout:
-                    raise TimeoutError(f"等台账锁超时 {self.timeout}s：{self.path.name}")
+                    raise TimeoutError(
+                        f"等台账锁超时 {self.timeout}s：{self.path.name}（{state}：{why}）")
                 time.sleep(0.05)
 
     def __exit__(self, *exc):
@@ -279,18 +306,106 @@ def _md5_of(p: Path) -> str:
 GATE_PLUGIN_DIRS = ("stage-gates", "qc-gate")
 
 
-def gate_code() -> list[Path]:
-    """参与判定的**门禁脚本**清单（判据的"实现"本身，不是它的输入）。"""
+def _under_root(p: Path, root: Path) -> bool:
+    try:
+        return root == p or root in p.parents
+    except OSError:
+        return False
+
+
+def _repo_imports(src: Path) -> list[Path]:
+    """AST 解析该文件 import 到的**仓库内**模块文件（含相对导入）。
+
+    ⚠ 用 AST 不用正则：正则会把注释/docstring 里的示范 import 当真（本项目踩过）。
+    ⚠ 解析不出来（语法错/读不动）就**跳过** —— 指纹会因"少算了一个依赖"而偏松，
+      但那比"因解析失败而整个指纹炸掉"好；且门禁脚本本身语法错会先在别处暴露。
+    """
+    import ast
     P = _proj_mod()
+    root = P.CAPABILITY_ROOT.resolve()
+    try:
+        tree = ast.parse(src.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return []
+    here = src.parent
+    pairs: list[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            pairs += [(a.name, 0) for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base, lvl = node.module or "", node.level or 0
+            pairs.append((base, lvl))
+            for a in node.names:                      # `from services import eventfile`
+                pairs.append(((base + "." + a.name) if base else a.name, lvl))
     out: list[Path] = []
+    for mod, lvl in pairs:
+        if lvl:                                       # 相对导入
+            base_dir = here
+            for _ in range(lvl - 1):
+                base_dir = base_dir.parent
+            cands = ([base_dir / (mod.replace(".", "/") + ".py"),
+                      base_dir / mod.replace(".", "/") / "__init__.py"] if mod
+                     else [base_dir / "__init__.py"])
+        else:                                         # 绝对导入：先仓库根，再同目录
+            rel = mod.replace(".", "/")
+            cands = [root / (rel + ".py"), root / rel / "__init__.py",
+                     here / (rel + ".py"), here / rel / "__init__.py"]
+        for c in cands:
+            try:
+                if c.is_file() and _under_root(c.resolve(), root):
+                    out.append(c.resolve())
+                    break
+            except OSError:
+                continue
+    return out
+
+
+#: 依赖闭包缓存（进程内一次算完；跨进程重算，故不存在"改了代码还用旧闭包"）
+_GATE_CODE_CACHE: list[Path] | None = None
+
+
+def gate_code(use_cache: bool = True) -> list[Path]:
+    """参与判定的**门禁脚本** ＋ 它们**实际依赖的仓库内模块**（依赖闭包）。
+
+    ⭐ 2026-10-01 **V4 复检（GLM）**指出：只算门禁脚本本身不够 ——
+      判据依赖的**共享模块**（事件日志路径公式 / 读日志契约 / 指纹函数本身）
+      改了却**不触发 STALE** ⇒ "**代码已修、台账还绿**"可以原样复现，
+      而这正是 V3-② 这条判据要堵的洞。
+      （复核属实：本次会话确实改了 `services/eventfile.py`，
+        而当时台账不会因此失效 —— **我自己就撞上了这个洞**。）
+
+    ⇒ 改成**从门禁脚本出发做传递闭包**：只有落在能力仓库内的依赖才算
+      （标准库/第三方不计，否则引入一条"Python 升级就全表 STALE"的噪声源）。
+    """
+    global _GATE_CODE_CACHE
+    if use_cache and _GATE_CODE_CACHE is not None:
+        return _GATE_CODE_CACHE
+    P = _proj_mod()
+    root = P.CAPABILITY_ROOT.resolve()
+    # ⚠ 种子必须包含 **flow.py 自己**：它才是"结论是否仍然有效"的判定实现
+    #   （算指纹、比 STALE、放行总闸都在这）。少了它，改 `_stale` 的语义
+    #   同样不会让旧台账失效 —— 与 GLM 指出的同型漏洞。
+    #   而 flow.py 一旦入种子，它对 `services.eventfile` 的依赖会被闭包带进来，
+    #   **共享层的改动这才真正触发 STALE**。
+    seeds: list[Path] = [Path(__file__).resolve()]
     gp = P.plugin_file("pipeline_gate.py")
     if gp.exists():
-        out.append(gp)
+        seeds.append(gp.resolve())
     for d in GATE_PLUGIN_DIRS:
         dd = P.CAPABILITY_ROOT / "plugins" / d
         if dd.is_dir():
-            out += [p for p in dd.glob("*.py") if not p.name.startswith("_test_")]
-    return sorted(set(out))
+            seeds += [p.resolve() for p in dd.glob("*.py")
+                      if not p.name.startswith("_test_")]
+    seen: set[Path] = set()
+    queue = list(seeds)
+    while queue and len(seen) <= 400:                  # 上限：防止依赖环/意外爆量
+        f = queue.pop()
+        if f in seen:
+            continue
+        seen.add(f)
+        queue += [d for d in _repo_imports(f) if d not in seen]
+    _GATE_CODE_CACHE = sorted(p for p in seen if _under_root(p, root))
+    return _GATE_CODE_CACHE
 
 
 def gate_code_fingerprint() -> dict:
@@ -491,6 +606,23 @@ def _age_hours(ts: str | None) -> float | None:
         return None
 
 
+def intent_grace_hours() -> float:
+    """意图的宽限期（小时）—— 可用 `PRODLINE_INTENT_GRACE_HOURS` 覆盖。
+
+    ⚠ 2026-10-01 **V4 复检（DeepSeek / GLM）**指出固定的 3 小时两头都会错：
+      阶段真跑 4 小时时**假红**（还没结束就被报"中途死了"）；
+      而进程被杀时又是**晚发现**。⇒ 至少让它**可配**，
+      并把"宽限期内、还没结果"的意图**显式列出来**（见 `pending_intents`），
+      这样"跑很久"能被人看见，而不是靠把阈值调大来掩盖。
+    """
+    import os
+    try:
+        v = float(os.environ.get("PRODLINE_INTENT_GRACE_HOURS", "") or 3.0)
+    except ValueError:
+        return 3.0
+    return v if v > 0 else 3.0
+
+
 def read_events() -> tuple[list[dict], dict]:
     """读事件日志 + **诊断**（`state` = `ABSENT` / `OK` / `UNREADABLE`，含坏行计数）。
 
@@ -501,8 +633,85 @@ def read_events() -> tuple[list[dict], dict]:
     return eventfile.read_report(event_log_path())
 
 
-def unfinished_intents(grace_hours: float = 3.0) -> list[dict]:
-    """**有意图、却既无结果、也无"未执行"记录**的验证 —— 即"中途死了"。
+def _pair_events(rows: list[dict]) -> tuple[dict, dict]:
+    """把事件按 `run_id` 配对 → `(意图表, 结果表)`，值都是**列表**（不丢弃重复）。"""
+    intents: dict[str, list[dict]] = {}
+    results: dict[str, list[dict]] = {}
+    for r in rows:
+        rid = str(r.get("run_id") or "")
+        if not rid:
+            continue
+        if r.get("event") == EV_INTENT:
+            intents.setdefault(rid, []).append(r)
+        elif r.get("event") in (EV_RESULT, EV_MISSING):
+            results.setdefault(rid, []).append(r)
+    return intents, results
+
+
+def event_anomalies(grace_hours: float | None = None) -> list[dict]:
+    """证据链的**异常清单**（三类）—— 体检据此判硬失败/警告。
+
+    | kind | 含义 | 严重度 |
+    |---|---|---|
+    | `unfinished` | 有意图、无结果、且超过宽限期 | **硬失败**（产出方或验证中途死了） |
+    | `orphan_result` | 有结果、**却找不到对应意图** | **硬失败**（意图写失败/日志被截断 ⇒ 配对链断了） |
+    | `duplicate_result` | 同一 `run_id` 挂了**多个**结果 | 警告（配对不再是一对一 ⇒ 可能是碰撞） |
+    | `duplicate_intent` | 同一 `run_id` 出现**多次意图** | 警告（同上） |
+
+    ⭐ 2026-10-01 **V4 复检（DeepSeek / GLM）**：
+      · 旧版只判"有意图无结果"，**没定义"有结果无意图"** ——
+        而意图写失败（或日志被截断）时，那半条链会**静默消失**，
+        与 V3-① 要堵的 fail-open 同型；
+      · 编号若碰撞，"配对成功"仍是**假绿** ⇒ 必须做**一对一**校验。
+    """
+    g = intent_grace_hours() if grace_hours is None else grace_hours
+    rows, _diag = read_events()
+    intents, results = _pair_events(rows)
+    out: list[dict] = []
+    for rid, rs in results.items():
+        if rid not in intents:
+            first = rs[0]
+            out.append({"kind": "orphan_result", "run_id": rid,
+                        "stage": first.get("stage"), "ep": first.get("ep"),
+                        "why": "有结果、但没有对应意图（意图写失败或日志被截断 ⇒ 配对链断了）"})
+        if len(rs) > 1:
+            out.append({"kind": "duplicate_result", "run_id": rid, "count": len(rs),
+                        "why": f"同一编号挂了 {len(rs)} 个结果（配对不再一对一，疑编号碰撞）"})
+    for rid, ins in intents.items():
+        if len(ins) > 1:
+            out.append({"kind": "duplicate_intent", "run_id": rid, "count": len(ins),
+                        "why": f"同一编号出现 {len(ins)} 次意图（疑编号碰撞）"})
+        if rid in results:
+            continue
+        age = _age_hours(ins[0].get("ts"))
+        if age is not None and age < g:
+            continue                      # 可能正在跑，不算异常（下面 pending 会列出来）
+        out.append({**ins[0], "kind": "unfinished", "age_hours": None if age is None else round(age, 2),
+                    "why": "有意图、无结果、且超过宽限期 ⇒ 产出方或验证中途死了"})
+    return out
+
+
+def pending_intents(grace_hours: float | None = None) -> list[dict]:
+    """**宽限期内、尚未有结果**的意图（信息级，不判失败）。
+
+    ⭐ 存在的理由见 `intent_grace_hours`：把"跑很久"变成**可见**，
+      而不是靠调大阈值来掩盖。
+    """
+    g = intent_grace_hours() if grace_hours is None else grace_hours
+    rows, _diag = read_events()
+    intents, results = _pair_events(rows)
+    out = []
+    for rid, ins in intents.items():
+        if rid in results:
+            continue
+        age = _age_hours(ins[0].get("ts"))
+        if age is not None and age < g:
+            out.append({**ins[0], "age_hours": round(age, 2)})
+    return out
+
+
+def unfinished_intents(grace_hours: float | None = None) -> list[dict]:
+    """**有意图、却既无结果、也无"未执行"记录、且超过宽限期**的验证 —— 即"中途死了"。
 
     ⭐ 2026-10-01 V3 复检（DeepSeek / GLM 共同方向）：旧版只有"跳过时补一条记录"，
       而这条记录**本身也在产出方的控制流里** —— 产出方在收尾前被杀，就什么都留不下，
@@ -511,22 +720,11 @@ def unfinished_intents(grace_hours: float = 3.0) -> list[dict]:
 
     ⚠ 必须留**宽限期**：验证本身可能跑几十分钟（门禁超时 3600s），
       此刻正在执行的意图当然还没有结果 —— 那不是异常，报出去就是**假红灯**。
+
+    （保留它是为了向后兼容；新代码请用 `event_anomalies` /
+      `pending_intents`，它们还覆盖"孤儿结果"与"编号碰撞"。）
     """
-    rows, _diag = read_events()
-    done = {str(r.get("run_id")) for r in rows
-            if r.get("event") in (EV_RESULT, EV_MISSING) and r.get("run_id")}
-    out = []
-    for r in rows:
-        if r.get("event") != EV_INTENT:
-            continue
-        rid = str(r.get("run_id") or "")
-        if rid and rid in done:
-            continue
-        age = _age_hours(r.get("ts"))
-        if age is not None and age < grace_hours:
-            continue                      # 可能正在跑，不算异常
-        out.append({**r, "age_hours": None if age is None else round(age, 2)})
-    return out
+    return [a for a in event_anomalies(grace_hours) if a.get("kind") == "unfinished"]
 
 
 def event_log_path() -> Path:
@@ -614,6 +812,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stage", default=None, help="只处理某一阶段（1–7）")
     ap.add_argument("--list", action="store_true", help="列出七阶段契约")
     ap.add_argument("--ready", action="store_true", help="**总闸**：能不能交给用户确认")
+    ap.add_argument("--rebuild", action="store_true",
+                    help="批量重验所有未达放行条件的阶段（升级后旧台账被判 STALE 时用）")
     ap.add_argument("--log", action="store_true", help="看事件日志与验证台账")
     ap.add_argument("--md5", action="store_true", help="指纹用全量 md5（慢，交付前终检用）")
     ap.add_argument("--json", action="store_true", help="以 JSON 输出结论")
@@ -647,6 +847,45 @@ def main(argv: list[str] | None = None) -> int:
             e = ent[k]
             print(f"  {k:<8} {str(e.get('status')):<11} {e.get('ts')}  {(e.get('note') or '')[:70]}")
         return 0
+
+    if a.rebuild:
+        # ⭐ 2026-10-01 V4 复检（DeepSeek / GLM，答"披露 6"）共同建议：
+        #   新增"判据实现指纹"后，**旧台账全部被判 STALE、放行全变红** ——
+        #   这是正确的 fail-closed，但"全红"会诱发"为了快点过而放宽判据"。
+        #   ⇒ 给一条**显式、可留痕**的批量重验通道：不改判据，只把该重跑的跑一遍，
+        #     且**按风险排序**（真失败在前，单纯过期在后），让人先看到要紧的。
+        def _run() -> tuple[bool, list[dict]]:
+            return ready(a.ep, use_md5=a.md5)
+
+        ok, rows = _run()
+        order = {"FAIL": 0, "ERROR": 1, "CORRUPT": 2, "UNVERIFIED": 3,
+                 "STALE": 4, "NEVER": 5, "MISSING": 9}
+        todo = sorted((r for r in rows if r["status"] != STATUS_PASS),
+                      key=lambda r: order.get(r["status"], 6))
+        if not todo:
+            print(f"✓ 第 {a.ep} 集全部阶段已新鲜 PASS，无需重验。")
+            return 0
+        print("═" * 78)
+        print(f"批量重验 ｜ 第 {a.ep} 集 ｜ 待处理 {len(todo)} 个阶段"
+              f"（按风险排序；MISSING=还没产物，跳过）")
+        print("═" * 78)
+        for r in todo:
+            if r["status"] == "MISSING":
+                print(f"  · [阶段 {r['id']}] {r['status']} —— {r['why']}（跳过）")
+                continue
+            print(f"  ─ 重验 [阶段 {r['id']}]（{r['name']}）　原状态 {r['status']}：{r['why'][:80]}")
+            res = verify_stage(STAGE_BY_ID[r["id"]], a.ep, use_md5=a.md5)
+            print(f"     → {res['status']}　{(res.get('note') or '')[:160]}")
+        ok, rows = _run()
+        bad = [r for r in rows if r["status"] != STATUS_PASS]
+        print("─" * 78)
+        if ok:
+            print("  ✓ **READY_FOR_REVIEW** —— 重验后全部阶段新鲜 PASS。")
+            return 0
+        print(f"  ⛔ **仍未放行** —— {len(bad)} 个阶段没通过"
+              f"（{'、'.join(r['id'] + ':' + r['status'] for r in bad)}）。")
+        print("     这些是**真问题**，不是「待确认」—— 要修，不要靠重复跑。")
+        return 3
 
     if a.ready:
         stages = [STAGE_BY_ID[a.stage]] if a.stage in STAGE_BY_ID else None

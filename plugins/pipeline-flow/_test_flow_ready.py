@@ -293,8 +293,39 @@ def main() -> int:
             ck("**刚落的意图在宽限期内 → 不报**（验证可能要跑几十分钟，报了就是假红灯）",
                flow.unfinished_intents(grace_hours=3.0) == [],
                str(flow.unfinished_intents(grace_hours=3.0)))
+            ck("但**宽限期内**的意图要被 `pending_intents` 列出来（让它可见，而不是靠调大阈值掩盖）",
+               [p["run_id"] for p in flow.pending_intents(grace_hours=3.0)] == ["R3"],
+               str(flow.pending_intents(grace_hours=3.0)))
+
+            # ⭐ V4 复检（DeepSeek / GLM）：另两类配对异常旧版**没定义**
+            eventfile.append(lp, {"ts": OLD, "event": flow.EV_RESULT,
+                                  "run_id": "R9", "status": "PASS"})
+            kinds = {a["kind"] for a in flow.event_anomalies()}
+            ck("**孤儿结果**（有结果、无意图）被报出来（意图写失败/日志被截断 ⇒ 配对链断了）",
+               "orphan_result" in kinds, str(sorted(kinds)))
+            eventfile.append(lp, {"ts": eventfile.now(), "event": flow.EV_RESULT,
+                                  "run_id": "R1", "status": "FAIL"})
+            kinds = {a["kind"] for a in flow.event_anomalies()}
+            ck("**编号碰撞**（同一编号挂多个结果）被报出来 ⇒ 配对不再一对一，是假绿的来源",
+               "duplicate_result" in kinds, str(sorted(kinds)))
         finally:
             flow.event_log_path = real_log
+
+    print("\nT7-③b 宽限期可配（固定阈值两头都会错：跑很久 → 假红；被杀 → 晚发现）")
+    import os as _os2
+    _old_env = _os2.environ.get("PRODLINE_INTENT_GRACE_HOURS")
+    try:
+        _os2.environ["PRODLINE_INTENT_GRACE_HOURS"] = "12"
+        ck("环境变量能改宽限期（默认 3h 可覆盖）", flow.intent_grace_hours() == 12.0,
+           str(flow.intent_grace_hours()))
+        _os2.environ["PRODLINE_INTENT_GRACE_HOURS"] = "不是数字"
+        ck("环境变量是垃圾值 → 回落到默认 3h（不因配置错就把判据搞崩）",
+           flow.intent_grace_hours() == 3.0, str(flow.intent_grace_hours()))
+    finally:
+        if _old_env is None:
+            _os2.environ.pop("PRODLINE_INTENT_GRACE_HOURS", None)
+        else:
+            _os2.environ["PRODLINE_INTENT_GRACE_HOURS"] = _old_env
 
     print("\nT7-④ 判据实现指纹：门禁代码修了、旧台账不能还绿")
     cur = flow.gate_code_fingerprint()
@@ -311,6 +342,37 @@ def main() -> int:
     ck("判据实现**消失** → 报 STALE（'验证后已消失'）",
        any("已消失" in x for x in flow._stale(
            {"products": {}, "inputs": {}, "gate_code": {**cur, "plugins/幽灵.py": "x"}}, {}, {})))
+
+    # ⭐⭐ V4 复检（GLM）：指纹只算门禁脚本**不够** —— 判据依赖的**共享模块**
+    #    （日志路径公式 / 读日志契约 / 指纹函数本身）改了却不触发失效，
+    #    "代码已修、台账还绿"可以**原样复现**，恰是这条判据要堵的洞。
+    #    （复核属实：本会话确实改了共享层，而当时台账不会因此失效。）
+    _rels = {p.relative_to(_p2.CAPABILITY_ROOT).as_posix() for p in flow.gate_code()}
+    ck("**闭包覆盖共享层**（只算门禁脚本 ⇒ 改共享模块不触发 STALE）",
+       any(r.startswith("services/") for r in _rels), str(sorted(_rels))[:160])
+    ck("闭包含 `flow.py` 自己（它才是「结论是否仍然有效」的判定实现）",
+       any(r.endswith("pipeline-flow/flow.py") for r in _rels))
+    ck("闭包只含仓库内文件（标准库/第三方不计，否则 Python 升级即全表 STALE）",
+       all(r and not r.startswith("../") for r in _rels), str(len(_rels)))
+
+    # ⭐⭐ **注入必红**（元测试，三家复检共同要求）：
+    #    真去改一个"判据依赖"的文件内容，断言指纹**确实变了** ——
+    #    否则"指纹参与作废"这条判据可能是个恒真的摆设。
+    #    ⚠ 只追加一行注释（即使中途异常，文件仍是合法 Python），且 finally 里严格复原。
+    _victim = _p2.CAPABILITY_ROOT / "services" / "__init__.py"
+    _before_bytes = _victim.read_bytes()
+    _f_before = flow.gate_code_fingerprint()
+    try:
+        _victim.write_bytes(_before_bytes + b"\n# fingerprint mutation probe\n")
+        flow._GATE_CODE_CACHE = None                       # 清缓存，强制重算
+        _f_after = flow.gate_code_fingerprint()
+    finally:
+        _victim.write_bytes(_before_bytes)
+        flow._GATE_CODE_CACHE = None
+    ck("**注入必红**：改了共享层文件内容 → 指纹真的变了（判据不是恒真）",
+       _f_before != _f_after, f"{len(_f_before)} 项 vs {len(_f_after)} 项")
+    ck("复原后指纹回到原值（这条测试**无残留副作用**）",
+       flow.gate_code_fingerprint() == _f_before)
 
     print("\nT7-⑤ 台账写后读回 + 跨进程锁：并发下不得静默丢结论")
     with tempfile.TemporaryDirectory() as td:
@@ -342,6 +404,40 @@ def main() -> int:
         finally:
             flow.state_dir = real_dir
 
+    print("\nT7-⑤b 夺锁只夺**确定是残留**的：持有者还活着就不夺（V4 复检 · GLM）")
+    import os as _os
+    with tempfile.TemporaryDirectory() as td:
+        real_dir = flow.state_dir
+        flow.state_dir = lambda: Path(td)
+        try:
+            lp3 = flow.lock_path(4, "6")
+            # 持有者编号**不存在** → 确定为残留 → 应当夺锁成功
+            lp3.write_text("999999\n12345\n", encoding="utf-8")
+            acquired = ""
+            try:
+                with flow._EntryLock(lp3, timeout=2.0):
+                    acquired = "拿到了"
+            except TimeoutError:
+                acquired = "TimeoutError"
+            ck("持有者**已死**（dead）→ 夺锁成功，不会永久卡死",
+               acquired == "拿到了", acquired)
+
+            # 持有者是**本进程**（确定还活着）→ 绝不夺，等到超时明确报错
+            lp4 = flow.lock_path(4, "7")
+            from services import process as _proc
+            lp4.write_text(f"{_os.getpid()}\n{_proc.start_token(_os.getpid()) or ''}\n",
+                           encoding="utf-8")
+            got2 = ""
+            try:
+                with flow._EntryLock(lp4, timeout=0.4):
+                    got2 = "拿到了"          # ← 不该走到这里
+            except TimeoutError:
+                got2 = "TimeoutError"
+            ck("持有者**确实还活着**（same）→ **不夺**，报错而不是把慢写者的锁抢走",
+               got2 == "TimeoutError", got2)
+        finally:
+            flow.state_dir = real_dir
+
     # ---------- T8：发布方保护要分层（V3 复检 · GLM）----------
     print("\nT8 事件总线：订阅者的 bug 留痕后继续；取消/退出信号**重抛**")
     from services import events as _ev
@@ -370,13 +466,15 @@ def main() -> int:
            any(r.get("kind") == "cancelled" for r in rows2), str(rows2))
 
         p3 = Path(td) / "sysexit.jsonl"
-        got3 = ""
+        got3, code3 = "", None
         try:
             _ev.EventLog(p3, ctx=_BoomCtx(SystemExit(3))).emit("stage.done", stage="7")
-        except SystemExit:
-            got3 = "SystemExit"
+        except SystemExit as e:
+            got3, code3 = "SystemExit", (e.code if e.code is not None else 0)
         ck("SystemExit 同样重抛（fail-closed 的退出码不得被订阅链吃掉）",
            got3 == "SystemExit", got3)
+        ck("**重抛时退出码原样保留**（V4 复检 · GLM：要能区分到底是哪一类中止）",
+           code3 == 3, repr(code3))
 
     print("\n" + "─" * 72)
     print(f"通过 {_ok} ／ 失败 {_bad}")

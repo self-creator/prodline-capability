@@ -195,7 +195,15 @@ def rotate_log() -> None:
 def git(*args: str, check: bool = False) -> subprocess.CompletedProcess:
     """在仓库目录跑 git。SSH 走 ~/.ssh/config 的别名，无需额外参数。"""
     env = dict(os.environ)
-    env["GIT_SSH_COMMAND"] = "ssh -F " + str(Path.home() / ".ssh" / "config")
+    # 🔴 2026-10-01 修（真缺陷，高严重度）：这里原本是 `str(Path.home()/".ssh"/"config")`，
+    #    在 Windows 上得到**反斜杠**路径 `C:\\Users\\...\\.ssh\\config`。
+    #    而 `GIT_SSH_COMMAND` 是由 **shell** 解析的 ⇒ 反斜杠被当**转义**吃掉，
+    #    ssh 实际收到 `C:UsersAdministrator.sshconfig` ⇒
+    #    `Can't open user config file ... fatal: Could not read from remote repository`。
+    #    ⇒ **所有走 SSH 的 git 操作都会失败**（`ls-remote` / `push` 全在内）。
+    #    后果：**每晚备份从未真正推送成功过**，而诊断信息只在 push.log 里。
+    #    修法：用**正斜杠**（`as_posix()`）。实测四种写法只有反斜杠那份是坏的。
+    env["GIT_SSH_COMMAND"] = ssh_command()
     env["GIT_TERMINAL_PROMPT"] = "0"           # 无人值守：绝不等待输入
     env["PYTHONIOENCODING"] = "utf-8"
     p = subprocess.run(("git",) + args, cwd=str(REPO), env=env,
@@ -260,6 +268,56 @@ def cmd_status() -> int:
     return 0
 
 
+def ssh_command() -> str:
+    """给 git 用的 SSH 命令。
+
+    ⚠ **必须正斜杠**：这个值是交给 **shell** 解析的，Windows 反斜杠路径
+      会被当**转义**吃掉（`C:\\Users\\x\\.ssh\\config` → `C:Usersx.sshconfig`），
+      于是 ssh 读不到 config、认不出 `Host` 别名 ⇒ 所有 SSH 操作失败。
+    """
+    return "ssh -F " + (Path.home() / ".ssh" / "config").as_posix()
+
+
+def local_head() -> str:
+    """本地 HEAD 的完整 sha（拿不到返回空串）。"""
+    p = git("rev-parse", "HEAD")
+    return (p.stdout or "").strip() if p.returncode == 0 else ""
+
+
+def remote_head() -> str:
+    """远端该分支**真实**的 HEAD sha（拿不到返回空串）。
+
+    ⚠ 用 `ls-remote` 而不是读 `origin/main` 这个**本地缓存引用**：
+      本机从不 `fetch`，缓存引用可能严重滞后 → 拿它判"是否已同步"会**长期假绿**。
+    """
+    p = git("ls-remote", REMOTE, BRANCH)
+    if p.returncode != 0:
+        return ""
+    for line in (p.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            return parts[0].strip()
+    return ""
+
+
+def unpushed_files(remote_sha: str = "") -> list[str]:
+    """**本地领先远端**的那批提交里改动过的文件（用于媒体守卫）。
+
+    ⭐ 为什么必须有它：修掉"有未推送提交时跳过推送"之后，多了一条
+      "直接推已有本地提交"的路径 —— 而**那些提交不在暂存区里**，
+      只看暂存区的媒体守卫**对它们完全盲查**。
+      ⇒ 若不补这一条，就是把"漏推"换成"**推了未经守卫的内容**"。
+
+    `remote_sha` 拿不到时退回本地缓存的 `origin/main`：
+    **宁可多列（守卫更严），不可少列**。
+    """
+    base = remote_sha or "origin/main"
+    p = git("diff", "--name-only", f"{base}..HEAD")
+    if p.returncode != 0:
+        return []
+    return [x.strip() for x in (p.stdout or "").splitlines() if x.strip()]
+
+
 def cmd_health(max_days: float = 3.0) -> int:
     """把「离机备份还活着吗」变成**可判定的退出码**（装机体检据此报硬失败）。
 
@@ -318,6 +376,62 @@ def _parse_age_days(ts) -> float | None:
         except ValueError:
             continue
     return None
+
+
+def _selftest_ahead(ck) -> None:
+    """真造"本地 + 远端"两个仓库，验证**"本地领先远端"能被判出来**。
+
+    ⭐ 这条自检的存在理由（2026-10-01 实测抓到的真缺陷）：
+      旧版判"无变更"只看**暂存区**（= 有没有未提交的改动），**没看本地是否领先远端**。
+      于是"**本地提交过了、但还没推上去**"会被判成"无变更（本地 == 远端）"而
+      **直接跳过推送**，而且那一支还刷新 `last_success` ⇒ `--health` 报**健康**。
+      ⇒ **带绿灯的静默断备**：每晚都"成功"，代码却永远上不去。
+      这种缺陷**只在"干净工作树 + 有本地提交"这个组合下出现**，用真实仓库的
+      当前状态碰不到（状态是变的）⇒ 必须**自己造出那个组合**。
+
+    ⚠ 实测中还发现：`git push` 返回 0 不等于推上去了（可能是
+      "Everything up-to-date"）⇒ 主流程已补"推送后比对远端真实 sha"。
+    """
+    import tempfile
+    global REPO, REMOTE, BRANCH
+    real = (REPO, REMOTE, BRANCH)
+    d = tempfile.TemporaryDirectory()
+    try:
+        root = Path(d.name)
+        bare, work = root / "remote.git", root / "work"
+        if subprocess.run(("git", "init", "--bare", "-q", str(bare)),
+                          capture_output=True).returncode != 0:
+            print("  · 跳过（本机 git 不可用）")
+            return
+        subprocess.run(("git", "init", "-q", str(work)), capture_output=True)
+        REPO, REMOTE, BRANCH = work, "origin", "main"
+        ident = ("-c", "user.email=selftest@local", "-c", "user.name=selftest")
+        subprocess.run(("git", "checkout", "-q", "-b", "main"), cwd=str(work),
+                       capture_output=True)
+        (work / "a.txt").write_text("v1\n", encoding="utf-8")
+        git("add", "-A")
+        git(*ident, "commit", "-q", "-m", "first")
+        git("remote", "add", "origin", str(bare))
+        git("push", "-q", "-u", "origin", "main")
+
+        ck("刚推完：本地 HEAD == 远端（判为已同步）", local_head() == remote_head(),
+           f"{local_head()[:8]} vs {remote_head()[:8]}")
+
+        # ⭐ 造出真实故障场景：**工作树干净、但本地领先远端**
+        (work / "b.txt").write_text("v2\n", encoding="utf-8")
+        git("add", "-A")
+        git(*ident, "commit", "-q", "-m", "second")
+        ck("本地提交后：工作树干净（暂存区为空）", staged_files() == [], str(staged_files()))
+        ck("**本地领先远端能被判出来**（旧版在这里判成'无变更'→ 永久漏推）",
+           local_head() != remote_head(), f"{local_head()[:8]} == {remote_head()[:8]}")
+        ck("未推送提交里的文件能被枚举出来（媒体守卫才不是盲查）",
+           "b.txt" in unpushed_files(remote_head()), str(unpushed_files(remote_head())))
+
+        git("push", "-q", "origin", "main")
+        ck("补推之后：又回到已同步", local_head() == remote_head())
+    finally:
+        REPO, REMOTE, BRANCH = real
+        d.cleanup()
 
 
 def cmd_selftest() -> int:
@@ -403,6 +517,23 @@ def cmd_selftest() -> int:
         LOCATED, LOCATE_SOURCE, STATE = real
         tmp.cleanup()
 
+    # ⭐ 「本地领先远端」必须可判（2026-10-01 修的真缺陷，见 _selftest_ahead 文档）
+    _selftest_ahead(ck)
+
+    # ⭐ SSH 命令里的 config 路径**不能有反斜杠**（会被 shell 当转义吃掉）
+    #    —— 这正是"每晚备份从未真正推成功过"的根因，必须锁死。
+    _sc = ssh_command()
+    ck("SSH config 路径无反斜杠（反斜杠 → ssh 读不到 config → 所有 SSH 操作失败）",
+       "\\" not in _sc, _sc)
+    ck("SSH 命令指向 ~/.ssh/config", ".ssh/config" in _sc, _sc)
+
+    # 真实连通性探测：**只校验返回值的形状**，不把"网络不通"算成自检失败
+    #（网络断与判据坏是两回事，混在一起会制造假红）。
+    _rh = remote_head()
+    ck("若远端可达，解析出的必须是 40 位 sha（验证解析逻辑，不依赖网络）",
+       (_rh == "") or (len(_rh) == 40 and all(c in "0123456789abcdef" for c in _rh)),
+       _rh or "（远端当前不可达 → 本项跳过形状校验）")
+
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0
 
@@ -456,13 +587,31 @@ def main() -> int:
     # ---- 1) 暂存全部改动 ----
     git("add", "-A", check=True)
     files = staged_files()
-    if not files:
-        log("· 无变更（本地 == 远端），备份视为已同步")
+
+    # ⭐⭐ 2026-10-01 修（真缺陷）：**"是否已同步"必须同时看两件事** ——
+    #    ① 暂存区有没有东西（= 有未提交的改动）
+    #    ② **本地 HEAD 有没有领先远端**
+    #    旧版只看 ①，于是"**本地提交过了、但还没推上去**"会被判成
+    #    "无变更（本地 == 远端）"而**直接跳过推送**；更糟的是那一支还会刷新
+    #    `last_success` ⇒ `--health` 报**健康**。
+    #    ⇒ 结果是「**带绿灯的静默断备**」—— 每晚都"成功"，代码却永远上不去。
+    #      这比这个工具本来要防的问题更严重（原问题是"失败了没人知道"，
+    #      这个是"成功了但其实没做"）。
+    #    ⚠ 教训：上一轮我为了让"无变更"不报**假红灯**，给它加了刷新 `last_success`
+    #      —— 只解决了假红，**没问过这一支究竟在断言什么**。修假红时若不同时问
+    #      "这条分支的判据本身对不对"，就会把假红换成更危险的假绿。
+    lh, rh = local_head(), remote_head()
+    synced = bool(lh) and lh == rh
+    if not files and synced:
+        log("· 无变更（工作树干净，且本地 HEAD == 远端），备份视为已同步")
         # ⚠ 这里**也要**刷新 last_success：否则"仓库本来就没变"会被 --health
         #   误报成"断供"（**假红灯**一样会让人不再看它）。
         write_state(last_success=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    last_error="", note="无变更（已同步）")
+                    last_error="", head=lh, note="无变更（已同步）")
         return 0
+    if not files and not synced:
+        log(f"· 工作树干净，但**本地领先远端**（{rh[:8] or '未知'} → {lh[:8] or '未知'}）"
+            f" ⇒ 有已提交未推送的内容，**必须推送**")
 
     # ---- 2) 摘掉"可能正在被写"的文件（坑 3）----
     now = time.time()
@@ -482,39 +631,54 @@ def main() -> int:
             log("     " + rel)
         if len(inflight) > 8:
             log(f"     …另 {len(inflight) - 8} 个")
-    if not files:
-        log("· 摘掉在写文件后无变更（已同步）")
+    if not files and not synced:
+        log("· 摘掉在写文件后无新改动；但仍有**已提交未推送**的内容 ⇒ 继续推送")
+    elif not files:
+        log("· 摘掉在写文件后无变更（工作树干净且已同步）")
         write_state(last_success=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    last_error="", note="无变更（摘掉在写文件后）")
+                    last_error="", head=lh, note="无变更（摘掉在写文件后）")
         return 0
 
-    size = staged_size(files)
-    log(f"· 待提交 {len(files)} 个文件 / {human(size)}")
+    ahead = unpushed_files(rh) if not synced else []
+    if ahead:
+        log(f"· 另有 {len(ahead)} 个文件属于**已提交未推送**的提交（一并受守卫检查）")
 
     # ---- 2.5) 硬守卫：确认推的是能力仓库、且不含媒体 ----
-    verdict = guard_capability_repo(files)
+    # ⚠ 受检集合 = 暂存区 ∪ **未推送提交里改动的文件** —— 后者同样会被推上去，
+    #   漏掉它 = 让"直接推已有提交"这条路径绕过媒体守卫。
+    verify = sorted(set(files) | set(ahead))
+    verdict = guard_capability_repo(verify)
     if verdict:
         log(f"✗ 守卫拒绝：{verdict}")
         unstage(files)                      # 把暂存区退回，别让错误状态留在仓库里
         write_state(last_error=f"守卫拒绝：{verdict}")
         return 3
-    log("· 守卫通过：这是能力仓库，暂存区无媒体")
+    log("· 守卫通过：这是能力仓库，被推内容里无媒体")
+
+    if files:
+        log(f"· 待提交 {len(files)} 个文件 / {human(staged_size(files))}")
+    else:
+        log("· 本次无新文件要提交（只推送本地已有的提交）")
 
     if args.dry_run:
         for rel in files[:20]:
             log("     " + rel)
         if len(files) > 20:
             log(f"     …另 {len(files) - 20} 个")
+        if not synced:
+            log(f"     （将推送本地提交 {rh[:8] or '未知'} → {lh[:8] or '未知'}，"
+                f"{len(ahead)} 个文件受影响）")
         return 0
 
-    # ---- 3) 提交 ----
-    msg = f"chore(自动备份): {datetime.now():%Y-%m-%d %H:%M} · {len(files)} 个文件"
-    c = git("commit", "-q", "-m", msg)
-    if c.returncode != 0:
-        log(f"✗ 提交失败 rc={c.returncode}\n{c.stdout}\n{c.stderr}")
-        write_state(last_error=f"提交失败 rc={c.returncode}")
-        return 4
-    log(f"✓ 已提交：{msg}")
+    # ---- 3) 提交（仅当有新的暂存内容）----
+    if files:
+        msg = f"chore(自动备份): {datetime.now():%Y-%m-%d %H:%M} · {len(files)} 个文件"
+        c = git("commit", "-q", "-m", msg)
+        if c.returncode != 0:
+            log(f"✗ 提交失败 rc={c.returncode}\n{c.stdout}\n{c.stderr}")
+            write_state(last_error=f"提交失败 rc={c.returncode}")
+            return 4
+        log(f"✓ 已提交：{msg}")
 
     # ---- 4) 推送 ----
     push = git("push", REMOTE, BRANCH)
@@ -529,11 +693,24 @@ def main() -> int:
         if line.strip():
             log("   " + line.strip())
 
-    head = git("log", "-1", "--format=%h")
-    # ⭐ 只有**推送成功**才刷新 last_success —— `--health` 看的就是这个时间戳。
+    # ---- 4.5) 复核：**推送真的把远端推到本地这一版了吗**
+    #      ⚠ 不看这一步就会重演刚修的那个错：`git push` 返回 0（例如
+    #        "Everything up-to-date"）却被当成"备份成功"。
+    #      ⇒ 判据用**远端真实 sha**（`ls-remote`），与本地 HEAD 逐个比对。
+    now_head = local_head()
+    after = remote_head()
+    if not after or after != now_head:
+        log(f"✗ 推送后核对失败：本地 {now_head[:8] or '未知'} ≠ 远端 {after[:8] or '未知'}"
+            f" ⇒ **本次备份不算成功**（不刷新 last_success）")
+        write_state(last_error=f"推送后核对失败：本地 {now_head[:8]} vs 远端 {after[:8] or '未知'}")
+        return 5
+
+    short = git("log", "-1", "--format=%h")
+    # ⭐ 只有**推送并核对成功**才刷新 last_success —— `--health` 看的就是这个时间戳。
     write_state(last_success=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                last_error="", head=head.stdout.strip(), files=len(files))
-    log(f"✓ 推送完成，远端 {OWNER}/{REPO_NAME}#{BRANCH} 现为 {head.stdout.strip()}")
+                last_error="", head=short.stdout.strip(),
+                files=len(files), note=(f"含已提交未推送 {len(ahead)} 个文件" if ahead else "常规备份"))
+    log(f"✓ 推送完成并核对一致，远端 {OWNER}/{REPO_NAME}#{BRANCH} 现为 {after[:8]}")
     return 0
 
 

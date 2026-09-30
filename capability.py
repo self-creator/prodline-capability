@@ -239,17 +239,55 @@ def cmd_doctor(ctx: Context, report: dict, metas: dict, args) -> int:
             print(f"  ⚠ {len(bad)} 次订阅者异常（详见事件日志）")
             problems.append(f"工作流订阅者异常 {len(bad)} 次")
 
-        # ② **意图 ↔ 结果配对**：有开始无结果 = 产出方或验证中途死了
+        # ② **意图 ↔ 结果配对**：三类异常全报，不只"有开始无结果"
+        #    ⭐ V3 只覆盖了"有意图无结果"；**V4 复检（DeepSeek / GLM）**补出另两类：
+        #      "有结果无意图"（意图写失败/日志被截断 ⇒ 配对链断了，会**静默消失**）
+        #      与"编号碰撞"（同一编号挂多个结果 ⇒ "配对成功"是**假绿**）。
         if flow_mod is not None:
-            unfinished = flow_mod.unfinished_intents()
-            if unfinished:
-                last = unfinished[-1]
-                print(f"  ⚠ {len(unfinished)} 次验证**有开始无结果**"
-                      f"（最近 {last.get('ts')}　阶段 {last.get('stage')}　"
-                      f"{last.get('age_hours')} 小时前）")
+            anomalies = flow_mod.event_anomalies()
+            hard = [a for a in anomalies if a["kind"] in ("unfinished", "orphan_result")]
+            soft = [a for a in anomalies if a["kind"] not in ("unfinished", "orphan_result")]
+            for a in hard:
+                last = f"（最近 {a.get('ts')} 阶段 {a.get('stage')}"
+                if a["kind"] == "unfinished":
+                    last += f"，{a.get('age_hours')} 小时前）"
+                else:
+                    last += "）"
+                print(f"  ⚠ 证据链异常 [{a['kind']}] ×{1}{last}：{a.get('why')}")
+                # ⚠ 只有 unfinished 是"产物状态未知"；orphan_result 是"过程记录残缺"。
+                problems.append(f"证据链异常 {a['kind']}：{a.get('why')}")
+            for a in soft:
+                print(f"  ⚠ 证据链可疑 [{a['kind']}]：{a.get('why')}")
+                problems.append(f"证据链可疑 {a['kind']}：{a.get('why')}")
+            if not hard and not soft:
+                print("  · 证据链无异常（无未执行的验证 / 无孤儿结果 / 无编号碰撞）")
+
+            # ②b **宽限期内、尚未有结果**的意图：信息级列出（不判失败）。
+            #    ⭐ V4 复检（DeepSeek/GLM）：固定宽限期两头都会错 ——
+            #      跑很久的阶段被假红，被杀时又晚发现。⇒ 让它**可见**，
+            #      而不是靠把阈值调大来掩盖。
+            pend = flow_mod.pending_intents()
+            if pend:
+                print(f"  · 宽限期内、尚无结果的验证 {len(pend)} 次"
+                      f"（{flow_mod.intent_grace_hours():g}h 内，视为正在跑）：")
+                for p in pend[:3]:
+                    print(f"      阶段 {p.get('stage')}　{p.get('ts')}　"
+                          f"{p.get('age_hours')} 小时前")
+
+        # ②c **兜底留痕**：证据彻底写不进事件日志时，flowhook 会落一份到临时目录。
+        #    ⭐ V4 复检（GLM）：只打 stdout 标记，采集没覆盖那个终端时等效无人看见。
+        try:
+            import tempfile as _tf
+            fb = Path(_tf.gettempdir()) / "prodline-flowhook-failopen.log"
+            if fb.exists() and fb.stat().st_size > 0:
+                n_fb = sum(1 for _ in fb.open(encoding="utf-8", errors="replace"))
+                print(f"  ⚠ 兜底留痕文件有 {n_fb} 条（{fb}）"
+                      f"→ 曾发生「事件日志写不进去」")
                 problems.append(
-                    f"有 {len(unfinished)} 次验证只留下「意图」、没留下结果"
-                    f"—— 产出方或验证**中途死了**，那批产物处于**未知状态**（fail-closed）")
+                    f"存在 {n_fb} 条**兜底留痕**（{fb.name}）：曾有验证"
+                    f"事件写不进事件日志 ⇒ 那部分证据**不在主链上**")
+        except Exception as exc:                              # noqa: BLE001
+            notes.append(f"兜底留痕文件检查失败（{type(exc).__name__}: {exc}）")
 
         # ③ 交叉证据：台账有记录、事件日志却空 → 说明留痕链路本身断了
         if flow_mod is not None and state != "OK":
@@ -262,7 +300,7 @@ def cmd_doctor(ctx: Context, report: dict, metas: dict, args) -> int:
                                 f"→ **留痕链路断开**（结论在、过程没了）")
 
         if not problems and state == "OK" and not missing:
-            print("  · 无「未执行的验证」、无「有开始无结果」")
+            print("  · 无「未执行的验证」、无证据链异常")
     except Exception as exc:                                  # noqa: BLE001
         print(f"  ⚠ 事件服务不可用（{type(exc).__name__}）—— 无法查「未执行的验证」")
         problems.append("事件服务不可用 → 无法确认「完成即验证」是否真的执行过（fail-closed）")

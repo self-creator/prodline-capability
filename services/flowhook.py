@@ -40,6 +40,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import socket
+import tempfile
 from pathlib import Path
 
 #: 事件名（体检按它配对，别散落字符串）
@@ -48,6 +49,34 @@ EV_MISSING = "flow.verify_missing"
 
 #: 留痕彻底失败时打到 stderr 的**可 grep 标记**（终端/日志采集都能看见）
 FAILOPEN_MARK = "[FLOWHOOK-FAILOPEN]"
+
+#: 留痕彻底失败时的**兜底落点**（临时目录）。
+#: ⭐ 2026-10-01 V4 复检（GLM）："证据彻底失败仍只打 stdout 标记 ——
+#    采集没覆盖那个终端时等效无人看见"。⇒ 除打印外**再落一份**，
+#    供 `doctor` 交叉检查（见 `doctor` 的 `failopen_fallback` 项）。
+#    ⚠ 不落进能力仓库：那是 git 仓库，运行态写进去会被一次全量暂存带走（本项目踩过）。
+FALLBACK_LOG = Path(tempfile.gettempdir()) / "prodline-flowhook-failopen.log"
+
+
+def _fallback(reason: str, row: dict) -> None:
+    """兜底留痕：临时目录里追加一行（**尽力而为**，但不许静默）。
+
+    ⚠ 这里的处理体**不能是 `pass`**：它是证据链的最后一层，静默放弃 =
+      又一处"什么都没有，而'什么都没有'与'一切正常'不可区分"。
+      （2026-10-01：本仓库的"证据链文件禁止空吞"守卫**当场抓到了这一版的 `pass`**——
+        守卫是有效的，这条注释就是它逼出来的。）
+    """
+    try:
+        import json as _json
+        import time as _t
+        FALLBACK_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with FALLBACK_LOG.open("a", encoding="utf-8", errors="replace") as fh:
+            fh.write(_t.strftime("%Y-%m-%d %H:%M:%S") + "\t" + reason + "\t"
+                     + _json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception as exc:            # noqa: BLE001 —— 兜底必须不抛，但要**吵**
+        print(f"  ⚠⚠⚠ {FAILOPEN_MARK} **兜底留痕也失败**（{type(exc).__name__}: {exc}）"
+              f"→ 本次证据**彻底丢失**；上面 stderr 的那条标记是唯一残留："
+              f"{row.get('stage')}/{reason}")
 
 
 def _capability_root() -> Path | None:
@@ -92,6 +121,7 @@ def write_event(row: dict) -> bool:
     if ws is None:
         print(f"  ⚠⚠ {FAILOPEN_MARK} 无法确定工作区 → 「完成即验证」**未执行且未留痕**："
               f"{row.get('stage')}/{row.get('reason', '')}")
+        _fallback("no-workspace", row)
         return False
     try:
         import sys
@@ -104,13 +134,22 @@ def write_event(row: dict) -> bool:
     except Exception as exc:                           # noqa: BLE001
         print(f"  ⚠⚠ {FAILOPEN_MARK} 事件留痕写入失败（{type(exc).__name__}: {exc}）→ "
               f"本条「未执行/未完成」**在日志里查不到**：{row.get('stage')}")
+        _fallback(f"write-failed:{type(exc).__name__}", row)
         return False
 
 
 def new_run_id(stage: str, ep: int) -> str:
-    """本次验证的唯一标识（用于把"意图"与"结果"配成对）。"""
+    """本次验证的唯一标识（用于把"意图"与"结果"配成对）。
+
+    ⚠ 2026-10-01 **V4 复检（DeepSeek）**：编号若碰撞，"配对成功"就是**假绿**。
+      旧版是"阶段+集数+秒级时间+pid+主机名" —— 同一进程同一秒内重复触发
+      会撞号。⇒ 再叠一段随机串，并把**发起进程身份**写全。
+      （另有一对一校验兜底：同一编号挂多个结果会被 `event_anomalies` 报出来。）
+    """
     import time
-    return f"{stage}-{ep}-{time.strftime('%Y%m%d%H%M%S')}-{os.getpid()}-{socket.gethostname()[:8]}"
+    import uuid
+    return (f"{stage}-{ep}-{time.strftime('%Y%m%d%H%M%S')}-{os.getpid()}-"
+            f"{socket.gethostname()[:8]}-{uuid.uuid4().hex[:8]}")
 
 
 def _record_missing(reason: str, stage: str, ep: int, target: str, run_id: str = "") -> None:
