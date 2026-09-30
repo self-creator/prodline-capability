@@ -536,9 +536,28 @@ install = """
        **永久假红**）。现已统一，并实测磁盘版可跑。
     ⚠ 装机时**唯一必需的本机配置**：`{CODE}/repo-backup/repo_path.txt`（一行 = 能力仓库根）。
        因为该工具**住在能力仓库之外**，"向上找标记"式自定位不成立；缺它 → push.py 守卫拒推 rc=3。
-    ⚠ 任务名必须与 install_task.cmd 里的 TASKNAME **逐字一致**（判据输入，改名要两边同时改）。
+    ⚠ 任务名必须与 install_task.cmd 里的 TASKNAME **逐字一致**（判据输入，改名必须两边同时改）。
+    ⚠⚠ 两份 `.cmd` **必须保持纯 ASCII**（2026-10-01 实测的真缺陷）：
+       cmd.exe 按"读每一行时**当前**的码页"解析批处理文件，于是码页切换之前的
+       非 ASCII 注释会被按本地码页误解码，多字节字符塌缩出杂散分隔符（& | >），
+       **碎片被当成命令执行**（实测输出 "'...' 不是内部或外部命令" 一堆）。
+       对"无人值守的每晚备份"来说这是不可接受的：乱码碎片 = 一条非预期命令。
+       人类可读的中文说明写进 README.md，不要写进 .cmd。
 """
-verify = ["task:H3_Drama_Boot", "task:H3_Drama_Keeper", "task:Prodline_GitBackup"]
+verify = ["task:H3_Drama_Boot", "task:H3_Drama_Keeper", "task:Prodline_GitBackup",
+          # ⭐ 2026-10-01 自查后补：**先证明判据本身是好的**，再拿它去判生产。
+          #   由来：上一轮把 `--health` 的"四态实测通过"当成已验，实际那次是用
+          #   `python push.py --health | head` 量 `$?` —— 量到的是 **head 的退出码（恒 0）**，
+          #   于是这条判据**一次都没被真正验证过**（而它正是判"备份是否断供"的那条）。
+          #   ⇒ 自检必须在进程内直接取返回值；且四态必须真的互不相同。
+          #   改 `cmd_health` 的分支/退出码之后**必须重跑这一条**。
+          "cmd:cmd /c {CODE}/repo-backup/run_backup.cmd --selftest",
+          # ⭐ 2026-10-01 V3 复检（DeepSeek/GLM）新增：**把"离机备份还活着吗"变成硬判据**。
+          #   原状态：失败只写进 push.log，而**没人会主动去看** → "静默断备数周"
+          #   （本机是租的、D 盘到期清空，断供 = 代码没有异地副本）。
+          #   rc=0 才算健康：1=从未成功 2=超过 3 天没成功 3=无法判定（未定位/状态损坏）；
+          #   1 与 3 刻意分开——"装了没跑"和"跑没跑成都不知道"是两件事，修法不同。
+          "cmd:cmd /c {CODE}/repo-backup/run_backup.cmd --health"]
 notes = """
 该条目**照实报缺**：Prodline_GitBackup 当前未安装（--probe 会报 ✗）——
 这是唯一一个"不做就会真丢东西"的缺口，属已知待办，不是脚本 bug。

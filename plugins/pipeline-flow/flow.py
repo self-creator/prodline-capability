@@ -118,12 +118,70 @@ def load_entry(ep: int, stage_id: str) -> dict | None:
                 "products": {}, "inputs": {}}
 
 
+class _EntryLock:
+    """条目级**跨进程**互斥（`O_CREAT|O_EXCL` 建锁文件）。
+
+    ⚠ 2026-10-01 V3 复检（GLM）："一阶段一文件"只消除了**跨阶段**互抹；
+      **同一集同一阶段**被并发写时仍是"末写胜" —— **先写的那次结论被静默丢掉**。
+      本项目的触发路径（产出方收尾）确实极少真并发，但"极少"不等于"不会"，
+      而且丢了**不报错**（与本次要修的 fail-open 同型）⇒ 加锁 + 写后读回。
+    ⚠ 持锁进程被杀会留下陈旧锁 → 由"锁文件超龄"判定夺锁，避免永久卡死。
+    """
+
+    def __init__(self, path: Path, timeout: float = 20.0) -> None:
+        self.path, self.timeout, self._fd = Path(path), timeout, None
+
+    def __enter__(self):
+        import time
+        t0 = time.time()
+        while True:
+            try:
+                self._fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(self._fd, f"{os.getpid()}\n".encode())
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.path.stat().st_mtime > self.timeout * 3:
+                        self.path.unlink(missing_ok=True)      # 陈旧锁：夺
+                        continue
+                except OSError:
+                    pass
+                if time.time() - t0 > self.timeout:
+                    raise TimeoutError(f"等台账锁超时 {self.timeout}s：{self.path.name}")
+                time.sleep(0.05)
+
+    def __exit__(self, *exc):
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+def lock_path(ep: int, stage_id: str) -> Path:
+    return state_dir() / f"E{ep}_{stage_id}.lock"
+
+
 def save_entry(ep: int, stage_id: str, entry: dict) -> None:
     p = entry_path(ep, stage_id)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(entry, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, p)                      # 原子替换：读到的永远是一个完整文件
+    body = json.dumps(entry, ensure_ascii=False, indent=2, sort_keys=True)
+    with _EntryLock(lock_path(ep, stage_id)):
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(body, encoding="utf-8")
+        os.replace(tmp, p)                  # 原子替换：读到的永远是一个完整文件
+        # ⭐ **写后读回校验**：并发下"末写胜"会把本次结论悄悄抹掉，
+        #    所以必须确认落到盘上的就是本次这份；不一致 = 有人并发覆盖 → 明确抛错，
+        #    而不是"写完了但内容不是我的"（静默丢结论）。
+        try:
+            back = p.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise RuntimeError(f"台账写后读回失败：{p}（{exc}）") from exc
+        if back != body:
+            raise RuntimeError(f"台账写后读回**不一致**（疑似并发覆盖）：{p}")
 
 
 def all_entries() -> dict:
@@ -217,16 +275,64 @@ def _md5_of(p: Path) -> str:
     return d.hexdigest()
 
 
+#: 判据实现所在的插件目录（**判据代码变了，旧结论就必须作废**）
+GATE_PLUGIN_DIRS = ("stage-gates", "qc-gate")
+
+
+def gate_code() -> list[Path]:
+    """参与判定的**门禁脚本**清单（判据的"实现"本身，不是它的输入）。"""
+    P = _proj_mod()
+    out: list[Path] = []
+    gp = P.plugin_file("pipeline_gate.py")
+    if gp.exists():
+        out.append(gp)
+    for d in GATE_PLUGIN_DIRS:
+        dd = P.CAPABILITY_ROOT / "plugins" / d
+        if dd.is_dir():
+            out += [p for p in dd.glob("*.py") if not p.name.startswith("_test_")]
+    return sorted(set(out))
+
+
+def gate_code_fingerprint() -> dict:
+    """判据实现的内容指纹（md5）。
+
+    ⭐ 2026-10-01 V3 复检（GLM）指出：旧台账只记"判据**输入**指纹"，
+      漏了"判据**实现**指纹" —— 于是**门禁代码修完之后，之前那个 PASS 仍被当成有效**，
+      正是 V2 那条 STALE 的同类问题（"代码已修、台账还绿" = 假绿）。
+
+    ⚠ 用 **md5 而不是 mtime**：门禁脚本都是小文件，哈希成本可忽略；
+      而 mtime 会因为重新检出/复制整片变化 → 制造**伪 STALE**，
+      把总闸长期刷红之后就没人看了（这正是 DeepSeek 提醒的反面风险）。
+    """
+    P = _proj_mod()
+    out = {}
+    for f in gate_code():
+        try:
+            out[f.relative_to(P.CAPABILITY_ROOT).as_posix()] = _md5_of(f)
+        except OSError:
+            out[f.name] = "UNREADABLE"
+    return out
+
+
 def _stale(entry: dict, now_fp: dict, now_ifp: dict | None = None,
            use_md5: bool = False) -> list[str]:
     """返回"导致 STALE 的项"。旧结论里的指纹与当前不一致 → 结论作废。
 
     `now_fp` = 产物指纹；`now_ifp` = **非产物输入**指纹（声明表/台账/数据包）。
     两者任一变化都必须让结论失效 —— 「产物没变」不等于「结论仍然成立」。
+    **再加上判据实现指纹** —— 「判据代码变了」同样让旧结论失效。
     """
     bad = _diff(entry.get("products") or {}, now_fp, use_md5, "产物")
     if now_ifp is not None:
         bad += _diff(entry.get("inputs") or {}, now_ifp, False, "判据输入")
+    old_code = entry.get("gate_code") or {}
+    now_code = gate_code_fingerprint()
+    for rel, h in now_code.items():
+        if old_code.get(rel) != h:
+            bad.append(f"判据实现 {rel}（{'验证后被改动' if rel in old_code else '验证后才纳入指纹'}）")
+    for rel in old_code:
+        if rel not in now_code:
+            bad.append(f"判据实现 {rel}（验证后已消失）")
     return bad
 
 
@@ -322,7 +428,9 @@ def _record(st: dict, ep: int, status: str, rc: int, note: str,
     entry = {"stage": st["id"], "stage_name": st["name"], "ep": ep,
              "status": status, "rc": rc, "note": note,
              "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-             "products": fp, "inputs": ifp}
+             "products": fp, "inputs": ifp,
+             # ⭐ 判据**实现**指纹（2026-10-01 V3 复检）：门禁代码一改，旧 PASS 即作废。
+             "gate_code": gate_code_fingerprint()}
     save_entry(ep, st["id"], entry)          # 一阶段一文件，原子替换
     return entry
 
@@ -366,9 +474,72 @@ def ready(ep: int, stages: list[dict] | None = None, use_md5: bool = False) -> t
 
 
 # ---------------------------------------------------------------- 产出方钩子
+#: 事件名（体检按这三者配对；字符串只在这里出现一次）
+EV_INTENT = "flow.verify_intent"      # 产出方动手前的"待验证"意图（flowhook 写）
+EV_MISSING = "flow.verify_missing"    # 验证**没能执行**（带原因）
+EV_RESULT = "flow.verify_result"      # 验证**跑完了**（带状态）
+
+
+def _age_hours(ts: str | None) -> float | None:
+    """事件时间戳 → 距今小时数（解析不出来返回 None = 未知）。"""
+    import time as _t
+    if not ts:
+        return None
+    try:
+        return (_t.time() - _t.mktime(_t.strptime(str(ts), "%Y-%m-%d %H:%M:%S"))) / 3600.0
+    except ValueError:
+        return None
+
+
+def read_events() -> tuple[list[dict], dict]:
+    """读事件日志 + **诊断**（`state` = `ABSENT` / `OK` / `UNREADABLE`，含坏行计数）。
+
+    ⚠ 调用方拿它下结论时**必须看 `state`**：`ABSENT` 不能读成"没有坏消息"。
+    """
+    _proj_mod()
+    from services import eventfile
+    return eventfile.read_report(event_log_path())
+
+
+def unfinished_intents(grace_hours: float = 3.0) -> list[dict]:
+    """**有意图、却既无结果、也无"未执行"记录**的验证 —— 即"中途死了"。
+
+    ⭐ 2026-10-01 V3 复检（DeepSeek / GLM 共同方向）：旧版只有"跳过时补一条记录"，
+      而这条记录**本身也在产出方的控制流里** —— 产出方在收尾前被杀，就什么都留不下，
+      而"什么都没有"与"一切正常"**不可区分**。
+      ⇒ 改成"意图先落、结果后补"：从此"有开始无结果"是一个**可判定的异常**。
+
+    ⚠ 必须留**宽限期**：验证本身可能跑几十分钟（门禁超时 3600s），
+      此刻正在执行的意图当然还没有结果 —— 那不是异常，报出去就是**假红灯**。
+    """
+    rows, _diag = read_events()
+    done = {str(r.get("run_id")) for r in rows
+            if r.get("event") in (EV_RESULT, EV_MISSING) and r.get("run_id")}
+    out = []
+    for r in rows:
+        if r.get("event") != EV_INTENT:
+            continue
+        rid = str(r.get("run_id") or "")
+        if rid and rid in done:
+            continue
+        age = _age_hours(r.get("ts"))
+        if age is not None and age < grace_hours:
+            continue                      # 可能正在跑，不算异常
+        out.append({**r, "age_hours": None if age is None else round(age, 2)})
+    return out
+
+
 def event_log_path() -> Path:
-    """事件日志路径 —— 与 `services/events.py` 服务**同一个文件**（同一份格式）。"""
-    return _proj_mod().WORKSPACE / "_events" / "events.jsonl"
+    """事件日志路径 —— **公式只在 `services/eventfile.log_path` 里算一次**。
+
+    ⚠ 2026-10-01 V3 复检（DeepSeek / GLM）指出「**证据黑洞**」：
+      写入方（内核服务 / 插件脚本 / 产出方钩子）与读取方（体检）若各算各的路径，
+      写进 A、读的是 B ⇒ **留了痕却永远查不到，等价于没留**。
+      ⇒ 收敛成一处；`capability.py doctor` 另有一条断言比对两侧是否同一个文件。
+    """
+    _proj_mod()                                   # 先确保能力仓库根已进 sys.path
+    from services import eventfile
+    return eventfile.log_path(_proj_mod().WORKSPACE)
 
 
 def emit_event(event: str, **payload) -> dict:
@@ -384,7 +555,7 @@ def emit_event(event: str, **payload) -> dict:
 
 
 def on_product(stage: str, ep: int = 1, *, target: str = "", note: str = "",
-               verify: bool = True) -> dict | None:
+               verify: bool = True, run_id: str = "") -> dict | None:
     """**产出方调用的钩子**：某个刚做完 → ①发事件留痕 ②立即跑本阶段验证。
 
     用法（在产出脚本的收尾处，如 `assemble_e1.py` 跑完 STEP 5）：
@@ -400,13 +571,35 @@ def on_product(stage: str, ep: int = 1, *, target: str = "", note: str = "",
 
     ⚠ **验证失败不抛异常**：产出方（可能在长跑队列里）不该因为一个验证钩子崩掉；
       验证结论写在台账里，由 `ready()` 总闸拦。
+
+    ⭐ `run_id`：由 `services/flowhook` 生成的**意图编号** —— 本函数必须**无论如何**
+      都补一条 `flow.verify_result`，否则"意图永远悬着"，
+      体检会（正确地）把它报成"有开始无结果"。
     """
     st = STAGE_BY_ID.get(str(stage))
-    row = emit_event("stage.done", stage=str(stage), ep=int(ep),
-                     target=target, note=note)
-    if st is None or not verify:
+    emit_event("stage.done", stage=str(stage), ep=int(ep),
+               target=target, note=note, run_id=run_id)
+
+    if st is None:
+        # 阶段号不认识 = 契约外的调用 → 留结果（别让意图悬着），且**明确报出来**。
+        emit_event(EV_RESULT, run_id=run_id, stage=str(stage), ep=int(ep),
+                   status="ERROR", why=f"阶段号 {stage!r} 不在七阶段契约里（没人验证任何东西）")
+        print(f"  ⚠⚠ 阶段号 {stage!r} 不在契约里 → 无法验证（已留痕）")
         return None
-    r = verify_stage(st, int(ep))
+    if not verify:
+        emit_event(EV_RESULT, run_id=run_id, stage=st["id"], ep=int(ep),
+                   status="SKIP", why="调用方显式要求不验证")
+        return None
+    try:
+        r = verify_stage(st, int(ep))
+    except Exception as exc:                            # noqa: BLE001
+        # 台账写不进去 / 锁超时 / 读回不一致 —— 都必须留结果，否则意图悬着。
+        emit_event(EV_RESULT, run_id=run_id, stage=st["id"], ep=int(ep),
+                   status="ERROR", why=f"验证过程异常 {type(exc).__name__}: {exc}")
+        print(f"  ⚠⚠ 阶段 {st['id']} 验证过程异常（已留痕）：{type(exc).__name__}: {exc}")
+        return None
+    emit_event(EV_RESULT, run_id=run_id, stage=st["id"], ep=int(ep),
+               status=r["status"], rc=r.get("rc"), why=str(r.get("note") or "")[:200])
     print(f"  ↳ [flow] 阶段 {st['id']}（{st['name']}）验证：**{r['status']}**")
     if r.get("note"):
         print(f"            ↳ {str(r['note'])[:200]}")

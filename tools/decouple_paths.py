@@ -91,10 +91,10 @@ def check_value(expr: str, original: str) -> tuple[bool, str]:
 #     **迁移跑完了，项目路径却还硬编码着 → 换机后"软件装回来了、队列跑不动"。**
 #     教训：**"抹掉字符串" ≠ "抹掉耦合"** —— 把判据的输入换成永不匹配的值，
 #     判据会从"报错"退化成"永远通过"，比不改更危险。
-def _rules() -> list[tuple[str, str]]:
-    """从真相源推导"字面量 → 替换表达式"规则（故仓库里不含任何本机路径）。"""
+def _root_pairs() -> list[tuple[Path, str]]:
+    """「根 → 替换表达式」的唯一清单（`_rules()` 与阳性对照共用同一份，避免两处漂移）。"""
     P = proj
-    pairs = [
+    return [
         (P.PROJ, "_proj_mod().PROJ"),
         (P.H3_ROOT, "_proj_mod().H3_ROOT"),
         (P.LATENTSYNC_ROOT, "_proj_mod().LATENTSYNC_ROOT"),
@@ -103,9 +103,13 @@ def _rules() -> list[tuple[str, str]]:
         (P.CODE_ROOT, "_proj_mod().CODE_ROOT"),
         (P.TOOLS_ROOT, "_proj_mod().TOOLS_ROOT"),
     ]
+
+
+def _rules() -> list[tuple[str, str]]:
+    """从真相源推导"字面量 → 替换表达式"规则（故仓库里不含任何本机路径）。"""
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for p, expr in pairs:
+    for p, expr in _root_pairs():
         for s in (str(p), str(p).replace("\\", "/")):
             if s not in seen:
                 seen.add(s)
@@ -116,6 +120,46 @@ def _rules() -> list[tuple[str, str]]:
 
 
 RULES: list[tuple[str, str]] = _rules()
+
+#: 判据注册表：**每条规则在本次扫描里的命中次数**（全零 = 规则集失效的强信号）
+RULE_HITS: dict[str, int] = {prefix: 0 for prefix, _ in RULES}
+
+
+def selftest_rules() -> list[str]:
+    """**阳性对照（canary）**：用合成路径验证规则集真的能命中。返回问题清单（空 = 通过）。
+
+    ⭐⭐ 2026-10-01 V3 复检（DeepSeek / GLM，两家都提到）：
+      "给这条守卫本身加反向自检"只证明**这一次**是对的，防不住"下一条规则又被写成
+      永不匹配"。通用手段是**每次运行都做阳性对照**：造一批必然命中的样本，
+      **任一样本没被命中 ⇒ 规则集已损坏 ⇒ 拒绝继续**（不是打印一句警告）。
+
+    ⚠ 只检查"**规则集整体**"，**不**检查"某条规则有没有被用到" ——
+      某个根在本仓库里恰好没人引用是**正常**的，把它判成失效就是**假红灯**。
+      真正该报警的是"**整个语料里一条规则都没命中**"（见 `main()` 的结论段）。
+    """
+    bad: list[str] = []
+    if not RULES:
+        return ["规则集为空 —— 真相源 proj.py 读不到，或 _rules() 返回空（fail-closed）"]
+    for p, expr in _root_pairs():
+        s = str(p)
+        if not re.match(r"^[A-Za-z]:[\\/]", s):
+            # 这正是本轮那个缺陷的形态：输入被换成永远不会匹配的值。
+            bad.append(f"根 {expr} 不是绝对路径（{s!r}）"
+                       f"→ 永不匹配的输入 = 判据退化成「永远通过」")
+            continue
+        base = s.rstrip("/\\")
+        for sep in ("/", "\\"):
+            cand = base.replace("/", sep).replace("\\", sep) + sep + "probe" + sep + "x.py"
+            got, why = build_expr(cand, count=False)     # canary 不计入真实命中统计
+            if got is None:
+                bad.append(f"阳性对照失败：{cand} 未被任何规则命中（{why}）")
+                continue
+            try:
+                if value_of(got) != cand:
+                    bad.append(f"阳性对照取值不等：{cand} → {value_of(got)!r}")
+            except Exception as exc:                        # noqa: BLE001
+                bad.append(f"阳性对照求值异常：{cand} → {type(exc).__name__}: {exc}")
+    return bad
 
 # 认**任意盘符**的绝对路径字面量（原写死 `D:` —— 换机/换盘符后会整片漏扫）
 LIT_RE = re.compile(r'(?P<pre>[rRbB]{0,2})(?P<q>["\'])(?P<path>[A-Za-z]:[\\/][^"\'\n]*)(?P=q)')
@@ -157,15 +201,19 @@ def inject_point(src: str) -> int | None:
     return at
 
 
-def build_expr(path: str) -> tuple[str | None, str]:
-    """把一个 D: 字面量内容转成替换表达式。返回 (表达式, 说明)。
+def build_expr(path: str, *, count: bool = True) -> tuple[str | None, str]:
+    """把一个绝对路径字面量内容转成替换表达式。返回 (表达式, 说明)。
 
     ⚠ 保留原文的**分隔符风格**（`/` vs `\\`）：原样保留才能做到"逐字节等价"。
+    ⚠ `count=False` 给**阳性对照（canary）**用：合成样本不能计入真实命中统计，
+      否则"整类零命中"这个失效信号会被 canary 自己喂饱、永远不触发。
     """
     if "{" in path or "}" in path:
         return None, "含 f-string 插值 → 交人工"
     for prefix, expr in RULES:
         if path.lower().startswith(prefix.lower()):
+            if count:
+                RULE_HITS[prefix] = RULE_HITS.get(prefix, 0) + 1
             rest = path[len(prefix):]
             posix = ("\\" not in rest) if rest else ("\\" not in prefix)
             base = f"{expr}.as_posix()" if posix else f"str({expr})"
@@ -224,25 +272,89 @@ def scan_file(fp: Path, apply: bool, allow_change: bool = False) -> dict:
     return {"file": fp, "hits": hits, "skipped": skipped, "written": False}
 
 
+def _top_key(p: str) -> str:
+    """字面量的"顶层前缀"（盘符 + 第一级目录）—— 用于把未匹配项按类归并。"""
+    m = re.match(r"^([A-Za-z]:[\\/][^\\/]*)", p)
+    return m.group(1) if m else p[:24]
+
+
+def suspicious_unmatched(path: str) -> str | None:
+    """未匹配字面量里"**看着像某个根的子孙、却没被命中**"的那些 —— 这才是规则失效的信号。
+
+    ⚠ 为什么不能简单用"零命中即失效"（V3 复检最初给的方向）：
+      实测**会误报** —— `C:/Windows/Fonts/msyh.ttc` 本来就不属于任何项目根，
+      它在语料里、且从未被匹配，但那是**正确**的。把"某条规则没人用/有个未匹配项"
+      直接判成失效，就是**假红灯**；而假红灯的下场是"没人再看它"。
+    ⚠ 判据取"**与某个根的最长公共前缀 ≥ 该根长度的 80%**"：
+      · 规则被改成永不匹配的值时，`<根>/产线/x.py` 仍与本应命中的那个根**同前缀**
+        → 报出来（真阳性）；
+      · `C:/Windows/...` 与任何根都不同族 → 不报（避免假阳性）。
+    """
+    lit = path.replace("\\", "/").rstrip("/").lower()
+    for p, expr in _root_pairs():
+        root = str(p).replace("\\", "/").rstrip("/").lower()
+        if len(root) < 8:
+            continue
+        # ① 主信号：字面量**明明落在某个根之内**，却没有任何规则命中它。
+        #    （规则被换成永不匹配的值时，正是这个形态 —— 路径没变，规则失效了。）
+        if lit == root or lit.startswith(root + "/"):
+            return f"落在根 {expr} 之内、却未被任何规则命中 → 规则失效"
+        # ② 次信号：与某个根**高度同前缀但被截断**（规则输入被写坏/写短的情形）。
+        n = 0
+        for a, b in zip(lit, root):
+            if a != b:
+                break
+            n += 1
+        if n >= max(8, int(len(root) * 0.8)) and n < len(root):
+            return f"与根 {expr} 高度同前缀却未被命中 → 疑似规则失效"
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true", help="实际写入（默认只报告）")
     ap.add_argument("--scope", default="", help="只处理某插件目录名，如 queue-runner")
     ap.add_argument("--allow-value-change", action="store_true",
                     help="允许替换后取值变化（**仅**用于「换机演练」这类本来就该变的场景）")
+    ap.add_argument("--selftest", action="store_true",
+                    help="只跑规则集阳性对照（canary），不扫描文件")
     args = ap.parse_args()
+
+    if args.selftest:
+        bad = selftest_rules()
+        for b in bad:
+            print(f"✗ {b}")
+        if not bad:
+            print(f"✓ 阳性对照通过：{len(_root_pairs())} 个根 × 2 种分隔符，全部命中且取值等价")
+        return 3 if bad else 0
 
     targets = sorted(p for p in PLUGINS.rglob("*.py")
                      if not any(x in p.as_posix() for x in EXCLUDE))
     if args.scope:
         targets = [p for p in targets if args.scope in p.parts]
 
+    # ---- ⓪ 阳性对照（每次运行都做，失败即拒绝继续）----
+    # ⭐ 2026-10-01 V3 复检（DeepSeek / GLM）：本轮那个"规则被换成永不匹配的占位符"
+    #   的缺陷，靠"给守卫自身加自检"只能防住它自己；通用手段是**运行时阳性对照**。
+    print("─" * 74)
+    bad_rules = selftest_rules()
+    if bad_rules:
+        for b in bad_rules:
+            print(f"  ✗ {b}")
+        print("  ⇒ **规则集已损坏，拒绝继续**（fail-closed）：")
+        print("    继续跑只会把本该替换的字面量**静默跳过** —— 迁移看起来成功、实则没接上。")
+        return 3
+    print(f"  ✓ 阳性对照通过：{len(_root_pairs())} 个根 × 2 种分隔符，全部命中且取值等价")
+    print("─" * 74)
+
     mode = "写入" if args.apply else "DRY-RUN（未改动任何文件）"
     print(f"路径解耦 —— {mode}")
     print(f"扫描 {len(targets)} 个 .py（已排除 {EXCLUDE}）")
     print("=" * 74)
 
-    n_files = n_hits = n_skip = n_err = n_bad = n_warn = 0
+    n_files = n_hits = n_skip = n_err = n_bad = n_warn = n_unmatched = 0
+    unmatched_by_top: dict[str, int] = {}
+    susp: list[tuple[int, str, str]] = []          # 疑似规则失效的未匹配项
     for fp in targets:
         r = scan_file(fp, args.apply, args.allow_value_change)
         if r.get("error"):
@@ -261,15 +373,44 @@ def main() -> int:
                 print(f"          → {expr}")
         for line, path, why in r["skipped"]:
             n_skip += 1
+            if why == "无匹配规则":
+                n_unmatched += 1
+                unmatched_by_top[_top_key(path)] = unmatched_by_top.get(_top_key(path), 0) + 1
+                sig = suspicious_unmatched(path)
+                if sig:
+                    susp.append((line, path, sig))
             print(f"[跳过] {fp.relative_to(CAP)}:L{line}  {path}  （{why}）")
 
     print("=" * 74)
     print(f"结论：{n_files} 个文件 / {n_hits} 处可机械替换；{n_skip} 处需人工；"
           f"{n_err} 个错误；{n_bad} 处不等值；{n_warn} 处分隔符差异")
+    # ⭐ 规则命中分布 —— 让"整类失效"一眼可见（而不是淹没在逐行输出里）
+    used = {k: v for k, v in RULE_HITS.items() if v}
+    print(f"规则命中：{len(used)}/{len(RULE_HITS)} 条规则被用到"
+          + ("　" + "，".join(f"{k}×{v}" for k, v in sorted(used.items(), key=lambda kv: -kv[1])[:6])
+             if used else ""))
+    if unmatched_by_top:
+        print(f"未匹配字面量 {n_unmatched} 处，按前缀归类（整类都在这里 = 多半规则失效）：")
+        for k, v in sorted(unmatched_by_top.items(), key=lambda kv: -kv[1])[:8]:
+            print(f"      {v:>3} 处  {k}")
     if n_bad:
         print("⚠ 不等值 = 替换会改变行为，**不得写入**，需逐个核查。")
     if not args.apply:
         print("加 --apply 才会真正写入（本机解析值与原值相同 → 行为不变）。")
+
+    # ⭐⭐ **结构失效判据**（V3 复检给的方向，取"无误报"的形态）：
+    #   只报"**看着像某个根的子孙、却没被命中**"的未匹配项。
+    #   **不做**"每条规则都必须有命中"（某个根恰好没人引用是正常的 → 假红灯），
+    #   **也不做**"零命中即失效"（`C:/Windows/Fonts` 这类本来就不该匹配 → 假红灯）。
+    if susp:
+        print(f"✗ **疑似规则失效**：{len(susp)} 处未匹配字面量虽然看着像某个根的子孙、"
+              f"却没被任何规则命中 —— 这正是「输入被换成永不匹配的值」的形态：")
+        for line, path, why in susp[:8]:
+            print(f"      {path}　（{why}）")
+        print("    继续跑只会把它们**静默跳过** → 迁移看起来成功、实则没接上。拒绝以 0 退出。")
+        return 3
+    if n_unmatched:
+        print(f"（另 {n_unmatched} 处未匹配项与任何根都不同族 —— 属正常，例如系统字体目录。）")
     return 1 if n_err else 0
 
 

@@ -36,14 +36,17 @@
   python push.py              # 正常备份
   python push.py --dry-run    # 只报告将要提交/推送什么，不提交、不推送
   python push.py --status     # 只打印仓库与远端状态
+  python push.py --health     # 判「离机备份还活着吗」（rc=0 才算健康；装机体检用）
+  python push.py --selftest   # 给 --health 判据自己做体检（**改完判据必跑**）
 """
 
 import argparse
+import json
 import os
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 # ---- 跨宿主 stdio 编码加固（坑 1）-----------------------------------------
@@ -70,27 +73,65 @@ for _s in (sys.stdout, sys.stderr):
 #           所以这个指针是**装机时唯一必需的本机配置**，别删。
 #     ③ 向上逐级找"同时含 capability.py 与 cordis.toml"的那一级
 #        （只有工具**住在仓库内**时才成立，如仓库存档副本）
-#   ⇒ 三条都落空时返回哨兵路径，`guard_capability_repo()` 会**拒绝推送**（rc=3）
-#     —— 宁可今晚不备份，也不把内容推到错的地方。
-def _default_repo() -> Path:
-    env = os.environ.get("PRODLINE_CAPABILITY")
-    if env:
-        return Path(env).expanduser()
-    pointer = Path(__file__).resolve().parent / "repo_path.txt"
-    if pointer.exists():
-        text = pointer.read_text(encoding="utf-8", errors="replace").strip()
-        if text:
-            return Path(text.splitlines()[0].strip()).expanduser()
-    for p in Path(__file__).resolve().parents:
-        if (p / "capability.py").exists() and (p / "cordis.toml").exists():
-            return p
-    return Path("<未定位：请设 PRODLINE_CAPABILITY 或在本目录放 repo_path.txt>")
-
-
-REPO = _default_repo()
+#   ⇒ 三条都落空时**明确报"没定位到"**，由 main() 走"未定位"分支（rc=6）。
+#
+# ⚠⚠ 2026-10-01 V3 三模型复检（DeepSeek / GLM）指出一个**位置用错**的问题：
+#     备份是**可用性**场景，"定位不到就拒绝"会让**当晚零备份**，
+#     而这件事**在 push.log 里，没人会看** → 「静默断备数周」比"推到错地方"更容易发生。
+#     ⇒ 本轮的处置**不是**改成"猜一个路径接着推"（猜错 = 把内容推到错的地方，
+#        正是守卫存在的理由）；而是**把这个失败变成显式可见**：
+#        · 醒目横幅打到 stdout（任务计划/日志采集都能看见）；
+#        · 失败原因写进 `push_state.json`；
+#        · 新增 `--health`：把"最近一次成功备份是多久以前"变成**可判定的退出码**，
+#          由装机体检（bootstrap-verify）纳入硬失败 —— 这样"断备"就再也藏不住。
+#     ⇒ 同时**区分两种失败**（V3 明确要求）：
+#        · **没定位到**（装机时忘了配指针）→ rc=6，提示怎么补；
+#        · **定位到了但不是能力仓库**（指针指错）→ rc=3，守卫拒绝。
 HERE = Path(__file__).resolve().parent
 LOG = HERE / "push.log"
 STATE = HERE / "push_state.json"
+POINTER = HERE / "repo_path.txt"
+
+
+def _locate_repo() -> tuple[Path, str]:
+    """返回 `(仓库路径, 来源)`；定位不到时返回 `(哨兵, "missing")`。"""
+    env = os.environ.get("PRODLINE_CAPABILITY")
+    if env:
+        return Path(env).expanduser(), "env:PRODLINE_CAPABILITY"
+    if POINTER.exists():
+        text = POINTER.read_text(encoding="utf-8", errors="replace").strip()
+        if text:
+            return Path(text.splitlines()[0].strip()).expanduser(), "pointer:repo_path.txt"
+    for p in Path(__file__).resolve().parents:
+        if (p / "capability.py").exists() and (p / "cordis.toml").exists():
+            return p, "walkup（工具住在仓库内）"
+    return Path("<未定位：请设 PRODLINE_CAPABILITY 或在本目录放 repo_path.txt>"), "missing"
+
+
+REPO, LOCATE_SOURCE = _locate_repo()
+LOCATED = LOCATE_SOURCE != "missing"
+
+
+def write_state(**kw) -> None:
+    """把本次结果记进 `push_state.json`（原子替换；失败不影响主流程）。
+
+    ⭐ 存在意义：让"备份有没有成功、上次是什么时候"变成**机器可读**的事实 ——
+      否则唯一的线索是 push.log，而没人会主动去看。
+    """
+    try:
+        cur = {}
+        if STATE.exists():
+            try:
+                cur = json.loads(STATE.read_text(encoding="utf-8")) or {}
+            except ValueError:
+                cur = {"_corrupt": True}
+        cur.update(kw)
+        tmp = STATE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2, sort_keys=True),
+                       encoding="utf-8")
+        os.replace(tmp, STATE)
+    except OSError:
+        pass
 
 OWNER = "self-creator"
 REPO_NAME = "prodline-capability"      # ⚠ 若在 GitHub 上改了名，这里要同步改
@@ -219,29 +260,208 @@ def cmd_status() -> int:
     return 0
 
 
+def cmd_health(max_days: float = 3.0) -> int:
+    """把「离机备份还活着吗」变成**可判定的退出码**（装机体检据此报硬失败）。
+
+    ⭐ 2026-10-01 V3 三模型复检（DeepSeek / GLM）：备份失败原本只写进 `push.log`，
+      而**没人会主动去看** —— 「**静默断备数周**」比"某一晚没推成功"严重得多
+      （这台机器是租的、D 盘到期清空，断供 = 代码没有异地副本）。
+      ⇒ 本命令让它成为硬判据：**rc=0 才算"备份健康"**。
+
+    退出码：`0`=健康 ｜ `1`=从未成功备份过 ｜ `2`=超过 max_days 天没成功过 ｜ `3`=无法判定（未定位/状态损坏/时间戳读不懂）
+
+    ⚠ `1` 与 `3` 必须分开（"装了没跑"和"跑没跑成都不知道"是两件事，修法不同）：
+      状态文件是**每次尝试都会写**的，所以"文件不存在" ≡ "这工具从没跑过" ≡
+      **「从未成功备份过」是一个可判定的结论**（rc=1），不是"无法判定"（rc=3）。
+      2026-10-01 自查发现旧版这两处是矛盾的：消息说"从未成功"，却返回 3。
+    """
+    if not LOCATED:
+        print(f"✗ 仓库未定位（来源 {LOCATE_SOURCE}）→ 备份**根本没在跑**")
+        print(f"  修法：往 {POINTER} 写一行「能力仓库根的绝对路径」，或设环境变量 PRODLINE_CAPABILITY")
+        return 3
+    if not STATE.exists():
+        print(f"✗ 没有状态文件 {STATE.name} → 从未成功备份过（工具从未运行过）")
+        return 1
+    try:
+        st = json.loads(STATE.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        print(f"✗ 状态文件损坏（{exc}）→ 无法判定备份健康度（fail-closed）")
+        return 3
+    last = st.get("last_success")
+    if not last:
+        print(f"✗ 从未成功备份过（最近尝试 {st.get('last_attempt') or '无'}；"
+              f"原因 {st.get('last_error') or '未知'}）")
+        return 1
+    age = _parse_age_days(last)
+    if age is None:
+        print(f"✗ 状态文件里的时间戳无法解析：{last!r}")
+        return 3
+    if age > max_days:
+        print(f"✗ 最近一次成功备份在 {age:.1f} 天前（{last}），超过 {max_days:g} 天 → "
+              f"**离机备份已断供**（代码目前只在这台机器上）")
+        return 2
+    print(f"✓ 备份健康：最近一次成功 {last}（{age:.1f} 天前）")
+    return 0
+
+
+def _parse_age_days(ts) -> float | None:
+    """时间戳 → 距今多少天；认不出来返回 `None`（**不猜**）。
+
+    ⚠ 这里**刻意比 `write_state` 宽松**：写方固定用 `%Y-%m-%d %H:%M:%S`，
+      但"读方比写方严格"是自找的假红灯 —— 一个旧版本写下的 ISO 串会让
+      `--health` 长期报"无法判定"，于是没人再看它。多认一种格式 = 少一个假红。
+    """
+    s = str(ts).strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d", "%Y/%m/%d %H:%M:%S"):
+        try:
+            return (time.time() - datetime.strptime(s, fmt).timestamp()) / 86400.0
+        except ValueError:
+            continue
+    return None
+
+
+def cmd_selftest() -> int:
+    """**给健康判据自己做体检** —— 四态必须真的互不相同。
+
+    ⭐ 2026-10-01 自查发现：上一轮"四态实测通过"是**假的**。当时的做法是
+      `python push.py --health | head` 然后看 `$?` —— 而 `$?` 拿到的是
+      **`head` 的退出码（恒 0）**，不是 python 的。⇒ 这条判据当时**一次都没有
+      被真正验证过**，而它正是用来判"备份是否断供"的那个判据。
+      （同型错误在本项目反复出现：**检查项本身没人检查**。）
+
+    ⇒ 所以自检**必须在进程内直接拿返回值**，不许经过任何管道/子进程。
+    """
+    import contextlib
+    import io
+    import tempfile
+
+    global LOCATED, LOCATE_SOURCE, STATE
+    ok = bad = 0
+
+    def ck(name: str, cond: bool, extra: str = "") -> None:
+        nonlocal ok, bad
+        if cond:
+            ok += 1
+            print(f"  ✓ {name}")
+        else:
+            bad += 1
+            print(f"  ✗ {name}　{extra}")
+
+    def probe() -> int:
+        with contextlib.redirect_stdout(io.StringIO()):     # 吞掉判据自己的打印
+            return cmd_health()
+
+    real = (LOCATED, LOCATE_SOURCE, STATE)
+    tmp = tempfile.TemporaryDirectory()
+    try:
+        STATE = Path(tmp.name) / "push_state.json"
+        LOCATED, LOCATE_SOURCE = True, "selftest"
+
+        ck("从未运行过（无状态文件）→ rc=1（可判定：一次都没成功过）", probe() == 1, f"rc={probe()}")
+
+        STATE.write_text(json.dumps({"last_attempt": "2026-01-01 00:00:00"}), encoding="utf-8")
+        ck("有状态但无 last_success → rc=1", probe() == 1, f"rc={probe()}")
+
+        STATE.write_text(json.dumps(
+            {"last_success": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}), encoding="utf-8")
+        ck("刚成功过 → rc=0（健康）", probe() == 0, f"rc={probe()}")
+
+        old = (datetime.now() - timedelta(days=9)).strftime("%Y-%m-%d %H:%M:%S")
+        STATE.write_text(json.dumps({"last_success": old}), encoding="utf-8")
+        ck("9 天没成功 → rc=2（断供）", probe() == 2, f"rc={probe()}")
+
+        iso = (datetime.now() - timedelta(days=9)).strftime("%Y-%m-%dT%H:%M:%S")
+        STATE.write_text(json.dumps({"last_success": iso}), encoding="utf-8")
+        ck("ISO 格式时间戳也认（读方比写方宽松 ⇒ 少一个假红灯）", probe() == 2, f"rc={probe()}")
+
+        STATE.write_text("{ 这不是合法 JSON", encoding="utf-8")
+        ck("状态文件损坏 → rc=3（无法判定，fail-closed）", probe() == 3, f"rc={probe()}")
+
+        STATE.write_text(json.dumps({"last_success": "不是时间"}), encoding="utf-8")
+        ck("时间戳读不懂 → rc=3（不猜）", probe() == 3, f"rc={probe()}")
+
+        LOCATED, LOCATE_SOURCE = False, "missing"
+        ck("仓库未定位 → rc=3（并打印修法）", probe() == 3, f"rc={probe()}")
+
+        # ⭐ 关键：四态**互不相同**才算"能区分"（否则报出来的码没有信息量）
+        seen = set()
+        for loc, payload in ((False, None),
+                             (True, None),
+                             (True, {"last_success": "不是时间"}),
+                             (True, {"last_success": (datetime.now() - timedelta(days=30))
+                                     .strftime("%Y-%m-%d %H:%M:%S")}),
+                             (True, {"last_success": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})):
+            LOCATED, LOCATE_SOURCE = loc, ("selftest" if loc else "missing")
+            if payload is None:
+                STATE.unlink(missing_ok=True)
+            else:
+                STATE.write_text(json.dumps(payload), encoding="utf-8")
+            seen.add(probe())
+        ck("五种情形给出 **≥4 个不同** 退出码（判据真的有分辨力，不是常量）",
+           len(seen) >= 4, f"实际 {sorted(seen)}")
+    finally:
+        LOCATED, LOCATE_SOURCE, STATE = real
+        tmp.cleanup()
+
+    print(f"\n通过 {ok} ／ 失败 {bad}")
+    return 1 if bad else 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="只报告，不提交不推送")
     ap.add_argument("--status", action="store_true", help="只打印状态")
+    ap.add_argument("--health", action="store_true",
+                    help="判「离机备份还活着吗」（rc=0 才算健康；装机体检用）")
+    ap.add_argument("--selftest", action="store_true",
+                    help="给 --health 判据自己做体检（四态是否真的可分）")
+    ap.add_argument("--max-days", type=float, default=3.0,
+                    help="配合 --health：容忍的最大断供天数（默认 3）")
     args = ap.parse_args()
+
+    # ⚠ 自检必须在**写真实状态之前**返回 —— 否则它会把生产用的 push_state.json 覆盖掉。
+    if args.selftest:
+        return cmd_selftest()
 
     rotate_log()
     if args.status:
         return cmd_status()
+    if args.health:
+        return cmd_health(args.max_days)
+
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    write_state(last_attempt=stamp)
+
+    if not LOCATED:
+        # ⚠ 这一支**不是**"没变更所以跳过"，而是"**根本没跑**"。
+        #   必须让它足够吵 —— 否则就是"静默断备"。
+        log("!" * 62)
+        log("✗✗ 仓库未定位 → 今晚**没有备份**（不是「无变更」，是「根本没跑」）")
+        log(f"     来源：{LOCATE_SOURCE}")
+        log(f"     修法：往 {POINTER} 写一行能力仓库根的绝对路径，"
+            f"或设环境变量 PRODLINE_CAPABILITY")
+        log("!" * 62)
+        write_state(last_error="仓库未定位（缺 repo_path.txt / PRODLINE_CAPABILITY）")
+        return 6
 
     if not (REPO / ".git").exists():
-        log(f"✗ 不是 git 仓库：{REPO}")
+        log(f"✗ 不是 git 仓库：{REPO}（来源 {LOCATE_SOURCE}）")
+        write_state(last_error=f"定位到的路径不是 git 仓库：{REPO}")
         return 2
 
     log("=" * 60)
-    log("开始每晚备份" + ("（dry-run）" if args.dry_run else ""))
+    log(f"开始每晚备份（仓库由 {LOCATE_SOURCE} 定位）" + ("（dry-run）" if args.dry_run else ""))
     ensure_remote()
 
     # ---- 1) 暂存全部改动 ----
     git("add", "-A", check=True)
     files = staged_files()
     if not files:
-        log("· 无变更，跳过")
+        log("· 无变更（本地 == 远端），备份视为已同步")
+        # ⚠ 这里**也要**刷新 last_success：否则"仓库本来就没变"会被 --health
+        #   误报成"断供"（**假红灯**一样会让人不再看它）。
+        write_state(last_success=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    last_error="", note="无变更（已同步）")
         return 0
 
     # ---- 2) 摘掉"可能正在被写"的文件（坑 3）----
@@ -263,7 +483,9 @@ def main() -> int:
         if len(inflight) > 8:
             log(f"     …另 {len(inflight) - 8} 个")
     if not files:
-        log("· 摘掉在写文件后无变更，跳过")
+        log("· 摘掉在写文件后无变更（已同步）")
+        write_state(last_success=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    last_error="", note="无变更（摘掉在写文件后）")
         return 0
 
     size = staged_size(files)
@@ -274,6 +496,7 @@ def main() -> int:
     if verdict:
         log(f"✗ 守卫拒绝：{verdict}")
         unstage(files)                      # 把暂存区退回，别让错误状态留在仓库里
+        write_state(last_error=f"守卫拒绝：{verdict}")
         return 3
     log("· 守卫通过：这是能力仓库，暂存区无媒体")
 
@@ -289,6 +512,7 @@ def main() -> int:
     c = git("commit", "-q", "-m", msg)
     if c.returncode != 0:
         log(f"✗ 提交失败 rc={c.returncode}\n{c.stdout}\n{c.stderr}")
+        write_state(last_error=f"提交失败 rc={c.returncode}")
         return 4
     log(f"✓ 已提交：{msg}")
 
@@ -299,12 +523,16 @@ def main() -> int:
         push = git("push", "-u", REMOTE, BRANCH)
     if push.returncode != 0:
         log(f"✗ 推送失败 rc={push.returncode}\n{push.stderr.strip()[:800]}")
+        write_state(last_error=f"推送失败 rc={push.returncode}（本地已提交，只是没上去）")
         return 5
     for line in (push.stderr or push.stdout).splitlines():
         if line.strip():
             log("   " + line.strip())
 
     head = git("log", "-1", "--format=%h")
+    # ⭐ 只有**推送成功**才刷新 last_success —— `--health` 看的就是这个时间戳。
+    write_state(last_success=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                last_error="", head=head.stdout.strip(), files=len(files))
     log(f"✓ 推送完成，远端 {OWNER}/{REPO_NAME}#{BRANCH} 现为 {head.stdout.strip()}")
     return 0
 

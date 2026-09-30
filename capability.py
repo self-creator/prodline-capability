@@ -170,30 +170,102 @@ def cmd_doctor(ctx: Context, report: dict, metas: dict, args) -> int:
     print(f"  队列在跑: {running}  （{why}）")
     print(f"  .keeper_lock: {locks.keeper.describe()}")
 
-    # ---- 工作流验证：**"没验证"必须看得见**（2026-10-01 V2 三模型复检一致指出）----
-    # 旧设计里"找不到工作流插件就静默跳过" = 闸门可被静默关掉（fail-open）。
-    # 现在的约定：跳过就留痕（`flow.verify_missing`），**这里必须把它报出来** ——
-    # 否则"留了痕但没人看"等于没留。
+    # ---- 工作流验证：**"没验证"必须看得见**（2026-10-01 V2/V3 三模型复检）----
+    # V2：旧设计里"找不到工作流插件就静默跳过" = 闸门可被静默关掉（fail-open）
+    #     ⇒ 约定"跳过就留痕"，并且**这里必须报出来**（留了痕没人看 = 没留）。
+    # V3（三家一致）：留痕这件事本身还有三处没闭合，本段就是它们的封口：
+    #     ① **读不到 ≠ 没坏消息**：日志不存在/读不动时若返回"零条"，
+    #        这段就会打印"无「未执行的验证」" —— 正是"空数据下的假绿"。
+    #     ② **证据黑洞**：写入方与读取方各算各的路径 ⇒ 留了痕却永远查不到。
+    #     ③ **有意图无结果**：只留"未执行"记录还不够，那条记录也在产出方控制流里；
+    #        故改成"意图先落、结果后补"，这里判配对。
     print("== 工作流验证 ==")
+    flow_mod = None
     try:
         ev = ctx.get("events")
-        rows = ev.read() if ev else []
+        if ev is None:
+            raise RuntimeError("events 服务未挂载")
+        rows, diag = ev.read_report()
+        state = diag.get("state")
+
+        # ⭐ 交叉断言：**插件侧**算出的日志路径必须与服务侧是同一个文件
+        try:
+            import importlib.util as _ilu
+            fp = paths.capability_root / "plugins" / "pipeline-flow" / "flow.py"
+            spec = _ilu.spec_from_file_location("_flow_doctor", fp)
+            flow_mod = _ilu.module_from_spec(spec)
+            spec.loader.exec_module(flow_mod)
+            p_path = flow_mod.event_log_path()
+            if str(p_path) != str(ev.path):
+                problems.append(
+                    f"事件日志路径**不一致**（插件侧 {p_path} ≠ 服务侧 {ev.path}）"
+                    f"→ **证据黑洞**：留了痕也永远查不到")
+            else:
+                print(f"  日志路径一致 : {ev.path}")
+        except Exception as exc:                              # noqa: BLE001
+            problems.append(f"无法加载工作流引擎以核对事件日志路径：{type(exc).__name__}: {exc}")
+
+        # ① 读的状态先判 —— **不能把"读不到"读成"没问题"**
+        if state == "UNREADABLE":
+            problems.append(f"事件日志**读不动**（{diag.get('error')}）→ "
+                            f"无法确认「完成即验证」是否真的执行过（fail-closed）")
+        elif state == "ABSENT":
+            notes.append("事件日志尚不存在 → 本项**无法佐证**任何验证发生过"
+                         "（不得读作没有未执行的验证）")
+        if diag.get("bad_lines"):
+            problems.append(f"事件日志有 {diag['bad_lines']} 行**无法解析**"
+                            f"（被截断或被改过？）→ 证据链不完整")
+        print(f"  日志状态   : {state}（{diag.get('lines', 0)} 行，"
+              f"坏行 {diag.get('bad_lines', 0)}）")
+
         missing = [r for r in rows if r.get("event") == "flow.verify_missing"]
         bad = [r for r in rows if r.get("event") == "verify.error"]
         if missing:
+            # 按原因归类 —— 混成一团时排障得靠猜（V3 混元/DeepSeek/GLM 均提到）。
+            kinds: dict[str, int] = {}
+            for r in missing:
+                why = str(r.get("reason") or "")
+                key = ("缺插件" if "缺工作流插件" in why else
+                       "缺能力仓库根" if "能力仓库根" in why else
+                       "加载/调用异常" if "异常" in why else "其他")
+                kinds[key] = kinds.get(key, 0) + 1
+            detail = "、".join(f"{k}×{v}" for k, v in sorted(kinds.items()))
             last = missing[-1]
-            print(f"  ⚠ {len(missing)} 次「完成即验证」**未执行**"
-                  f"（最近 {last.get('ts')}　阶段 {last.get('stage')}　{last.get('reason')}）")
-            problems.append(
-                f"工作流验证有 {len(missing)} 次未执行 —— 那几批产物**没验证过**就流向了人前")
-        else:
-            print("  · 无「未执行的验证」记录")
+            print(f"  ⚠ {len(missing)} 次「完成即验证」**未执行**（{detail}）")
+            print(f"      最近：{last.get('ts')}　阶段 {last.get('stage')}　{last.get('reason')}")
+            problems.append(f"工作流验证有 {len(missing)} 次未执行（{detail}）"
+                            f"—— 那几批产物**没验证过**就流向了人前")
         if bad:
             print(f"  ⚠ {len(bad)} 次订阅者异常（详见事件日志）")
             problems.append(f"工作流订阅者异常 {len(bad)} 次")
+
+        # ② **意图 ↔ 结果配对**：有开始无结果 = 产出方或验证中途死了
+        if flow_mod is not None:
+            unfinished = flow_mod.unfinished_intents()
+            if unfinished:
+                last = unfinished[-1]
+                print(f"  ⚠ {len(unfinished)} 次验证**有开始无结果**"
+                      f"（最近 {last.get('ts')}　阶段 {last.get('stage')}　"
+                      f"{last.get('age_hours')} 小时前）")
+                problems.append(
+                    f"有 {len(unfinished)} 次验证只留下「意图」、没留下结果"
+                    f"—— 产出方或验证**中途死了**，那批产物处于**未知状态**（fail-closed）")
+
+        # ③ 交叉证据：台账有记录、事件日志却空 → 说明留痕链路本身断了
+        if flow_mod is not None and state != "OK":
+            try:
+                n_ent = len(flow_mod.all_entries())
+            except Exception:                                 # noqa: BLE001
+                n_ent = 0
+            if n_ent:
+                problems.append(f"验证台账有 {n_ent} 条记录，事件日志却不可读/不存在 "
+                                f"→ **留痕链路断开**（结论在、过程没了）")
+
+        if not problems and state == "OK" and not missing:
+            print("  · 无「未执行的验证」、无「有开始无结果」")
     except Exception as exc:                                  # noqa: BLE001
-        print(f"  · 事件服务不可用（{type(exc).__name__}）—— 无法查「未执行的验证」")
-        problems.append("事件服务不可用 → 无法确认「完成即验证」是否真的执行过")
+        print(f"  ⚠ 事件服务不可用（{type(exc).__name__}）—— 无法查「未执行的验证」")
+        problems.append("事件服务不可用 → 无法确认「完成即验证」是否真的执行过（fail-closed）")
 
     print("== 结论 ==")
     for n in notes:

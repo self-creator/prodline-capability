@@ -52,15 +52,32 @@ class EventLog:
         ⚠ **订阅者抛异常绝不能拖垮发布方**：发布方是生产脚本（可能在跑队列），
           不能被一个验证钩子的 bug 搞崩。故在此捕获，并把异常本身**记成一个事件**
           （`verify.error`）—— 不静默吞掉，否则就变成"没验证也没人知道"。
+
+        ⭐ 2026-10-01 V3 复检（GLM）修正了这里的分层 —— 旧版用一个
+          `except BaseException` 兜住一切，被指为"**绕过而非修复**"。核实后成立：
+          · **产出方根本不走这条总线**（队列/装配是 `flowhook.notify` → **直接调用**
+            `flow.on_product`），所以"兜住一切"对真正的生产者**一点保护都没提供**；
+          · 代价却是**把"要停下来"的信号也吞了** —— 内核进程里按 Ctrl-C
+            抛出的 `KeyboardInterrupt`、以及 fail-closed 的 `SystemExit`，
+            被吞后**进程停不下来，而人以为已经停了**。
+
+          ⇒ 分两层：`Exception`（订阅者的 bug）→ **留痕后继续**；
+            `BaseException`（取消/退出信号）→ **先留痕、再重抛**。
+            证据不丢，信号也不被扭曲。
         """
         row = {"ts": _now(), "event": event, **payload}
         self.append(row)
         if self._ctx is not None:
             try:
                 self._ctx.emit(event, row)
-            except BaseException as exc:      # noqa: BLE001 —— 故意兜住一切
+            except Exception as exc:          # noqa: BLE001 —— 订阅者的 bug 不拖垮发布方
                 self.append({"ts": _now(), "event": "verify.error",
                              "for_event": event, "error": f"{type(exc).__name__}: {exc}"})
+            except BaseException as exc:      # 取消 / 退出信号：留痕后**照原样重抛**
+                self.append({"ts": _now(), "event": "verify.error",
+                             "for_event": event, "kind": "cancelled",
+                             "error": f"{type(exc).__name__}: {exc}"})
+                raise
         return row
 
     def append(self, row: dict) -> None:
@@ -69,6 +86,14 @@ class EventLog:
     # ---------------- 读 ----------------
     def read(self) -> list[dict]:
         return eventfile.read(self.path)
+
+    def read_report(self) -> tuple[list[dict], dict]:
+        """读事件 + 诊断（`state` = `ABSENT` / `OK` / `UNREADABLE`）。
+
+        ⭐ 调用方**必须**用这个而不是 `read()` 去下"没事"的结论 ——
+          "读到 0 条"与"读不到"不是一回事（空的日志不能证明没有坏消息）。
+        """
+        return eventfile.read_report(self.path)
 
     def tail(self, n: int = 40) -> list[dict]:
         return self.read()[-n:]
@@ -85,6 +110,8 @@ class EventLog:
 
 def apply(ctx, config):
     paths = ctx.get("paths")
-    ev_path = Path(config.get("path") or (paths.workspace / "_events" / "events.jsonl"))
+    # ⭐ 路径公式**只在 `eventfile.log_path` 里算**（2026-10-01 V3 复检：写入方与读取方
+    #   各算各的路径 → 会出现"证据黑洞"：留了痕却永远查不到，等价于没留）。
+    ev_path = eventfile.log_path(paths.workspace, config.get("path"))
     # 把 ctx 交给 EventLog 的唯一用途就是"进程内冒泡";服务本身仍然只负责转发。
     ctx.provide("events", EventLog(ev_path, ctx=ctx))

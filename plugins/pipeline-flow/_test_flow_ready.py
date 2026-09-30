@@ -9,6 +9,21 @@
      而不是静默当成"没有台账"（那等于把结论悄悄扔掉）。
   T3 台账**分文件**：不同阶段互不覆盖（旧版单文件读-改-写会并发互相覆盖）。
   T4 `_diff` 的三个方向都真的会报（反向自检）：新增 / 改动 / 消失。
+  T5 fail-closed 入口抛 `SystemExit`（BaseException 系），才不会被 `except Exception` 吞成"跳过"。
+
+  ── 以下为 2026-10-01 **V3** 三模型交叉复检（三家一致不通过）后补的守门断言 ──
+
+  T6 **异常不得静默吞错**（GLM）：全仓零裸 `except:`；**证据链文件**里的 handler
+     不许是"空吞"（那里的异常都意味着"证据没留下"，静默 = 又造一个 fail-open）。
+  T7 **证据链五条**：① 日志路径**单一来源**（写完读不到 = 证据黑洞）
+     ② `read_report` 三态 `ABSENT/OK/UNREADABLE` + 坏行计数（"读到 0 条"≠"读不到"）
+     ③ **意图-结果配对**（有开始无结果 = 可判定的异常，含宽限期免假红灯）
+     ④ **判据实现指纹**参与 STALE（门禁代码修了、台账还绿 = 假绿）
+     ⑤ 台账写后读回 + 跨进程锁（并发"末写胜"不得静默丢结论）。
+  T8 **发布方保护要分层**（GLM）：订阅者的 bug → 留痕后继续；而
+     `KeyboardInterrupt` / `SystemExit`（取消/退出信号）→ **先留痕、再重抛**
+     —— 旧版一个 `BaseException` 全兜，"兜"没保护到任何真实产出方
+     （产出方根本不走事件总线），却让内核进程**停不下来**。
 
 运行：python _test_flow_ready.py      （纯 CPU、秒级、不碰生产）
 """
@@ -50,10 +65,15 @@ def main() -> int:
     print("=" * 72)
 
     # ---------- T1 / T4：_stale 必须对"产物"与"判据输入"双向敏感 ----------
+    # ⚠ 台账必须带上**判据实现指纹**（V3 新增）：`_stale` 现在把"台账里没有 gate_code"
+    #   也判为 STALE（旧 PASS 未经新判据校验）。下面的假台账若不写它，
+    #   断言会恒红 —— 这正是"改了判据要回头修测试期望值"那条铁律。
     print("\nT1/T4 指纹比对：产物与判据输入任一变化都要作废结论")
+    _gc = flow.gate_code_fingerprint()
     entry = {
         "products": {"成片/E1/1-2b_红果规格.mp4": {"mtime": 100.0, "size": 1000}},
         "inputs": {"产线/seam_types.json": {"mtime": 200.0, "size": 500}},
+        "gate_code": _gc,
     }
     same = {"成片/E1/1-2b_红果规格.mp4": {"mtime": 100.0, "size": 1000}}
     same_in = {"产线/seam_types.json": {"mtime": 200.0, "size": 500}}
@@ -144,6 +164,219 @@ def main() -> int:
     except SystemExit:
         pass
     ck("SystemExit **不会**被 `except Exception` 吞掉（否则退化成静默跳过）", not swallowed)
+
+    # ---------- T6：异常不得静默吞错（V3 复检 · GLM）----------
+    # GLM 原文：「任何裸 `except:` 仍吞错；根因（调用方宽捕获 → 记一笔 → 继续）未除。
+    #            应改为调用方收窄捕获、记录后终止，断言补『裸 except 不吞』。」
+    # ⚠ 用 **AST** 而不是正则扫源码：正则会把注释里的 `except Exception: pass` 示例
+    #    当成真实代码（本项目已在这上面栽过一次）。
+    print("\nT6 异常处理：全仓零裸 except；证据链文件不得空吞")
+    import ast
+
+    def _py_files(*dirs: str) -> list[Path]:
+        out: list[Path] = []
+        for d in dirs:
+            dd = _ROOT / d
+            if dd.is_dir():
+                out += [p for p in dd.rglob("*.py")
+                        if "__pycache__" not in p.parts and ".venv" not in p.parts]
+        return sorted(set(out))
+
+    def _handlers(path: Path):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ExceptHandler):
+                yield node
+
+    def _caught(h) -> list[str]:
+        if h.type is None:
+            return ["<bare>"]
+        elts = h.type.elts if isinstance(h.type, ast.Tuple) else [h.type]
+        return [getattr(e, "id", getattr(e, "attr", "?")) for e in elts]
+
+    scanned = _py_files("kernel", "services", "plugins", "tools")
+    ck("扫到了源码（守卫本身不是空跑）", len(scanned) >= 20, f"{len(scanned)} 个 .py")
+
+    bare_hits, swallow_hits = [], []
+    for f in scanned:
+        rel = f.relative_to(_ROOT).as_posix()
+        for h in _handlers(f):
+            if h.type is None:
+                bare_hits.append(f"{rel}:{h.lineno}")
+            # "空吞" = handler 体只有 pass / continue（不重抛、不记录、不返回）
+            if len(h.body) == 1 and isinstance(h.body[0], (ast.Pass, ast.Continue)):
+                swallow_hits.append((rel, h.lineno, _caught(h)))
+    ck("**全仓零裸 `except:`**（裸捕获连断点都无从留痕）", not bare_hits, str(bare_hits[:5]))
+
+    # ⚠ 例外：**尽力而为的清理/探测**（撤销回调、日志轮转、端口探测、
+    #   抢夺陈旧锁、清理临时文件）里的 `pass` 是合理的 —— 这类**精确只捕 `OSError`**，
+    #   失败只意味着"锦上添花没做成"，既不影响已有结论、也不产生假绿
+    #   （如 `_EntryLock` 释放失败 → 残留锁由"超龄夺锁"自愈）。
+    #   真正致命的是**证据链**里把更宽的异常吞掉：那里的异常都意味着"证据没留下"。
+    EVIDENCE_CHAIN = ("services/flowhook.py", "services/eventfile.py",
+                      "services/events.py", "plugins/pipeline-flow/flow.py")
+
+    def _only_oserror(h) -> bool:
+        return _caught(h) == ["OSError"]
+
+    bad_evd = [f"{r}:{n} 捕 {c}" for r, n, c in swallow_hits
+               if r in EVIDENCE_CHAIN and c != ["OSError"]]
+    ck("**证据链四文件不得空吞异常**（只许捕 `OSError`——那类不产生假绿）",
+       not bad_evd, str(bad_evd))
+    ck("反向自检：证据链里确实有 `OSError` 型的尽力而为捕获（说明豁免不是空设）",
+       any(c == ["OSError"] for r, _n, c in swallow_hits if r in EVIDENCE_CHAIN),
+       f"证据链内 pass-only 共 {sum(1 for r, _n, _c in swallow_hits if r in EVIDENCE_CHAIN)} 处")
+    # 反向自检：确认上面那条不是因为 swallow_hits 恒空（否则断言是"永远通过"）
+    ck("反向自检：其它目录里确实存在 `pass`（说明扫描真的在扫）",
+       len(swallow_hits) > 0, f"全仓 pass-only 共 {len(swallow_hits)} 处")
+
+    # ---------- T7：证据链（V3 三家一致意见的落地形态）----------
+    print("\nT7-① 日志路径单一来源：写入方与读取方必须是**同一个文件**")
+    from services import eventfile
+    import proj as _p2
+    expect = _p2.WORKSPACE / "_events" / "events.jsonl"
+    ck("flow.event_log_path() == eventfile.log_path(WORKSPACE)",
+       flow.event_log_path() == eventfile.log_path(_p2.WORKSPACE), str(flow.event_log_path()))
+    ck("路径落点就是 `<工作区>/_events/events.jsonl`",
+       flow.event_log_path() == expect, f"{flow.event_log_path()} ≠ {expect}")
+
+    print("\nT7-② read_report 三态：『读到 0 条』≠『读不到』")
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        rows, diag = eventfile.read_report(tdp / "从未存在.jsonl")
+        ck("日志不存在 → state=ABSENT 且 0 行（**不能**读作“没事”）",
+           diag["state"] == "ABSENT" and rows == [], str(diag))
+
+        ok = tdp / "正常.jsonl"
+        eventfile.append(ok, {"event": "a", "n": 1})
+        eventfile.append(ok, {"event": "b", "n": 2})
+        rows, diag = eventfile.read_report(ok)
+        ck("正常日志 → state=OK、lines=2、bad_lines=0",
+           diag["state"] == "OK" and diag["lines"] == 2 and diag["bad_lines"] == 0
+           and len(rows) == 2, str(diag))
+
+        with ok.open("a", encoding="utf-8") as fh:
+            fh.write("{ 被断电截断的半行\n")          # 坏行
+        rows, diag = eventfile.read_report(ok)
+        ck("坏行被**计数**（坏行静默跳过 = 篡改看不出来）",
+           diag["bad_lines"] == 1 and diag["lines"] == 3 and len(rows) == 2, str(diag))
+
+        adir = tdp / "这是个目录"
+        adir.mkdir()
+        rows, diag = eventfile.read_report(adir)
+        ck("存在但读不动 → state=UNREADABLE（调用方须硬失败）",
+           diag["state"] == "UNREADABLE" and bool(diag["error"]), str(diag))
+
+    print("\nT7-③ 意图-结果配对：『有开始、无结果』= 可判定的异常")
+    with tempfile.TemporaryDirectory() as td:
+        lp = Path(td) / "events.jsonl"
+        real_log = flow.event_log_path
+        flow.event_log_path = lambda: lp                    # 只在本用例内重定向
+        try:
+            OLD = "2000-01-01 00:00:00"                     # 远超宽限期
+            eventfile.append(lp, {"ts": OLD, "event": flow.EV_INTENT, "run_id": "R1", "stage": "7"})
+            pend = flow.unfinished_intents(grace_hours=3.0)
+            ck("有意图、无结果 → 报出来（旧版这里什么都看不见）",
+               [r["run_id"] for r in pend] == ["R1"], str(pend))
+
+            eventfile.append(lp, {"ts": eventfile.now(), "event": flow.EV_RESULT,
+                                  "run_id": "R1", "status": "PASS"})
+            ck("补上结果 → 配对完成，不再报", flow.unfinished_intents() == [])
+
+            eventfile.append(lp, {"ts": OLD, "event": flow.EV_INTENT, "run_id": "R2", "stage": "6"})
+            eventfile.append(lp, {"ts": eventfile.now(), "event": flow.EV_MISSING, "run_id": "R2"})
+            ck("『未执行』记录同样算配对完成（不算悬空）",
+               "R2" not in [r["run_id"] for r in flow.unfinished_intents()])
+
+            eventfile.append(lp, {"ts": eventfile.now(), "event": flow.EV_INTENT,
+                                  "run_id": "R3", "stage": "6"})
+            ck("**刚落的意图在宽限期内 → 不报**（验证可能要跑几十分钟，报了就是假红灯）",
+               flow.unfinished_intents(grace_hours=3.0) == [],
+               str(flow.unfinished_intents(grace_hours=3.0)))
+        finally:
+            flow.event_log_path = real_log
+
+    print("\nT7-④ 判据实现指纹：门禁代码修了、旧台账不能还绿")
+    cur = flow.gate_code_fingerprint()
+    ck("能扫到判据脚本并算出指纹（守卫不空跑）", len(cur) >= 2, f"{len(cur)} 个门禁脚本")
+    ck("判据实现未变 → 不因此报 STALE",
+       flow._stale({"products": {}, "inputs": {}, "gate_code": cur}, {}, {}) == [])
+    ck("台账里**没有**判据实现指纹 → 报 STALE（旧 PASS 未经新判据校验）",
+       any("判据实现" in x for x in
+           flow._stale({"products": {}, "inputs": {}, "gate_code": {}}, {}, {})))
+    _k = sorted(cur)[0]
+    ck("判据实现**被改动** → 报 STALE（'验证后被改动'）",
+       any("验证后被改动" in x for x in flow._stale(
+           {"products": {}, "inputs": {}, "gate_code": {**cur, _k: "deadbeef"}}, {}, {})))
+    ck("判据实现**消失** → 报 STALE（'验证后已消失'）",
+       any("已消失" in x for x in flow._stale(
+           {"products": {}, "inputs": {}, "gate_code": {**cur, "plugins/幽灵.py": "x"}}, {}, {})))
+
+    print("\nT7-⑤ 台账写后读回 + 跨进程锁：并发下不得静默丢结论")
+    with tempfile.TemporaryDirectory() as td:
+        real_dir = flow.state_dir
+        flow.state_dir = lambda: Path(td)
+        try:
+            flow.save_entry(3, "4", {"status": "PASS", "stage": "4"})
+            ck("写后读回一致 → 正常落盘", flow.load_entry(3, "4").get("status") == "PASS")
+            ck("盘上内容确为本次这份（读回校验真的在跑，不是装饰）",
+               json.loads((Path(td) / "E3_4.json").read_text(encoding="utf-8"))["status"] == "PASS")
+            ck("锁在退出时被释放（不残留 → 不会永久卡死后续验证）",
+               not flow.lock_path(3, "4").exists())
+
+            import os as _os
+            lp2 = flow.lock_path(3, "4")
+            fd = _os.open(lp2, _os.O_CREAT | _os.O_EXCL | _os.O_WRONLY)
+            got = ""
+            try:
+                try:
+                    with flow._EntryLock(lp2, timeout=0.3):
+                        got = "拿到了"                    # 不该走到这里
+                except TimeoutError:
+                    got = "TimeoutError"
+            finally:
+                _os.close(fd)
+                lp2.unlink(missing_ok=True)
+            ck("已被持锁时再取锁 → 超时抛错（**不是**无声并行改写后末写胜）",
+               got == "TimeoutError", got)
+        finally:
+            flow.state_dir = real_dir
+
+    # ---------- T8：发布方保护要分层（V3 复检 · GLM）----------
+    print("\nT8 事件总线：订阅者的 bug 留痕后继续；取消/退出信号**重抛**")
+    from services import events as _ev
+
+    class _BoomCtx:
+        def __init__(self, exc): self.exc = exc
+        def emit(self, event, row): raise self.exc
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "bug.jsonl"
+        _ev.EventLog(p, ctx=_BoomCtx(ValueError("订阅者自己崩了"))).emit("stage.done", stage="7")
+        rows = eventfile.read(p)
+        ck("订阅者抛普通异常 → **不拖垮发布方**，且留下 `verify.error`",
+           any(r.get("event") == "verify.error" for r in rows), str(rows))
+
+        p2 = Path(td) / "ctrlc.jsonl"
+        got = ""
+        try:
+            _ev.EventLog(p2, ctx=_BoomCtx(KeyboardInterrupt())).emit("stage.done", stage="7")
+        except KeyboardInterrupt:
+            got = "KeyboardInterrupt"
+        ck("Ctrl-C → **重抛**（旧版被吞 ⇒ 内核进程停不下来，而人以为停了）",
+           got == "KeyboardInterrupt", got)
+        rows2 = eventfile.read(p2)
+        ck("重抛之前**已留痕**（证据不丢 + 信号不被扭曲）",
+           any(r.get("kind") == "cancelled" for r in rows2), str(rows2))
+
+        p3 = Path(td) / "sysexit.jsonl"
+        got3 = ""
+        try:
+            _ev.EventLog(p3, ctx=_BoomCtx(SystemExit(3))).emit("stage.done", stage="7")
+        except SystemExit:
+            got3 = "SystemExit"
+        ck("SystemExit 同样重抛（fail-closed 的退出码不得被订阅链吃掉）",
+           got3 == "SystemExit", got3)
 
     print("\n" + "─" * 72)
     print(f"通过 {_ok} ／ 失败 {_bad}")
