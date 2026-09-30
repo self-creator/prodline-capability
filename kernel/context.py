@@ -25,6 +25,7 @@ Cordis 内核的三项职责（见 https://deepseek.com/harness/en :
 from __future__ import annotations
 
 import inspect
+import sys
 import traceback
 from typing import Any, Callable, Iterable, Sequence
 
@@ -182,6 +183,13 @@ class Context:
         self._disposers: list[Disposable] = []
         self._pending_injects: list[tuple[list[str], Callable[["Context"], Any], Fiber | None]] = []
         self._disposed = False
+        # 重入保护（2026-09-30 三模型复检指出缺失）：注入回调里再 provide/inject 时，
+        # `_flush_injects` / `_flush_tree` 会被重入调用 —— 没有这几个标志会造成
+        # "已就绪项重复执行" + "执行期间新加的项被覆盖丢失"。
+        self._flushing = False        # 本 ctx 的注入结算是否在进行中
+        self._flush_dirty = False     # 结算期间又来了新注入项 → 收尾时再跑一轮
+        self._flushing_tree = False   # 全树结算是否在进行中（只在 root 上有意义）
+        self._tree_dirty = False      # 全树结算期间服务又有增删 → 收尾时再跑一轮
 
         if parent is not None:
             parent.children.append(self)
@@ -290,31 +298,84 @@ class Context:
 
     # ---------------- 依赖注入 ----------------
     def inject(self, deps: Sequence[str], callback: Callable[["Context"], Any]) -> None:
-        """声明依赖：**deps 全部就绪时**才执行 callback；任一依赖被替换/撤销则重新结算。
+        """声明依赖：**deps 全部就绪时执行一次** callback。
 
         这就是"谁依赖谁由服务注入决定，而不是由文件里的顺序决定"。
+
+        ⚠ **语义边界（照实说，不是目标）**：这是**一次性触发** —— callback 执行后即出列，
+        此后依赖被 `replace` 或撤销**不会再触发**，已建立的 child 也不会被拆掉。
+        "依赖变化即重新结算"是更强的语义，本内核**没有实现**；真需要时由插件用
+        `effect()` / 事件自行处理。此处原先写作"任一依赖被替换/撤销则重新结算"，
+        属**过度声称**（2026-09-30 三模型复检指出），已据实修正。
         """
         self._pending_injects.append((list(deps), callback, None))
         self._flush_injects()
 
     def _flush_injects(self) -> None:
+        """结算待注入项。**可重入安全**。
+
+        原实现（2026-09-30 复检指出，三家独立命中）有两个缺陷：
+          ① 遍历 `self._pending_injects` 期间，回调内若再 `provide` → 触发 `_flush_tree`
+             → 重入本函数 → **已就绪项被重复执行**（副作用双跑）；
+          ② 内外两层都对 `self._pending_injects` 赋值，内层 append 的项被外层覆盖 → **丢项**。
+
+        修法：把 pending **先摘下来**再遍历（执行期间新来的自然落进新列表），
+        执行过的项**永不回到 pending**；期间若有新项（`_flush_dirty`）则循环再跑一轮。
+        """
         if self._disposed:
             return
-        remaining: list[tuple[list[str], Callable[["Context"], Any], Fiber | None]] = []
-        for deps, callback, fiber in self._pending_injects:
-            if not all(self.has(d) for d in deps):
-                remaining.append((deps, callback, fiber))
-                continue
-            child = Context(self, name=f"inject({','.join(deps)})")
-            try:
-                result = callback(child)
-                if callable(result):
-                    child.on_cleanup(result)
-                child.fiber = Fiber(child, f"inject({','.join(deps)})")
-                child.fiber.state = Fiber.ACTIVE
-            except Exception:  # noqa: BLE001
-                child.dispose()
-        self._pending_injects = remaining
+        if self._flushing:
+            self._flush_dirty = True      # 交给最外层那一轮收尾，不递归
+            return
+        self._flushing = True
+        try:
+            while True:
+                self._flush_dirty = False
+                pend = self._pending_injects
+                self._pending_injects = []   # 执行期间新 inject() 落进这里，不会被覆盖丢失
+                rest: list[tuple[list[str], Callable[["Context"], Any], Fiber | None]] = []
+                for deps, callback, fiber in pend:
+                    if not all(self.has(d) for d in deps):
+                        rest.append((deps, callback, fiber))
+                        continue
+                    self._run_inject(deps, callback)
+                self._pending_injects = rest + self._pending_injects
+                if not self._flush_dirty:
+                    break
+        finally:
+            self._flushing = False
+
+    def _run_inject(self, deps: Sequence[str], callback: Callable[["Context"], Any]) -> None:
+        """执行一次注入回调。**失败不再静默** —— 记进 `loader.errors` 并打印到 stderr。"""
+        name = f"inject({','.join(deps)})"
+        child = Context(self, name=name)
+        try:
+            result = callback(child)
+            if callable(result):
+                child.on_cleanup(result)
+            child.fiber = Fiber(child, name)
+            child.fiber.state = Fiber.ACTIVE
+        except Exception as exc:  # noqa: BLE001 - 一个注入失败不该中断其余结算
+            child.dispose()
+            self._record_inject_error(name, exc)
+
+    def _record_inject_error(self, name: str, exc: BaseException) -> None:
+        """注入失败必须留痕。
+
+        原实现只 `child.dispose()` 把异常吞掉：既不进 `loader.errors`、也不打日志，
+        于是"某个插件为什么没起来"在生产环境**完全无法定位**（复检指出，三家命中）。
+        """
+        root = self.root
+        errors = list(root._local.get("loader.errors", []))
+        errors.append({
+            "plugin": name,
+            "kind": "inject",
+            "error": f"{type(exc).__name__}: {exc}",
+            "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
+        })
+        root._local["loader.errors"] = errors
+        print(f"[kernel] 注入 {name} 执行失败 → 已记入 loader.errors："
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
 
     def _walk(self) -> list["Context"]:
         out = [self]
@@ -328,9 +389,25 @@ class Context:
         为什么要全树：注入是**跨作用域**的（一个插件可能在另一个插件的服务就绪后才有条件启动），
         只在本地结算会漏掉那些"依赖别人"的插件。树很小（十几个插件），全树重算是可接受的代价，
         换来的是"不再需要靠装载顺序碰运气"。
+
+        ⚠ **重入保护**：服务增删经常发生在注入回调内部（回调里 `provide`），
+        此时 `_flush_tree` 会重入 —— 这里不递归，只置脏标记，由最外层那一轮收尾时再跑一遍。
+        没有这层保护就是"边遍历边改集合"（复检指出，2026-09-30 修复）。
         """
-        for ctx in self.root._walk():
-            ctx._flush_injects()
+        root = self.root
+        if root._flushing_tree:
+            root._tree_dirty = True
+            return
+        root._flushing_tree = True
+        try:
+            while True:
+                root._tree_dirty = False
+                for ctx in root._walk():
+                    ctx._flush_injects()
+                if not root._tree_dirty:
+                    break
+        finally:
+            root._flushing_tree = False
 
     def broadcast(self, name: str, *args: Any, **kwargs: Any) -> None:
         """向**本作用域及其全部后代**广播事件（与 `emit` 向上冒泡相反）。
