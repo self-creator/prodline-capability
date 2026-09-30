@@ -49,8 +49,22 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "manifest.toml"
 
-CAP_ROOT = HERE.parents[1]        # .../产线能力
-PROJ_ROOT = HERE.parents[2]       # 项目根
+CAP_ROOT = HERE.parents[1]        # 能力仓库根
+
+# 项目根：能力仓库是**通用产品**，项目根由使用方给定（环境变量 PRODLINE_PROJECT / 仓库根 project.txt）。
+# ⚠ 这里**刻意容错、不 fail-closed** —— 与 `proj.py` 的严格行为不同，理由是场景不同：
+#   bootstrap 的定位恰恰是"**换机时项目内容可能还没到位**"。若此处直接崩，
+#   装机检查在最需要它的时候反而跑不起来。
+#   取不到 → PROJ_ROOT = None（**不用"看着像"的错路径兜底**），由 remap() 跳过该条映射。
+try:
+    if str(CAP_ROOT) not in sys.path:
+        sys.path.insert(0, str(CAP_ROOT))
+    import proj as _projroot
+    PROJ_ROOT = Path(_projroot.PROJ.as_posix())
+    PROJ_ROOT_ERR = None
+except Exception as _e:                # noqa: BLE001
+    PROJ_ROOT = None
+    PROJ_ROOT_ERR = f"{type(_e).__name__}: {_e}"
 
 # ---- 状态 ----
 OK, MISSING, UNVERIFIED, SVC_DOWN, SKIP = "OK", "MISSING", "UNVERIFIED", "SERVICE_DOWN", "SKIP"
@@ -81,6 +95,8 @@ def remap(raw) -> Path:
         ("<TOOLS>", Path(os.environ.get("PRODLINE_TOOLS", r"<TOOLS>"))),
         ("D:/soft", install_root()),
     ]
+    # 项目根未定时（换机早期）跳过那两条映射 —— **不拿错的路径去凑**
+    remaps = [(old, new) for old, new in remaps if new is not None]
     for old, new in remaps:
         if p.lower().startswith(old.lower()):
             rest = p[len(old):].lstrip("/\\")
@@ -223,7 +239,8 @@ def cmd_probe(rows: list[dict], as_json: bool, verbose: bool) -> int:
 
     log("=" * 78)
     log("产线基础设施体检（bootstrap --probe）")
-    log(f"清单: {MANIFEST.name}  |  条目: {len(rows)}  |  项目根: {PROJ_ROOT}")
+    proj_desc = str(PROJ_ROOT) if PROJ_ROOT else f"⚠ 未定（{PROJ_ROOT_ERR}）"
+    log(f"清单: {MANIFEST.name}  |  条目: {len(rows)}  |  项目根: {proj_desc}")
     log("=" * 78)
 
     order = ["scriptable", "manual", "bundled"]

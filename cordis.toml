@@ -8,8 +8,12 @@
 #   capability.py dump-config   看实际生效的配置与用到的层
 
 [paths]
-# 显式优于推断：不写则按「本仓库位于 <项目根>/产线能力/」推断，
-# 并在 doctor 里标注为「推断值」。换位置请设环境变量 PRODLINE_PROJECT。
+# 显式优于推断。不写时的解析顺序：
+#   ① 环境变量 PRODLINE_PROJECT
+#   ② 本仓库根的 project.txt（一行路径，**不进 git** —— 属使用方配置）
+#   ③ 兼容旧布局：本仓库恰位于 <项目根>/产线能力/
+# 2026-10-01 起本仓库已迁到 <CODE>/prodline-capability/（与项目解耦），
+# 正常走 ①②；三条都不成立时 proj.py **当场报错**，不猜（错的路径比报错危险）。
 # project_root = "<PROJECTS>/<PROJECT>"
 
 # ---- 阶段  1 · 装机（外部依赖装配与验收） ----

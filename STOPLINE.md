@@ -28,7 +28,7 @@
 ## 二、执行前（基线）
 
 ```bash
-cd <项目>/产线能力
+cd <CODE>/prodline-capability
 git rev-parse --short HEAD        # ← 记下回滚点
 git status --short                # 应干净；有改动先提交或 stash
 python tools/selftest_kernel.py   # 应 15 条全绿
@@ -103,7 +103,7 @@ git add -A && git commit -m "..."   # 每步一次提交，便于二分回滚
 
 **复跑队列**（确认端到端）：
 ```bash
-cd <项目>/产线
+cd <PROJECTS>/<PROJECT>/产线
 python run_queue.py --queue e1_queue8_全量卡通重做.json --skip-finish \
     --script 编剧/分集剧本/第01集_再吃一碗就旺了_完整剧本.md --style-hint 3D卡通
 ```
@@ -115,19 +115,25 @@ python run_queue.py --queue e1_queue8_全量卡通重做.json --skip-finish \
 
 ## 附录 A：换机演练（可重复执行）
 
-目的：证明「把 `产线能力/` 拷到别的盘符/层级后，链路仍可用」。
+目的：证明「把本仓库拷到别的盘符/层级后，链路仍可用」。
 
 ```bash
 FAKE="C:/tmp/prodline-fakehost"
 rm -rf "$FAKE"; mkdir -p "$FAKE"
-cp -r 产线能力 "$FAKE/产线能力" && rm -rf "$FAKE/产线能力/.git"
-cd "$FAKE/产线能力"
+cp -r <CODE>/prodline-capability "$FAKE/prodline-capability"
+rm -rf "$FAKE/prodline-capability/.git"
+cd "$FAKE/prodline-capability"
 
-python proj.py                    # project_root 应 = C:\tmp\prodline-fakehost
-python capability.py doctor       # 项目根同步变化；14 插件全挂载
-python capability.py run bootstrap-probe   # scriptable 层应就位（外部软件仍在本机 _D:/soft）
-python tools/decouple_paths.py --apply --allow-value-change
+# ⭐ 2026-10-01 起：本仓库是**通用产品**，项目根**必须显式给定**（不再按"上级目录"推断）。
+#   所以这一步要验证的恰恰是「不指定 → 明确报错」「指定 → 正确解析」：
+rm -f project.txt; unset PRODLINE_PROJECT
+python proj.py                    # ✗ 应**报错**「项目根未定」← 这是对的，不是 bug
+printf '<PROJECTS>/<PROJECT>\n' > project.txt
+python proj.py                    # ✓ project_root 应 = <PROJECTS>/<PROJECT>
+python capability.py doctor       # 14 插件全挂载；项目根标「已显式指定」
+python capability.py run bootstrap-probe   # scriptable 层应就位（外部软件仍在本机 D:/soft）
 python plugins/queue-runner/run_queue.py --help     # ← 能加载 = 换机可用（关键）
+
 ```
 
 **2026-09-30 实测结论**：内核 + 14 插件可移植；`bootstrap` 清单在换目录后依然有效。

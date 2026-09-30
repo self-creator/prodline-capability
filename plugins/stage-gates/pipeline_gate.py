@@ -20,7 +20,7 @@
 from __future__ import annotations
 
 
-# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = <能力仓库根>/proj.py）---
 def _proj_mod():
     """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
     import sys as _s
@@ -31,7 +31,7 @@ def _proj_mod():
                 _s.path.insert(0, str(_p))
             import proj
             return proj
-    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+    raise RuntimeError("找不到 proj.py（能力仓库根 — 路径真相源缺失）")
 # --- 注入结束 ---
 
 import argparse
@@ -43,7 +43,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 _PKG = HERE.parent                                   # plugins/ 目录（跨插件引用用）
-PROJ = HERE.parents[2]
+PROJ = Path(_proj_mod().PROJ.as_posix())
 SYS_PY = sys.executable
 CV_PY = Path(_proj_mod().LATENTSYNC_ROOT.as_posix() + r"/.venv/Scripts/python.exe")
 

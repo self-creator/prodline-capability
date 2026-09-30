@@ -22,17 +22,17 @@
 ## 四个命令
 
 ```bash
- python 产线能力/capability.py run bootstrap-probe      # 本机现状（只读，逐项五态）
- python 产线能力/capability.py run bootstrap-plan       # 分层装配计划
- python 产线能力/capability.py run bootstrap-verify     # 硬判据验收（缺失即 rc=3）
- python 产线能力/capability.py run bootstrap-collect    # 反向采集本机真值，查清单漂移
+ python capability.py run bootstrap-probe      # 本机现状（只读，逐项五态）
+ python capability.py run bootstrap-plan       # 分层装配计划
+ python capability.py run bootstrap-verify     # 硬判据验收（缺失即 rc=3）
+ python capability.py run bootstrap-collect    # 反向采集本机真值，查清单漂移
 ```
 
 也可直接跑（不装配内核）：
 
 ```bash
-python 产线能力/plugins/bootstrap/probe.py --probe [--verbose] [--json]
-python 产线能力/plugins/bootstrap/probe.py --collect [--write]   # --write 回填 pin
+python plugins/bootstrap/probe.py --probe [--verbose] [--json]
+python plugins/bootstrap/probe.py --collect [--write]   # --write 回填 pin
 ```
 
 ## 判据只有五态，且**判不定不报 FAIL**

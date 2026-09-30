@@ -18,10 +18,10 @@
 #   verify    可执行判据（由 bootstrap-probe 真跑，不靠"我觉得装了"）
 #   patches   本项目对该软件的改动 → 明细见同目录 PATCHES.md
 #
-#   python 产线能力/capability.py run bootstrap-probe     # 对照本机现状
-#   python 产线能力/capability.py run bootstrap-plan      # 生成分层装配计划
-#   python 产线能力/capability.py run bootstrap-verify    # 硬判据验收
-#   python 产线能力/capability.py run bootstrap-collect   # 反向采集本机版本回填
+#   python capability.py run bootstrap-probe     # 对照本机现状
+#   python capability.py run bootstrap-plan      # 生成分层装配计划
+#   python capability.py run bootstrap-verify    # 硬判据验收
+#   python capability.py run bootstrap-collect   # 反向采集本机版本回填
 # ============================================================================
 
 [meta]
@@ -39,7 +39,7 @@ D 盘为数据盘；租赁到期会清空 → 重要产出一律走外接盘或 
 project_root_default = "<PROJECTS>/<PROJECT>"
 install_root_default = "D:/soft"
 content_note = """
-⚠ 本清单只覆盖**产线能力**。项目内容（成片/ 角色库/ 场景库/ 配音/ 编剧/ 分镜/）
+⚠ 本清单只覆盖**能力仓库**（`prodline-capability`，2026-10-01 已迁出项目到 `<CODE>/`）。项目内容（成片/ 角色库/ 场景库/ 配音/ 编剧/ 分镜/）
   是**产物不是能力**，不进本仓库、也不由本清单安装 —— 换机需自行携带
   （外接盘 / 另建私有库）。产线装好后没有内容，等于空转。
 """
@@ -496,7 +496,7 @@ install = """
 改完真身必须同步副本（cp 覆盖），否则 infra-status 体检会报漂移。
 """
 verify = ["path:<CODE>/h3-service-boot/boot.py",
-          "path:<PROJECTS>/<PROJECT>/产线能力/plugins/infra-ops/boot_launcher_replica.py"]
+          "path:<CODE>/prodline-capability/plugins/infra-ops/boot_launcher_replica.py"]
 patches = ["boot-launcher-replica"]
 
 [[item]]
@@ -555,12 +555,22 @@ install = """
          IdentitiesOnly yes
          StrictHostKeyChecking accept-new
 
-3) **人工**：把 id_ed25519_prodline.pub 内容加到 GitHub 仓库 Settings → Deploy keys
-   （勾 Allow write access）。这一步 agent 做不了。
+3) **人工**：把 id_ed25519_prodline.pub 内容加到 GitHub 仓库
+   `self-creator/prodline-capability` → Settings → Deploy keys
+   （**勾 Allow write access**）。这一步 agent 做不了。
 """
 verify = ["path:~/.ssh/id_ed25519_prodline", "path:~/.ssh/config",
           "cmd:ssh -T git@github-prodline"]
-notes = "推送工具：<CODE>/prodline-backup/push.py（含媒体守卫，拒推模型/成片）"
+notes = """
+推送工具：<CODE>/prodline-backup/push.py（含媒体守卫，拒推模型/成片）。
+
+⚠ 2026-10-01 改名（原名里的 `prodline` 是**项目名**，而能力仓库是通用产品，不该带它）：
+   别名 `github-prodline` → `github-prodline`；密钥 `id_ed25519_prodline` → `id_ed25519_prodline`。
+   改名只动**本地文件名与别名** —— GitHub 上的 Deploy Key 按**公钥内容**绑定，
+   与本地文件名无关，故无需重加。
+   密钥注释里目前仍带 `nian-shou-backup@...`（仅标签，不影响认证）；不重生成密钥是对的，
+   否则刚授权的那把 key 就作废了。
+"""
 
 [[item]]
 id = "workbuddy"

@@ -1,14 +1,22 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""每晚定时备份 —— 提交**产线能力**仓库的本地改动并推送到 GitHub 私有库。
+"""每晚定时备份 —— 提交**能力仓库**的本地改动并推送到 GitHub 私有库。
 
-**推什么、不推什么**：只推 `产线能力/` 这棵插件树（代码 + 判据参数 + 方法论）。
+**推什么、不推什么**：只推能力仓库这棵插件树（代码 + 判据参数 + 方法论）。
 成片、参考图、参考音、BGM 这些**媒体**，以及队列/日志/锁/质检结果这些**运行态数据**，
 都不进这个仓库 —— 能力要能被复用到别的项目，内容与运行记录跟着项目走。
 这条约定不靠"记得别改错"，而是由 `guard_capability_repo()` 在每次推送前强制检查。
 
 凭据：SSH Deploy Key（无口令 ed25519），经 `~/.ssh/config` 的 `Host github-prodline`
        别名走 ssh.github.com:443（本机 22 端口被封，443 端点实测可达）。
+
+⚠ 2026-10-01 改名与迁移：
+   · 能力仓库从 `<项目根>/产线能力/` 迁到 `<CODE>/prodline-capability/`
+     —— 它是**通用产品**，不该住在某个项目里，更不该叫项目名。
+   · SSH 别名 `github-prodline` → `github-prodline`；
+     本地密钥 `id_ed25519_prodline` → `id_ed25519_prodline`
+     （**只改了本地文件名**；GitHub 上的 Deploy Key 按公钥内容绑定，无需重加）。
+   · GitHub 仓库名需同步改为 `prodline-capability`（改名后 GitHub 会保留旧名重定向）。
 
 设计要点（每条都对应一个真实踩过的坑）：
   1. **stdio 编码**：计划任务/重定向下子进程 stdout 会退化为 GBK(cp936)，
@@ -45,17 +53,21 @@ for _s in (sys.stdout, sys.stderr):
         pass
 
 # ---- 常量（中文路径只在这里出现，坑 2）-------------------------------------
-# ⚠ 本脚本只推**能力仓库**（产线能力/），**不推项目仓库**。
+# ⚠ 本脚本只推**能力仓库**，**不推项目仓库**。
 #   项目仓库里有成片/参考图/配音等媒体，推上去既没必要也违背"GitHub 只放能力"的约定。
 #   为了不靠"记得别改错"来保证这件事，下面加了 guard_capability_repo() **硬守卫**：
 #   仓库标记缺失、或暂存区里出现任何媒体文件 → 直接拒绝，退出码 3。
-REPO = Path(r"<PROJECTS>\<PROJECT>\产线能力")
+#
+# ⚠ 2026-10-01 路径变更：能力仓库已从 `<项目根>/产线能力/` 迁到
+#   `<CODE>/prodline-capability/` —— 它现在是**与项目解耦的通用产品**，不再住在项目里。
+#   守卫判据（下面那 4 个标记）不变。
+REPO = Path(r"<CODE>\prodline-capability")
 HERE = Path(__file__).resolve().parent
 LOG = HERE / "push.log"
 STATE = HERE / "push_state.json"
 
 OWNER = "self-creator"
-REPO_NAME = "nian-shou-drama-pipeline"
+REPO_NAME = "prodline-capability"      # ⚠ 需在 GitHub 同步改名（旧名 nian-shou-drama-pipeline）
 REMOTE = "origin"
 BRANCH = "main"
 SSH_ALIAS = "github-prodline"          # 定义在 ~/.ssh/config（443 + 指定密钥）

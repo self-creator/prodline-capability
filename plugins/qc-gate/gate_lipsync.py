@@ -22,7 +22,7 @@ gate_lipsync.py —— 口型同步自动门禁（行业标准 LSE-C / LSE-D）
 """
 
 
-# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = <能力仓库根>/proj.py）---
 def _proj_mod():
     """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
     import sys as _s
@@ -33,7 +33,7 @@ def _proj_mod():
                 _s.path.insert(0, str(_p))
             import proj
             return proj
-    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+    raise RuntimeError("找不到 proj.py（能力仓库根 — 路径真相源缺失）")
 # --- 注入结束 ---
 import argparse
 import glob

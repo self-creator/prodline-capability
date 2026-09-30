@@ -35,7 +35,7 @@ gate_film.py —— 阶段 8「成片级质检」（**观众唯一看到的东�
 from __future__ import annotations
 
 
-# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = 产线能力/proj.py）---
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = <能力仓库根>/proj.py）---
 def _proj_mod():
     """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
     import sys as _s
@@ -46,7 +46,7 @@ def _proj_mod():
                 _s.path.insert(0, str(_p))
             import proj
             return proj
-    raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
+    raise RuntimeError("找不到 proj.py（能力仓库根 — 路径真相源缺失）")
 # --- 注入结束 ---
 
 import argparse
@@ -487,7 +487,7 @@ def main() -> int:
     if a.script:
         sc = Path(a.script)
         if not sc.is_absolute():
-            for c in (HERE / a.script, HERE.parents[2] / a.script, Path.cwd() / a.script):
+            for c in (HERE / a.script, Path(_proj_mod().PROJ.as_posix()) / a.script, Path.cwd() / a.script):
                 if c.is_file():
                     sc = c
                     break
@@ -509,7 +509,7 @@ def main() -> int:
     if a.stills_file:
         sf = Path(a.stills_file)
         if not sf.is_absolute():
-            for c in (HERE / a.stills_file, HERE.parents[2] / a.stills_file, Path.cwd() / a.stills_file):
+            for c in (HERE / a.stills_file, Path(_proj_mod().PROJ.as_posix()) / a.stills_file, Path.cwd() / a.stills_file):
                 if c.is_file():
                     sf = c
                     break

@@ -1,7 +1,14 @@
-# prodline-backup —— 《<PROJECT>》每晚自动备份
+# prodline-backup —— 能力仓库每晚自动备份
 
-把项目仓库（`<PROJECTS>\<PROJECT>`）**每晚 21:00** 提交并推送到 GitHub 私有库
-`self-creator/nian-shou-drama-pipeline`。
+把**能力仓库**（`<CODE>/prodline-capability`）
+**每晚 21:00** 提交并推送到 GitHub 私有库 `self-creator/prodline-capability`。
+
+> **只推能力，不推内容。** 成片 / 参考图 / 参考音 / BGM，以及队列 / 日志 / 锁 / 质检结果，
+> 一律不进这个仓库 —— 能力要能复用到别的项目，内容与运行记录跟着项目走。
+> 这条由 `guard_capability_repo()` 硬守卫保证（标记缺失或暂存区含媒体 → 拒推 rc=3）。
+>
+> ⚠ 2026-10-01 起：能力仓库已从 `<项目根>/产线能力/` 迁到 `<CODE>/prodline-capability/`，
+> 并改名为不带项目名的通用名（旧名 `nian-shou-drama-pipeline` / 旧别名 `github-prodline`）。
 
 ## 文件
 
@@ -14,7 +21,7 @@
 
 ## 首次设置（三件事，只有第 1、2 步需要人工）
 
-1. **建空私有库**：GitHub → New repository → 名称 `nian-shou-drama-pipeline` → **Private**
+1. **建空私有库**：GitHub → New repository → 名称 `prodline-capability` → **Private**
    → **不要**勾 Add README / .gitignore / license（保持空库）
 2. **加 Deploy Key**：仓库 → Settings → Deploy keys → Add deploy key →
    粘贴本机 `~/.ssh/id_ed25519_prodline.pub` 的内容 → **勾选 Allow write access**
@@ -26,7 +33,7 @@
 
 - **必须走 SSH + 443 端口**：本机 `github.com:22` 不通；`ssh.github.com:443` 实测可达。
   `~/.ssh/config` 里的别名 `github-prodline` 封装了 `Port 443` 与指定密钥，
-  于是远端地址写作 `github-prodline:self-creator/nian-shou-drama-pipeline.git`。
+  于是远端地址写作 `github-prodline:self-creator/prodline-capability.git`。
 - **密钥无口令**：无人值守的定时任务不能等输入；补偿手段是**这把密钥只授权这一个仓库**
   （Deploy Key 是仓库级、非账号级），泄露影响面最小，且不需要像 PAT 那样定期轮换。
 - **不用 PAT**：PAT 会过期需轮换，`repo` 作用域的 classic token 还能访问你名下**所有**仓库，
@@ -44,6 +51,8 @@
 
 ## 已知边界
 
-- 仓库体积会随集数增长（`成片/` 每集约 +154MB）。GitHub 仓库上限约 5GB，
-  按当前口径 60 集会到 **≈10GB**，**中途必然需要换介质或重置历史**（届时再议）。
+- **本机 Deploy Key 尚未在 GitHub 授权**（`Permission denied (publickey)`）→ push 目前不通。
+  待办：在 GitHub 仓库 Settings → Deploy keys 粘贴 `~/.ssh/id_ed25519_prodline.pub`。
 - 计划任务只在**机器开机且用户已登录**时触发（默认配置）。
+- 本工具的目录名仍叫 `prodline-backup`（它服务的是这个项目，改动会牵动计划任务的 `/TR`，
+  故暂未改）；能力仓库那份副本在 `plugins/bootstrap/assets/host-tools/prodline-backup/`。

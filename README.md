@@ -119,7 +119,7 @@ python capability.py run bootstrap-collect  # ④ 反向采集本机真值，查
 ## 目录结构
 
 ```
-产线能力/
+prodline-capability/
 ├── capability.py           统一入口（装配器：list / info / doctor / dump-config / run）
 ├── cordis.toml             基线装配清单（进 git，团队共享）
 ├── cordis.local.toml       本机覆盖层（不进 git）
@@ -172,8 +172,12 @@ python capability.py run bootstrap-collect  # ④ 反向采集本机真值，查
 
 ## 与项目的关系
 
-- 本仓库默认位于 `<项目根>/产线能力/`；项目根按位置推断，**可用环境变量 `PRODLINE_PROJECT`
-  或 `cordis.toml` 的 `[paths] project_root` 显式指定**（`doctor` 会把"推断值"标出来）。
+- 本仓库是**通用产品**，与项目解耦 —— 2026-10-01 从 `<项目根>/产线能力/` 迁到
+  `<CODE>/prodline-capability/`（理由：通用能力不该住在某个项目里，也不该叫项目名）。
+- **项目根由使用方显式给定**，三条路（优先级从高到低）：环境变量 `PRODLINE_PROJECT`、
+  `cordis.toml` 的 `[paths] project_root`、仓库根的 `project.txt`（一行路径，不进 git）。
+  **都没有时 `proj.py` 当场报错** —— 不猜。因为"按上级目录推断"在迁出后必然算错，
+  而一个"看着合理其实是错的"路径会变成**假绿**，比报错危险得多。
 - **运行态工作区**是 `<项目根>/产线/`：队列 JSON、日志、锁、状态、质检结果都在那里。
   本仓库不写它，只读它。
 - **过渡垫片**：`<项目根>/产线/` 下有几个转发文件（`h3_shot.py` / `qc_gate.py` /

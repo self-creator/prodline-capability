@@ -18,8 +18,22 @@ import sys
 import types
 from pathlib import Path
 
+# --- 路径真相源（由 tools/decouple_paths.py 注入；单一真相源 = <能力仓库根>/proj.py）---
+def _proj_mod():
+    """返回路径真相源模块。换机只需设 PRODLINE_PROJECT / PRODLINE_SOFT。"""
+    import sys as _s
+    from pathlib import Path as _P
+    for _p in _P(__file__).resolve().parents:
+        if (_p / "proj.py").exists():
+            if str(_p) not in _s.path:
+                _s.path.insert(0, str(_p))
+            import proj
+            return proj
+    raise RuntimeError("找不到 proj.py（能力仓库根 — 路径真相源缺失）")
+# --- 注入结束 ---
+
 HERE = Path(__file__).resolve().parent
-PROJ = HERE.parents[2]
+PROJ = Path(_proj_mod().PROJ.as_posix())
 E1 = PROJ / "成片" / "E1"
 
 sys.path.insert(0, str(HERE))
