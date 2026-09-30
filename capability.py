@@ -299,6 +299,33 @@ def cmd_doctor(ctx: Context, report: dict, metas: dict, args) -> int:
                 problems.append(f"验证台账有 {n_ent} 条记录，事件日志却不可读/不存在 "
                                 f"→ **留痕链路断开**（结论在、过程没了）")
 
+        # ③b **条目结构完整性**（独立复核，不是"被查者自证"）
+        #    ⭐ V4 复检（DeepSeek）指出：写后读回校验发生在**被验证方**一侧，
+        #      逻辑上是"自证"，不能替代独立复核。⇒ 体检端**另外**读一遍台账，
+        #      并校验每条**结构是否完整** —— 缺字段的结论**不许被当成有效结论**。
+        if flow_mod is not None:
+            try:
+                ent = flow_mod.all_entries()
+                need = ("status", "stage", "ep", "ts", "products", "inputs")
+                broken = []
+                for k, e in ent.items():
+                    miss = [f for f in need if f not in e]
+                    # 非 CORRUPT 的条目还必须带判据实现指纹（否则是"未经新判据校验"）
+                    if e.get("status") != "CORRUPT" and "gate_code" not in e:
+                        miss.append("gate_code")
+                    if miss:
+                        broken.append(f"{k}（缺 {'/'.join(miss)}）")
+                if broken:
+                    print(f"  ⚠ 台账有 {len(broken)} 条**结构不完整**：{'；'.join(broken[:3])}")
+                    print("      → 修法：`flow.py --rebuild`（批量重验，按风险排序；"
+                          "**不动判据**）。典型成因是升级后旧台账缺新字段。")
+                    problems.append(
+                        f"验证台账 {len(broken)} 条结构不完整"
+                        f"（缺 status/stage/ts/指纹 等）→ 这些结论**不得当作有效**："
+                        f"{'、'.join(broken[:5])}（修法：flow.py --rebuild）")
+            except Exception as exc:                          # noqa: BLE001
+                notes.append(f"台账结构复核失败（{type(exc).__name__}: {exc}）")
+
         if not problems and state == "OK" and not missing:
             print("  · 无「未执行的验证」、无证据链异常")
     except Exception as exc:                                  # noqa: BLE001
