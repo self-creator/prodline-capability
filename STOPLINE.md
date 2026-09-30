@@ -1,0 +1,163 @@
+# 停线窗口执行手册
+
+> 把待裁决的 6 项在**一次停线窗口**内安全完成。
+> 原则：**短、明确、可回滚**。高风险重构（内容拆解）**不塞进窗口**，单独排期。
+
+本手册由 2026-09-30 的准备阶段产出，全部脚本已就绪、已离线验证。
+
+---
+
+## 一、什么时候算「停线」
+
+三条判据**同时**成立，缺一不可：
+
+| # | 判据 | 命令 |
+|---|---|---|
+| 1 | 队列进程已退出 | `powershell -c "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" \| Select ProcessId,CommandLine"` — 应无 `run_queue.py` |
+| 2 | `.gpu_lock` 不存在 | `ls 产线/.gpu_lock`（正常退出会 unlink） |
+| 3 | GPU 空闲 | `nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader` — 显存应 < 1GiB |
+
+⚠️ **判据 2 有残留时不要直接删** —— 先 `python capability.py doctor | grep -A3 生产互斥`。
+   新判据会把"判不出身份"的锁报成 `True`（保守），那是**设计如此**，不是故障。
+
+⛔ **绝不用「绝对耗时」判停线**。本项目 2026-09-28 曾据此杀掉一个正常推进（82%）的任务，
+   白烧 2h GPU。判"卡住"只能靠**两次采样同一进度值做差**。
+
+---
+
+## 二、执行前（基线）
+
+```bash
+cd <项目>/产线能力
+git rev-parse --short HEAD        # ← 记下回滚点
+git status --short                # 应干净；有改动先提交或 stash
+python tools/selftest_kernel.py   # 应 15 条全绿
+python capability.py doctor       # 记下「项目根/能力仓库根」
+```
+
+**回滚**：任一步出问题 → `git checkout -- .`（回到本节记录的状态）。
+因为**每一步都是一次独立提交**，也可 `git reset --hard <commit>`。
+
+---
+
+## 三、执行顺序（风险从低到高）
+
+### 步骤 1 —— 路径解耦（第 3 项，126 处）
+
+```bash
+python tools/decouple_paths.py            # 先看报告：必须 0 处不等值、0 处分隔符差异
+python tools/decouple_paths.py --apply
+python tools/selftest_kernel.py
+python capability.py doctor
+```
+
+**为什么安全**：替换表达式在本机**取值逐字节相同**（报告里的"不等值/分隔符差异"计数就是证据）。
+**验证**：`doctor` 输出的"项目根/能力仓库根"与执行前**完全一致**。
+**回滚**：`git checkout -- plugins/`
+
+### 步骤 2 —— 锁判据与格式统一（第 1+2 项）
+
+```bash
+python tools/stopline_patches.py          # dry-run：8 处锚点应全部 ✓
+python tools/stopline_patches.py --apply
+python -m py_compile plugins/queue-runner/run_queue.py plugins/infra-ops/_restart_service.py
+python tools/selftest_kernel.py
+python plugins/infra-ops/_restart_service.py --status
+```
+
+**改了什么**：三方判据（`run_queue` / keeper / `services.locks`）收敛到
+`services/process.py::classify_lock`；锁第二行从「人可读时间」改为「出生指纹」。
+**验证**：`--status` 正常；`.gpu_lock` 若存在，新写入应为**三行**（pid / 指纹 / 时间）。
+**回滚**：`git checkout -- plugins/`
+
+### 步骤 3 —— 处理旧格式残留锁（仅当存在）
+
+新判据把旧格式（第二行是人可读时间）判 `unknown` → **保守不动**。
+好处是不会误清；代价是不会自动清。**确认无队列在跑**后手工清：
+
+```bash
+# ⚠ 先跑第一节的三条判据，确认停线；再执行
+rm -f 产线/.gpu_lock 产线/.guard_lock
+python capability.py doctor | grep -A3 生产互斥    # 应变成「.gpu_lock 不存在」
+```
+
+### 步骤 4 —— 复现换机演练（第 5 项）
+
+见 **附录 A**。此步**不碰生产**，纯验证换代后可用性。
+
+### 步骤 5 —— 内容搬迁 A 类（第 4 项的低风险部分）
+
+见 **附录 B**。⚠️ 只做 A 类（无运行时引用的一次性构建脚本）；
+   B 类是**拆解重构**，需单独排期，不在本窗口做。
+
+---
+
+## 四、执行后
+
+```bash
+python tools/selftest_kernel.py     # 15 条全绿
+python capability.py doctor         # 无 FAIL
+python capability.py list | tail -3 # 14 插件仍在
+git add -A && git commit -m "..."   # 每步一次提交，便于二分回滚
+```
+
+**复跑队列**（确认端到端）：
+```bash
+cd <项目>/产线
+python run_queue.py --queue e1_queue8_全量卡通重做.json --skip-finish \
+    --script 编剧/分集剧本/第01集_再吃一碗就旺了_完整剧本.md --style-hint 3D卡通
+```
+⚠️ 启动后**盯 5 分钟**：
+  · `.gpu_lock` 内容应为**三行**（pid / 出生指纹 / 人可读时间）
+  · `queue.log` 应有推进
+
+---
+
+## 附录 A：换机演练（可重复执行）
+
+目的：证明「把 `产线能力/` 拷到别的盘符/层级后，链路仍可用」。
+
+```bash
+FAKE="C:/tmp/prodline-fakehost"
+rm -rf "$FAKE"; mkdir -p "$FAKE"
+cp -r 产线能力 "$FAKE/产线能力" && rm -rf "$FAKE/产线能力/.git"
+cd "$FAKE/产线能力"
+
+python proj.py                    # project_root 应 = C:\tmp\prodline-fakehost
+python capability.py doctor       # 项目根同步变化；14 插件全挂载
+python capability.py run bootstrap-probe   # scriptable 层应就位（外部软件仍在本机 _D:/soft）
+python tools/decouple_paths.py --apply --allow-value-change
+python plugins/queue-runner/run_queue.py --help     # ← 能加载 = 换机可用（关键）
+```
+
+**2026-09-30 实测结论**：内核 + 14 插件可移植；`bootstrap` 清单在换目录后依然有效。
+但**未替换前**的 42 个脚本写死旧路径 —— 这正是步骤 1 要修的。
+
+---
+
+## 附录 B：内容搬迁清单（第 4 项）
+
+### A 类 —— 可移（**无运行时引用**，仅迁移工具清单提到）
+
+| 文件 | 性质 |
+|---|---|
+| `plugins/assemble/_build_e1_v3.py` | E1 镜头 prompt 生成（一次性构建） |
+| `plugins/assemble/_build_subs.py` | E1 字幕生成 |
+| `plugins/assemble/_chain_e1_finish.py` | E1 收尾链 |
+| `plugins/assemble/_patch_boards.py` | 分镜表补丁 |
+
+目标：`产线/_project_data/build/`。移后需在 `产线侧` 留 README 说明用途。
+
+### B 类 —— **需拆解重构，单独排期**（不在本窗口做）
+
+| 文件 | 为什么不能简单移 |
+|---|---|
+| `plugins/assemble/assemble_e1.py` | **注册为对外命令**（`plugin.json` 的 `script`）。逻辑通用、内容硬编码 → 应拆成"逻辑留 + 内容外置到配置" |
+| `plugins/audio-voice/cast_roles.py` | 同上（命令 `voice-cast`）；且被 `audition_cast.py` 引用 |
+| `plugins/audio-voice/audition_*.py` | 被 `audio_guard.py`（`CAST_SCRIPT`）引用 → 移走即断链 |
+
+### ⚠️ 判定注意（别误伤）
+
+`gate_beast.py` / `h3_shot.py` / `run_queue.py` / `qc_gate.py` 里的 `E1`、角色名
+**多数是默认值或示例**，本身是**通用能力** —— 别判成"项目特有"而白搬。
+判据：**该常量能否经配置/参数注入？** 能 → 路径类（属步骤 1）；只能是内容本体 → 内容类。

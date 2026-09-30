@@ -232,6 +232,11 @@ def t12_lock_classify_four_states() -> None:
         def token(self, pid):
             return self._token
 
+        def classify(self, pid, token):
+            # 判据本体在 services/process（单一真相源）；此处只注入替身的 alive/token
+            from services.process import classify_lock
+            return classify_lock(pid, token, alive=self.alive, start=self.token)
+
     with tempfile.TemporaryDirectory() as td:
         ws = Path(td)
         cases = {
@@ -289,6 +294,46 @@ def t12_lock_classify_four_states() -> None:
             "持有者身份一致却清理了锁 —— 会抢跑生产"
 
 
+def t13_mount_failure_rolls_back() -> None:
+    """挂载**中途失败**的插件必须撤销已注册的服务 —— 不留半装配态。
+
+    复检两次（GLM）提到这条；核稿判"实测会回滚"（失败路径走 `dispose()`），
+    但此前**没有断言钉住**。没有被断言钉住的正确行为，下次重构可以悄悄改掉而无人察觉。
+    """
+    root = Context(name="root")
+
+    def half(ctx, cfg):
+        ctx.provide("leaked", 1)              # 先注册一个服务
+        ctx.on("half_ping", lambda: None)     # 再挂一个事件
+        raise RuntimeError("注册到一半炸了")   # 然后失败
+
+    mount_all(root, [(Plugin("half", half), {})])
+    assert not root.has("leaked"), (
+        "挂载失败的插件把服务留在了根作用域 → 半装配态：后续插件会误以为它可用")
+
+
+def t14_lock_verdict_single_source() -> None:
+    """锁身份判据**只有一处**（`services/process.classify_lock`），且四态分明。
+
+    2026-09-30 复检发现：`services/locks.py` 与自愈 keeper 各写一份判据，
+    且**实际生效的那份只判「编号存活」** → 安全边界取决于"哪个先跑"。
+    本断言钉住四态语义，尤其"人可读时间指纹必须判 unknown" —— 正是它让旧判据
+    悄悄退化成"只判编号存活"（于是 pid 被复用时会以为生产还在跑）。
+    """
+    import os as _os
+
+    from services.process import classify_lock, start_token
+
+    me = _os.getpid()
+    assert classify_lock(0, None)[0] == "unknown", "空锁 → 应 unknown（fail-closed）"
+    assert classify_lock(me, "2026-09-30 09:10:00")[0] == "unknown", \
+        "人可读时间指纹 → 应 unknown（否则退化成「只判编号存活」）"
+    assert classify_lock(me, "")[0] == "unknown", "无指纹 → 应 unknown"
+    assert classify_lock(me, str(start_token(me)))[0] == "same", "自身进程 → 应 same"
+    assert classify_lock(me, "12345")[0] == "stale", "指纹不符 → 应 stale（可清）"
+    assert classify_lock(99999999, None)[0] == "dead", "不存在的 pid → 应 dead"
+
+
 def main() -> int:
     print("内核契约自测\n" + "=" * 60)
     check("1 服务默认全局可见 / isolate 才就近遮蔽", t1_service_visibility_and_isolate)
@@ -304,6 +349,8 @@ def main() -> int:
     check("10 注入重入：不丢项（执行期间新声明）", t10_inject_reentrant_no_loss)
     check("11 注入失败不静默（进 loader.errors）", t11_inject_failure_is_recorded)
     check("12 锁四态分类（判不出 ≠ 可清理）", t12_lock_classify_four_states)
+    check("13 挂载中途失败即回滚（不留半装配态）", t13_mount_failure_rolls_back)
+    check("14 锁判据单源 + 四态分明（人可读时间指纹→unknown）", t14_lock_verdict_single_source)
     print("=" * 60)
     if FAILED:
         print(f"✗ {len(FAILED)} 条契约被打破：{FAILED}")

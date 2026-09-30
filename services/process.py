@@ -86,6 +86,43 @@ def same_process(pid: int, token: int | str | None) -> tuple[bool, str]:
     return False, f"pid={pid} 存活但出生时刻不符（PID 已被复用，锁是残留）"
 
 
+def classify_lock(pid: int | None, token: int | str | None, *,
+                  alive=pid_alive, start=start_token) -> tuple[str, str]:
+    """锁持有者**四态**分类 —— 返回 (状态, 人话说明)。
+
+    状态：`same` 是原来那个进程 ｜ `stale` 编号被复用（是残留、可清）｜
+          `dead` 持有者已不存在（可清）｜ `unknown` 判不出身份（**保守不动**）
+
+    ⭐ **这是本项目唯一的锁身份判据** —— `services/locks.py` 与自愈 keeper
+    （`plugins/infra-ops/_restart_service.py`）都调它。2026-09-30 复检发现：
+    两处各写一份，且**实际生效的那份只判"编号存活"**（`alive(pid)`），
+    而本文件开头就写着"只判存活会让'另一实例在运行'恒为真 → 自愈永久静默停摆"。
+    判据不统一 = 安全边界取决于"哪个先跑"。收敛到此处即消除该隐患。
+
+    ⚠ `unknown` 与 `dead` **必须分开**：「读不到」≠「没有持有者」。
+      锁文件可能写入被打断、或瞬时 IO 失败；把这种情况判成 dead 会去清理，
+      极端情况下误清一把活锁 → 自愈抢跑生产。所以一律 fail-closed。
+    """
+    if not pid:
+        return "unknown", "锁内容为空或不可解析 → 判不出持有者，保守不动"
+    if not alive(pid):
+        return "dead", f"pid={pid} 已不存活"
+    if token in (None, "", "-"):
+        return "unknown", f"pid={pid} 存活，但锁内无身份指纹（旧格式）→ 判不出身份"
+    if not str(token).isdigit():
+        # 实测（2026-09-30）：生产里的 `.gpu_lock` 第二行是**人可读本地时间**
+        #（形如 `2026-09-30 09:10:00`），与出生时刻（FILETIME 整数）不是一回事。
+        # 非数字一律按"判不出身份"处理 —— 正是它让旧判据悄悄退化成"只判编号存活"。
+        return "unknown", (f"pid={pid} 存活，但锁内指纹不是出生时刻（{token!r}）"
+                           f" → 判不出身份，保守不动")
+    current = start(pid)
+    if current is None:
+        return "unknown", f"pid={pid} 存活，但读不到其出生时刻 → 判不出身份"
+    if str(current) == str(token):
+        return "same", f"pid={pid} 存活且出生时刻一致"
+    return "stale", f"pid={pid} 存活但出生时刻不符（编号已被复用）→ 是残留"
+
+
 def python_procs() -> list[str]:
     """列出 python 进程行（tasklist 在本机可用；wmic 被沙箱禁用）。"""
     try:
@@ -112,6 +149,7 @@ class Process:
     alive = staticmethod(pid_alive)
     token = staticmethod(start_token)
     same = staticmethod(same_process)
+    classify = staticmethod(classify_lock)      # 锁状态四态（单一真相源）
     python_procs = staticmethod(python_procs)
     gpu_brief = staticmethod(gpu_brief)
 

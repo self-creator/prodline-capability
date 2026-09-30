@@ -78,38 +78,12 @@ class Locks:
         状态：`dead` 持有者已不存在 ｜ `same` 是原来那个进程 ｜
               `stale` 编号被别的进程复用（是残留）｜ `unknown` 判不出身份
 
-        ⚠ 为什么必须有这一层（2026-09-30 三模型复检指出）：
-        本服务原先只判 **"编号存活"**（`alive(pid)`），而 `services/process.py`
-        的文档明确写了"只判存活会让'另一实例在运行'恒为真 → 自愈**永久静默停摆、
-        而外表毫无异常**"。**那条防护没有在本文件落地** —— `holder_is_same()`
-        定义了却无人调用。这里补上，并把"训不出身份"与"确认不是同一进程"**分开**：
-        前者保守不动，后者才是可安全清理的残留。
+        ⭐ **判据本体已下沉到 `services/process.py::classify_lock`**（单一真相源）——
+        2026-09-30 复检发现自愈 keeper 里另写了一份、且只判"编号存活"，
+        导致"安全边界取决于哪个先跑"。此处只做转发，逻辑不再各写一份。
         """
         pid, token = lock.read()
-        if not pid:
-            # ⚠ **fail-closed**（V2 复检指出）：锁文件"存在但读不出内容"可能是
-            #   ①写入被打断（半截文件）②瞬时 IO 失败/被占用 —— 都不等于"没有持有者"。
-            #   原先这里判 `dead` 会**去清理**，等于把"读不到"当成"没有"，
-            #   极端情况下会误清一把活锁 → 自愈抢跑生产。故一律判 `unknown`（保守不动）。
-            return "unknown", "锁文件存在但内容为空/不可解析 → 判不出持有者，保守不动"
-        if not self._process.alive(pid):
-            return "dead", f"pid={pid} 已不存活"
-        if token in (None, "", "-"):
-            return "unknown", f"pid={pid} 存活，但锁内无身份指纹（旧格式）→ 判不出身份"
-        if not str(token).isdigit():
-            # ⚠ 实测发现（2026-09-30）：生产中的 `.gpu_lock` 第二行是**人可读本地时间**
-            #   （形如 `2026-09-30 09:10:00`），而本服务 `LockFile.write()` 写的是 **FILETIME 整数**
-            #   —— **两套格式并存**，本服务无法据此确认身份。
-            #   ⇒ 一律按「判不出身份」保守处理：**判不出 ≠ 可以清**。
-            #   （把服务与实际写锁者统一到一种格式，是需要拍板的事项，不在此处擅自决定。）
-            return "unknown", (f"pid={pid} 存活，但锁内身份指纹是人可读时间格式（{token!r}），"
-                               f"本服务无法据此确认身份 → 保守不动")
-        current = self._process.token(pid)
-        if current is None:
-            return "unknown", f"pid={pid} 存活，但读不到其身份指纹 → 判不出身份"
-        if str(current) == str(token):
-            return "same", f"pid={pid} 存活且身份指纹一致"
-        return "stale", f"pid={pid} 存活但身份指纹不符（编号已被复用）→ 是残留"
+        return self._process.classify(pid, token)
 
     def clear_if_dead(self, lock: LockFile, log=print) -> bool:
         """只有**确认持有者已不存在**才清；活着的、以及判不出身份的一律不动。
