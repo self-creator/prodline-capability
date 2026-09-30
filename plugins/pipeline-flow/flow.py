@@ -240,8 +240,19 @@ def save_entry(ep: int, stage_id: str, entry: dict) -> None:
     body = json.dumps(entry, ensure_ascii=False, indent=2, sort_keys=True)
     with _EntryLock(lock_path(ep, stage_id)):
         tmp = p.with_suffix(".json.tmp")
-        tmp.write_text(body, encoding="utf-8")
-        os.replace(tmp, p)                  # 原子替换：读到的永远是一个完整文件
+        # ⚠ `try/finally` 保证**落盘失败也不留 `.tmp` 半成品**（2026-10-01 T10 注入实测）：
+        #   旧写法在 `os.replace` 抛错时会把带本次 body 的 .tmp 留在目录里 ——
+        #   它不是"正确性"错误（读方只读 E*.json），但它让**目录里出现一份
+        #   语义不明的半成品**，事后排查时会被误读成"本次写出来的东西"。
+        try:
+            tmp.write_text(body, encoding="utf-8")
+            os.replace(tmp, p)              # 原子替换：读到的永远是一个完整文件
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         # ⭐ **写后读回校验**：并发下"末写胜"会把本次结论悄悄抹掉，
         #    所以必须确认落到盘上的就是本次这份；不一致 = 有人并发覆盖 → 明确抛错，
         #    而不是"写完了但内容不是我的"（静默丢结论）。

@@ -751,6 +751,85 @@ def main() -> int:
         finally:
             flow.state_dir = real_dir
 
+    # ---------- T10：并发与失败注入（**受控**，不靠时序）----------
+    # GLM 在第六轮提出：还缺「失败注入后的状态一致性」与「并发注入（双写/读写竞争）」
+    # 两类断言。真并发时序断言在回归里会**时好时坏**，而"时好时坏的门禁"会被学会
+    # 无视 —— 与假红同族。⇒ 改成**确定性注入**：不给调度器留发挥空间，
+    # 直接构造"另一个写者在本写后读回之前末写胜"与"落盘失败"两个状态。
+    print("\nT10 注入末写胜 / 落盘失败：必须报错、且不留残留（T7-⑤ 那条 RuntimeError 分支此前无人验证）")
+    import os as _os10
+    with tempfile.TemporaryDirectory() as td:
+        real_dir = flow.state_dir
+        flow.state_dir = lambda: Path(td)
+        # ⚠ 只替换 **flow 模块看到的那个 `os`**，不去改全局 `os.replace`
+        #   （改全局会在用例期间影响进程内其它一切 os.replace 调用）。
+        _real_os = flow.os
+
+        class _StealOs:
+            """`replace` 成功**之后**再让目标变成别人的内容 —— 精确复现末写胜。"""
+            def __getattr__(self, name):
+                return getattr(_real_os, name)
+
+            @staticmethod
+            def replace(src, dst, **kw):
+                _real_os.replace(src, dst, **kw)
+                Path(dst).write_text('{"status": "STOLEN"}', encoding="utf-8")
+
+        class _FailOs:
+            """落盘直接失败。"""
+            def __getattr__(self, name):
+                return getattr(_real_os, name)
+
+            @staticmethod
+            def replace(src, dst, **kw):
+                raise OSError("模拟落盘失败")
+
+        # ① 反向自检先行：**正常路径必须不报错**，否则下面那条断言是恒真的
+        ok_normal = ""
+        try:
+            flow.save_entry(5, "1", {"status": "PASS", "stage": "1"})
+            ok_normal = "正常"
+        except Exception as exc:                              # noqa: BLE001
+            ok_normal = f"{type(exc).__name__}: {exc}"
+        ck("反向自检：**正常**落盘不抛错（否则下一条断言恒真、等于没有）",
+           ok_normal == "正常", ok_normal)
+
+        # ② 并发末写胜 → 必须抛错（旧行为是静默把本次结论丢掉）
+        flow.os = _StealOs()
+        err10 = ""
+        try:
+            flow.save_entry(5, "2", {"status": "PASS", "stage": "2"})
+        except RuntimeError as exc:
+            err10 = str(exc)
+        except Exception as exc:                              # noqa: BLE001
+            err10 = f"（抛了但类型不对）{type(exc).__name__}: {exc}"
+        finally:
+            flow.os = _real_os
+        ck("并发末写胜（读回内容非本次这份）→ 抛 RuntimeError，**不静默丢结论**",
+           "不一致" in err10, err10 or "（没有抛错）")
+
+        # ③ 失败注入后的**状态一致性**：锁不得残留、不得留 .tmp 半成品
+        flow.os = _FailOs()
+        err11 = ""
+        try:
+            flow.save_entry(5, "3", {"status": "PASS", "stage": "3"})
+        except OSError as exc:
+            err11 = str(exc)
+        except Exception as exc:                              # noqa: BLE001
+            err11 = f"（抛了但类型不对）{type(exc).__name__}: {exc}"
+        finally:
+            flow.os = _real_os
+        ck("反向自检：落盘失败**确实**让 save_entry 失败（不是被谁吞成成功）",
+           bool(err11), err11 or "（没有抛错 ⇒ 这条注入没生效）")
+        ck("落盘失败后**锁已释放**（否则后续验证永久卡死在同一把锁上）",
+           not flow.lock_path(5, "3").exists())
+        ck("落盘失败后**不留 .tmp 半成品**（半截文件留着，下次读到的可能是它）",
+           not (Path(td) / "E5_3.json.tmp").exists(),
+           str(sorted(p.name for p in Path(td).iterdir())))
+        ck("失败注入也没把**上一次成功的结论**弄坏（写失败不得回滚已落盘的旧结论）",
+           flow.load_entry(5, "1").get("status") == "PASS")
+        flow.state_dir = real_dir
+
     print("\n" + "─" * 72)
     print(f"通过 {_ok} ／ 失败 {_bad}")
     return 1 if _bad else 0
