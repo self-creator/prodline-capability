@@ -71,7 +71,20 @@ python capability.py info qc-gate          # 某个能力的详情 + 它的 READ
 python capability.py run qc -- --all       # 执行某个能力登记的命令
 python capability.py run bootstrap-probe   # 本机基础设施体检（换机第一步）
 
-python tools/selftest_kernel.py            # 内核契约自测（9 条断言）
+python tools/run_tests.py                   # 全量回归（判据由仓库自动发现，见下）
+python tools/selftest_kernel.py            # 内核契约自测（15 条断言）
+```
+
+⭐ **全量回归只有一个入口**：`tools/run_tests.py`。
+判据**不是一份手工清单** —— 运行器自己扫仓库，靠两条自声明规则发现：
+① 文件头注释 `regression: direct` / `regression: selftest`（取的是**真注释记号**，
+不是正则扫原文，故文档里举例不会误触发）；② 文件名约定 `_test_*.py` / `selftest_*.py`。
+依赖产线 venv 的判据用 `interpreter: qc` 自声明解释器（路径经 `proj.py` 解析，
+机器路径**不写进仓库**）。**没写声明又不在约定名字里的脚本会被列进"未纳入回归"披露清单**
+—— 缺席要看得见；漏跑一个判据的输出与"全部通过"逐字相同，所以发现面本身必须自检。
+
+```bash
+python tools/run_tests.py --list            # 只列出判据，不运行
 ```
 
 ---
@@ -152,7 +165,9 @@ prodline-capability/
 │       └── <实现>.py         成熟代码，原样保留
 │
 ├── docs/                   方法论（跨插件）
-└── tools/                  selftest_kernel.py · migrate_from_pipeline.py（迁移审计留痕）
+└── tools/                  run_tests.py（全量回归唯一入口）· preflight.py（推送前预检）
+                            selftest_kernel.py（内核契约）· check_refs.py（断链）
+                            decouple_paths.py（路径解耦）· leak_allowlist.json（泄漏声明例外）
 ```
 
 ---
@@ -172,7 +187,7 @@ prodline-capability/
 
 ## 与项目的关系
 
-- 本仓库是**通用产品**，与项目解耦 —— 2026-10-01 从 `<项目根>/产线能力/` 迁到
+- 本仓库是**通用产品**，与项目解耦 —— 2026-10-01 从 `<项目根>/<旧目录名>/` 迁到
   `<能力仓库根>/`（理由：通用能力不该住在某个项目里，也不该叫项目名）。
 - **项目根由使用方显式给定**，三条路（优先级从高到低）：环境变量 `PRODLINE_PROJECT`、
   `cordis.toml` 的 `[paths] project_root`、仓库根的 `project.txt`（一行路径，不进 git）。

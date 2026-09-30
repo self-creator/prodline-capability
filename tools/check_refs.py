@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+# regression: direct
 """跨插件引用断链检查 —— **重组目录之后必须跑**。
 
 为什么需要它（2026-09-30 实测教训）

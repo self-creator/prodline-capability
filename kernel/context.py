@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Cordis 内核（Python 版）—— 内核只做三件事
 
-本文件是整个 `产线能力/` 的地基，刻意保持**薄**。它对齐 DeepSeek Harness（dsh）所用的
+本文件是整个 `能力仓库/` 的地基，刻意保持**薄**。它对齐 DeepSeek Harness（dsh）所用的
 Cordis 内核的三项职责（见 https://deepseek.com/harness/en :
 
     Cordis kernel

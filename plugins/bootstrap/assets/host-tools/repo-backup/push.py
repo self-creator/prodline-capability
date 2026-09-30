@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+# regression: selftest
 """每晚定时备份 —— 提交**能力仓库**的本地改动并推送到 GitHub 私有库。
 
 **推什么、不推什么**：只推能力仓库这棵插件树（代码 + 判据参数 + 方法论）。
@@ -143,6 +144,25 @@ REMOTE_URL = f"{SSH_ALIAS}:{OWNER}/{REPO_NAME}.git"
 INFLIGHT_SEC = 180                     # mtime 在此秒数内视为"可能正在被写"（坑 3）
 LOG_MAX_LINES = 4000
 
+# ---- egress 安全（第六轮复检 DeepSeek#1，高）--------------------------------
+# ⚠ 本脚本是**无人值守**的：它每晚自己决定把内容推到哪儿。
+#   所以"远端是谁"必须由**白名单**决定，而不是"远端配置里写的是什么就是什么"。
+#   三类现实风险，逐一封口（每一条都配了反向自检，见 _selftest_guard ④）：
+#     ① **选项注入**：URL 以 `-` 开头时，git/ssh 会把它当**参数**（而非主机）解析，
+#        例如 `-oProxyCommand=...` 可直接变成任意命令执行。
+#     ② **推错地方**：远端被改成别的仓库 ⇒ 内容泄漏到非预期位置。
+#        故要求 URL 的路径**必须与 OWNER/REPO_NAME 一致** ——
+#        这原本只是源码里的一句注释（"改名了记得同步改"），注释不会被强制执行，
+#        现在它是一条**断言**。
+#     ③ **凭据索要通道**：http(s) 远端会在无人值守时索要用户名/口令（挂住或泄凭据）。
+#        本工具只走 SSH（Deploy Key），别的协议一律拒绝。
+ALLOWED_REMOTE_HOSTS = frozenset({"github.com", "ssh.github.com"})
+ALLOWED_SSH_ALIASES = frozenset({SSH_ALIAS})
+EXPECTED_REMOTE_PATH = f"{OWNER}/{REPO_NAME}.git"
+# 生产默认：**不接受本地路径 / file:// 作为远端**。
+# 演练需要它（临时裸库当远端），但那是**显式传参**开出来的，不是改这个默认值。
+ALLOW_LOCAL_REMOTE = False
+
 # 能力仓库必须有的标记（缺任一 → 说明 REPO 指错了地方）
 CAPABILITY_MARKERS = ("capability.py", "kernel/context.py", "plugins", "cordis.toml")
 # 一旦出现就说明"这不是能力仓库"的后缀
@@ -215,13 +235,223 @@ def git(*args: str, check: bool = False) -> subprocess.CompletedProcess:
 
 
 def ensure_remote() -> None:
-    """远端没配就自动配上（幂等）。"""
+    """远端没配就自动配上（幂等）。
+
+    ⚠ 这里**只负责"配得上"**，不负责"配得对" —— 后者是 `guard_remote_url()`
+      的职责，且在**每次推送前**都对**实际生效的 URL** 复核一遍。
+      （旧实现遇到"远端已存在但与预期不同"就 `保留现状` 并只写一行日志 ⇒
+        远端被改成别处时无人值守路径**照样推**，这属于 egress 漏洞。）
+    """
     cur = git("remote", "get-url", REMOTE)
     if cur.returncode != 0:
         git("remote", "add", REMOTE, REMOTE_URL, check=True)
         log(f"· 已配置远端 {REMOTE} → {REMOTE_URL}")
     elif cur.stdout.strip() != REMOTE_URL:
-        log(f"· 远端已是 {cur.stdout.strip()}（与预期 {REMOTE_URL} 不同，保留现状）")
+        log(f"· 远端已是 {cur.stdout.strip()}（≠ 预期 {REMOTE_URL}，将由 egress 守卫裁决）")
+
+
+def effective_remote_url() -> str:
+    """实际会用的远端 URL（**推送前复核用的就是它**，不是常量）。"""
+    p = git("remote", "get-url", REMOTE)
+    return (p.stdout or "").strip() if p.returncode == 0 else ""
+
+
+def parse_remote(url: str) -> tuple[str, str, str]:
+    """把远端 URL 拆成 `(形态, 主机, 路径)`；形态 ∈ `alias|ssh|local|invalid`。
+
+    ⚠ 刻意**不抛异常、不做猜测**：认不出来就返回 `invalid`，由调用方 fail-closed。
+      这比"尽力解析"安全 —— 解析歧义正是注入的入口。
+    """
+    u = (url or "").strip()
+    if not u:
+        return "invalid", "", ""
+    # 控制字符/空白/引号一律拒绝：这些是把多个参数塞进一个 URL 的经典手法
+    if any(c.isspace() or ord(c) < 0x21 for c in u) or '"' in u or "'" in u:
+        return "invalid", u, ""
+    # `-` 开头 ⇒ 会被 git/ssh 当**选项**解析（选项注入）
+    if u.startswith("-"):
+        return "invalid", u, ""
+    if "://" in u:
+        scheme, rest = u.split("://", 1)
+        if scheme.lower() != "ssh":
+            # http/https/git/file 等一律不走（会索要凭据或本地兜底）
+            return "invalid", u, ""
+        rest = rest.lstrip("/")
+        host_part, _, path = rest.partition("/")
+        host = host_part.split("@")[-1].split(":")[0].lower()
+        return ("ssh" if host else "invalid"), host, path
+    if ":" in u:
+        head, _, tail = u.partition(":")
+        host = head.split("@")[-1].lower()
+        if not host or "/" in head or "\\" in head:
+            return "invalid", u, ""
+        if tail.startswith(("/", "\\")) or tail.startswith("//"):
+            # `C:\...` / `//server/share` / `/abs/path` ⇒ 本地路径，不是 scp 形式
+            return "local", u, tail
+        return ("alias" if host in ALLOWED_SSH_ALIASES else "ssh"), host, tail
+    return "local", u, u
+
+
+def guard_remote_url(url: str, *, hosts=None, aliases=None, want_path=None,
+                     allow_local=None) -> str | None:
+    """**egress 守卫**：这个远端 URL 可以推吗？返回拒绝原因，或 None 表示放行。
+
+    ⚠ 参数是**依赖注入**而不是"开关"：默认值就是生产白名单，演练显式传入自己的
+      允许集。这样"演练能过"与"生产 fail-closed"是两件**同时成立**的事，
+      不存在"演练把守卫关掉"的窗口（反向自检见 `_selftest_guard` ④）。
+    """
+    hosts = ALLOWED_REMOTE_HOSTS if hosts is None else frozenset(hosts)
+    aliases = ALLOWED_SSH_ALIASES if aliases is None else frozenset(aliases)
+    want_path = EXPECTED_REMOTE_PATH if want_path is None else want_path
+    allow_local = ALLOW_LOCAL_REMOTE if allow_local is None else allow_local
+
+    kind, host, path = parse_remote(url)
+    if kind == "invalid":
+        return (f"远端 URL 不合法或含被禁字符（空白/控制字符/引号/以 `-` 开头/协议非 ssh）："
+                f"{url[:120]!r} ⇒ **拒绝推送**（选项注入与凭据索要通道都从这里进来）")
+    if kind == "local":
+        if not allow_local:
+            return (f"远端是本地路径/文件（{url[:120]!r}）而生产默认**不接受** ⇒ 拒绝推送"
+                    f"（本工具的唯一远端应经 SSH 别名）")
+        p = Path(url)                      # ⚠ 用**原始整串**判绝对性：
+        #   `parse_remote` 对 `C:\...` 会把盘符当前缀拆掉（那是 scp 形式的启发式），
+        #   拿拆剩的 `\Users\...` 去判绝对性 ⇒ 在 Windows 上恒为"非绝对" ⇒ 必然误拒。
+        #   （这正是本段自检第一次跑就抓到的假红。）
+        if not (p.is_absolute() or p.drive or url.startswith(("\\\\", "//"))):
+            return f"本地远端必须是**绝对路径**（相对路径会随 CWD 漂移）：{url[:120]!r}"
+        return None
+    if kind == "alias":
+        if host not in aliases:
+            return f"SSH 别名 {host!r} 不在允许清单 {sorted(aliases)} ⇒ 拒绝推送"
+    elif host not in hosts:
+        return f"远端主机 {host!r} 不在允许清单 {sorted(hosts)} ⇒ 拒绝推送（防推到非预期主机）"
+
+    got = path.lstrip("/")
+    want = want_path.lstrip("/")
+    if got not in (want, want[:-4] if want.endswith(".git") else want):
+        return (f"远端路径 {got!r} ≠ 预期的 {want!r} ⇒ 拒绝推送"
+                f"（远端若真的改了名，请同步改本脚本的 OWNER/REPO_NAME 常量，"
+                f"而不是放宽这条判据）")
+    return None
+
+
+def ssh_config_blocks() -> dict:
+    """解析 `~/.ssh/config` 为 `{别名: {小写键: 值}}`（多别名的 Host 行共享同一块）。"""
+    cfg = Path.home() / ".ssh" / "config"
+    blocks: dict[str, dict] = {}
+    cur: list[str] = []
+    try:
+        text = cfg.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        key, val = parts[0].lower(), parts[1].strip()
+        if key == "host":
+            cur = [a for a in val.split() if a != "*"]
+            for a in cur:
+                blocks.setdefault(a, {})
+        else:
+            for a in cur:
+                blocks.setdefault(a, {})[key] = val
+    return blocks
+
+
+def guard_ssh_setup(*, hosts=None) -> str | None:
+    """**SSH 通道守卫**：别名、主机、身份、主机密钥是否都落到了实处？
+
+    ⭐ 为什么不是"在命令行上加一堆 `-o`"：`~/.ssh/config` 里已经声明了
+      `StrictHostKeyChecking` / `IdentitiesOnly`；**再在命令行抄一遍 = 同一个事实两处定义**，
+      两处早晚不一致，而不一致时**没人知道哪处生效**。⇒ 本函数只做一件事：
+      **读 config，断言它确实声明了这些**（把"配置里应该有"变成可执行检查）。
+      命令行上只补 config 里**没有**、且与"无人值守"直接相关的两项
+      （`BatchMode=yes` 禁止任何交互提示、`ConnectTimeout` 禁止无限挂住）。
+    """
+    hosts = ALLOWED_REMOTE_HOSTS if hosts is None else frozenset(hosts)
+    cfg = Path.home() / ".ssh" / "config"
+    if not cfg.exists():
+        return f"{cfg} 不存在 ⇒ SSH 别名无法解析，所有 SSH 操作都会失败（拒绝推送）"
+    blocks = ssh_config_blocks()
+    b = blocks.get(SSH_ALIAS)
+    if not b:
+        return (f"`~/.ssh/config` 里没有 `Host {SSH_ALIAS}` 块 ⇒ 远端别名解析不到"
+                f"（现有别名：{sorted(blocks)[:6]}）")
+    hn = (b.get("hostname") or "").lower()
+    if not hn:
+        return f"别名 {SSH_ALIAS} 未写 HostName ⇒ 会去连字面主机名 `{SSH_ALIAS}`（拒绝推送）"
+    if hn not in hosts:
+        return f"别名 {SSH_ALIAS} 的 HostName={hn!r} 不在允许清单 {sorted(hosts)} ⇒ 拒绝推送"
+    if not b.get("identityfile") and not b.get("identitiesonly"):
+        return (f"别名 {SSH_ALIAS} 既没 IdentityFile 也没 IdentitiesOnly "
+                f"⇒ 身份来源不确定（可能用到非预期的密钥）")
+    if (b.get("stricthostkeychecking") or "").lower() not in ("yes", "accept-new"):
+        return (f"别名 {SSH_ALIAS} 的 StrictHostKeyChecking="
+                f"{b.get('stricthostkeychecking')!r} ⇒ 主机密钥可能不被校验（MITM 面）")
+
+    # 主机密钥必须**已经固定过一次**：否则首次连接是 TOFU，而无人值守的 TOFU
+    # 等于"第一次连到谁就是谁"，无从发现。
+    kh = Path.home() / ".ssh" / "known_hosts"
+    if not kh.exists():
+        return f"{kh} 不存在 ⇒ 从未校验过 {hn} 的主机密钥（拒绝推送）"
+    try:
+        kh_text = kh.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return f"{kh} 读不动（{exc}）⇒ 无法确认主机密钥已固定"
+    port = (b.get("port") or "").strip()
+    wanted = (f"[{hn}]:{port}" if port else hn)
+    if wanted not in kh_text and hn not in kh_text:
+        return (f"known_hosts 里没有 {wanted} 的条目 ⇒ 主机密钥未固定（拒绝推送）。"
+                f"修法：先手动 `ssh -F {cfg.as_posix()} {SSH_ALIAS}` 确认指纹")
+    return None
+
+
+def _bare_count(repo: Path) -> int:
+    """裸库里**可达提交数** —— 用作"远端真的动过/没动过"的第二个外部事实。
+
+    ⭐ 只比 HEAD sha 仍属"单点观测"：`push --force`、tag、别的分支都可能改变对象图
+      而不改变该分支 HEAD。计数是**另一个维度**的物理副作用，两者同时成立才说明
+      这次 push 真的没发生 / 真的发生了。取不到返回 -1（**不猜**）。
+    """
+    p = subprocess.run(("git", "-C", str(repo), "rev-list", "--count", "--all"),
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        return int((p.stdout or "").strip())
+    except (TypeError, ValueError):
+        return -1
+
+
+def run_preflight() -> tuple[int, str]:
+    """跑**推送前预检**（`tools/preflight.py`：语法 / 断链 / 内容解耦 / 内容泄漏）。
+
+    ⭐ 2026-10-01 第六轮复检（混元#2 / GLM#2）：此前的"内容泄漏检测"其实只是
+      **仓库自检**，**根本不在推送路径上** —— 两家把它当成了出站检测（属事实误读），
+      但关切成立：出站路径上没有任何内容闸。⇒ 本轮把预检挂在**推送之前**。
+
+    ⚠ **工具缺失也拒推**（fail-closed）。理由与本文件既有的"定位不到就报错"一致：
+      「工具不在 ⇒ 检查没做 ⇒ 但没人知道」= 用安全换来了"静默不做检查"。
+      而失败一定**可见**：横幅 + `push_state.json` + `last_success` 不刷新
+      （⇒ `--health` 会报断供），所以它不会变成"悄悄每晚都失败"。
+    """
+    p = REPO / "tools" / "preflight.py"
+    if not p.exists():
+        return 7, (f"缺 `tools/preflight.py` ⇒ 推送前预检**无法执行**（拒推）。"
+                   f"它是能力仓库的必备件（含内容泄漏检测）；"
+                   f"缺失说明这份副本不完整。")
+    try:
+        r = subprocess.run((sys.executable, str(p)), cwd=str(REPO),
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=600)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 7, f"预检**跑不起来**（{type(exc).__name__}: {exc}）⇒ 拒推"
+    tail = "\n".join((r.stdout or "").strip().splitlines()[-20:])
+    if r.returncode != 0:
+        return 7, f"预检未通过（rc={r.returncode}）⇒ 拒推\n{tail}"
+    return 0, tail
 
 
 def staged_files() -> list[str]:
@@ -260,6 +490,17 @@ def cmd_status() -> int:
     log(f"HEAD  {head.stdout.strip() or '(无提交)'}")
     url = git("remote", "get-url", REMOTE)
     log(f"远端  {url.stdout.strip() if url.returncode == 0 else '(未配置)'}")
+    if url.returncode == 0:
+        # egress 守卫的结论**在 --status 里也看得见** —— 否则它只在"拒绝推送"那一刻
+        # （无人值守的深夜）才现身，白天想确认"远端还对不对"就没地方看。
+        _u = url.stdout.strip()
+        _v = guard_remote_url(_u)
+        if _v:
+            log(f"  ✗ egress 守卫：会拒绝 —— {_v}")
+        else:
+            _k, _h, _ = parse_remote(_u)
+            _v2 = guard_ssh_setup() if _k != "local" else None
+            log(f"  ✓ egress 守卫：放行（{_h}）" if not _v2 else f"  ✗ SSH 通道守卫：{_v2}")
     st = git("status", "--short", "--untracked-files=all")
     n = len([l for l in st.stdout.splitlines() if l.strip()])
     log(f"待提交 {n} 项")
@@ -274,8 +515,16 @@ def ssh_command() -> str:
     ⚠ **必须正斜杠**：这个值是交给 **shell** 解析的，Windows 反斜杠路径
       会被当**转义**吃掉（`C:\\Users\\x\\.ssh\\config` → `C:Usersx.sshconfig`），
       于是 ssh 读不到 config、认不出 `Host` 别名 ⇒ 所有 SSH 操作失败。
+
+    ⚠ 这里只补 **config 里没有、且与"无人值守"直接相关**的两项：
+      · `BatchMode=yes` —— 任何交互提示（口令/口令短语/主机密钥确认）都直接失败，
+        而不是**挂在那里等一个永远不会来的输入**（挂住 = 当晚零备份且无人察觉）；
+      · `ConnectTimeout=15` —— 网络黑洞时快速失败，把"卡住"变成"可诊断的失败"。
+      主机密钥校验/身份文件**不在这里重复声明**，由 `guard_ssh_setup()` 断言
+      `~/.ssh/config` 已声明（同一个事实只允许有一处定义）。
     """
-    return "ssh -F " + (Path.home() / ".ssh" / "config").as_posix()
+    cfg = (Path.home() / ".ssh" / "config").as_posix()
+    return f"ssh -F {cfg} -o BatchMode=yes -o ConnectTimeout=15"
 
 
 def local_head() -> str:
@@ -450,11 +699,20 @@ def _selftest_guard(ck) -> None:
         因为我们确实调用了会推送的那条代码路径，只是它被拦下了）；
       · 再放行一次正常提交 → 必须 rc=0 且 `remote_head() == local_head()`
         （**外部事实**，不是读自己写的 last_success）。
+
+    ⭐ 2026-10-01 第六轮复检（DeepSeek#1 高 / #2 高）再补三段：
+      · **④ egress 白名单**：本脚本无人值守，远端必须由**白名单**决定；
+        且每条拒绝理由都配**反向自检**（证明判据不是恒真/恒假）。
+      · **⑤ 空洞断言族对照**：凡断言「退出码/状态为 X」，必须配一条**物理副作用**
+        对照（远端 sha ＋ 远端可达提交数 ＋ 暂存区残留 ＋ 状态文件是否被错误刷新）。
+        单纯 `rc==0` 在「什么都没发生」时同样为真 —— 第三步就踩过这个坑。
+      · **⑥ 远端不可达**：失败路径同样要「失败 + 留痕 + 不给假绿灯」，
+        否则「推送失败」与「无变更」在状态文件里长得一样。
     """
     import tempfile
-    global REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE
+    global REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE, ALLOW_LOCAL_REMOTE
     global log, rotate_log, ensure_remote
-    real = (REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE)
+    real = (REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE, ALLOW_LOCAL_REMOTE)
     real_log, real_rotate, real_ensure = log, rotate_log, ensure_remote
     d = tempfile.TemporaryDirectory()
     try:
@@ -468,6 +726,9 @@ def _selftest_guard(ck) -> None:
         REPO, REMOTE, BRANCH = work, "origin", "main"
         STATE = root / "push_state.json"
         LOCATED, LOCATE_SOURCE = True, "selftest"
+        # ⭐ 演练需要一个**本地**裸库当远端：这是**显式开出来的演练条件**，
+        #   不是把生产判据改宽 —— 生产默认（False）在 ④ 末尾有反向自检兜着。
+        ALLOW_LOCAL_REMOTE = True
         # 静音副作用：不写真实 push.log、不把远端改回 GitHub（否则演练会真的推到生产远端！
         # ⚠ 这一步是本自检能安全存在的前提，不是"为了好看"）。
         log = lambda *_a, **_k: None
@@ -487,6 +748,12 @@ def _selftest_guard(ck) -> None:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text("x\n", encoding="utf-8")
         (work / "README.md").write_text("v1\n", encoding="utf-8")
+        # 预检桩：临时仓库里放一个**必然通过**的预检，好让主流程走到推送那一步。
+        # （真预检要扫整个仓库，临时仓库里没有它 —— 缺了会走"工具缺失拒推"分支，
+        #   那样 ②③ 两条用例就测不到推送路径了。）
+        (work / "tools").mkdir(parents=True, exist_ok=True)
+        (work / "tools" / "preflight.py").write_text("import sys\nsys.exit(0)\n",
+                                                     encoding="utf-8")
         git("add", "-A")
         git("commit", "-q", "-m", "first")
         git("remote", "add", "origin", str(bare))
@@ -514,6 +781,11 @@ def _selftest_guard(ck) -> None:
            f"guard@{gl} commit@{cl} push@{pl}")
 
         # ---- ② 失败注入：媒体文件必须被拦下，且**远端 sha 不变** ----
+        # ⚠ 先塞一个**已知的** last_success 当哨兵：后面要靠"它**没被刷新**"来证明
+        #   失败没有被误记成成功（这才是"绿灯有没有被错误点亮"的对照断言）。
+        sentinel = "2026-01-01 00:00:00"
+        STATE.write_text(json.dumps({"last_success": sentinel}), encoding="utf-8")
+        n0 = _bare_count(bare)
         mp4 = work / "shot.mp4"
         mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128)
         old = time.time() - 3600                           # 避开"疑似在写"的跳过逻辑
@@ -524,6 +796,20 @@ def _selftest_guard(ck) -> None:
            rc_bad == 3, f"rc={rc_bad}")
         ck("守卫拒绝后**远端 sha 未变**（真的没推上去 —— 来自外部事实，非自证）",
            remote_head() == base, f"{base[:8]} vs {remote_head()[:8]}")
+        # ---- ⑤ 空洞断言族对照：rc 只是其中一面，"确实什么都没发生"要另证 ----
+        ck("守卫拒绝后远端**可达提交数未增加**（第二个维度的外部事实，非单点观测）",
+           _bare_count(bare) == n0, f"{n0} → {_bare_count(bare)}")
+        ck("守卫拒绝后**暂存区已清空**（失败不留残留状态，否则下一晚会把脏内容提交掉）",
+           staged_files() == [], str(staged_files()))
+        _st = {}
+        try:
+            _st = json.loads(STATE.read_text(encoding="utf-8"))
+        except ValueError:
+            pass
+        ck("拒绝原因落进了 push_state.json（不是只写进没人看的日志）",
+           "守卫" in str(_st.get("last_error") or ""), str(_st.get("last_error"))[:90])
+        ck("拒绝时**未刷新 last_success**（不给假绿灯 —— 这是最危险的一类空洞通过）",
+           _st.get("last_success") == sentinel, f"{_st.get('last_success')!r} vs {sentinel!r}")
 
         # ---- ③ 正向端到端：正常内容必须真推上去，且以**远端 sha** 为准 ----
         mp4.unlink()
@@ -540,8 +826,120 @@ def _selftest_guard(ck) -> None:
            remote_head() == local_head() != "", f"{local_head()[:8]} vs {remote_head()[:8]}")
         ck("且远端确实前进了（防「空转也报 0」的空洞通过）",
            remote_head() != base, f"{base[:8]} vs {remote_head()[:8]}")
+        ck("远端可达提交数**恰好 +1**（同一件事的第二个维度，两个都成立才算数）",
+           _bare_count(bare) == n0 + 1, f"{n0} → {_bare_count(bare)}")
+
+        # ---- ④ egress 守卫：白名单 / 选项注入 / 协议 / 路径 + **反向自检** ----
+        ck("egress 放行：预期 URL（SSH 别名形式）", guard_remote_url(REMOTE_URL) is None,
+           str(guard_remote_url(REMOTE_URL)))
+        for bad, why in (
+            ("-oProxyCommand=calc", "以 `-` 开头（会被 git/ssh 当**选项**解析）"),
+            ("git@evil.example.com:someone/x.git", "主机不在白名单"),
+            ("https://github.com/self-creator/prodline-capability.git",
+             "非 SSH 协议（无人值守时会索要凭据 / 挂住）"),
+            ("github-prodline:someone/else.git", "路径 ≠ OWNER/REPO_NAME（内容会落到别人仓库）"),
+            ("github-prodline:self-creator/prodline-capability.git\nrm -rf /", "含换行字符"),
+            ("", "空 URL"),
+        ):
+            ck(f"egress 拒绝：{why}", guard_remote_url(bad) is not None)
+        ck("SSH 通道守卫：真读 ~/.ssh/config 与 known_hosts 后通过（不是假设它配好了）",
+           guard_ssh_setup() is None, str(guard_ssh_setup()))
+        # ⭐ 反向自检：证明上面那些「放行/拒绝」不是恒真/恒假。
+        #    ⚠ 注意断言写的是**源码里的字面量默认值**，不是运行期全局 ——
+        #      演练本身把全局改成了 True，拿运行期值判"生产默认"就是在**问被改过的东西**
+        #      （这会造出一个永真的假绿，正是本节要防的形态）。
+        _default_local = [n.value.value for n in tree.body      # 只看**模块顶层**赋值：
+                          # 函数体里还有一个 `= True`（演练显式开），扫全树会把它也收进来
+                          if isinstance(n, _ast.Assign)
+                          for t in n.targets
+                          if isinstance(t, _ast.Name) and t.id == "ALLOW_LOCAL_REMOTE"
+                          and isinstance(n.value, _ast.Constant)]
+        ck("反向自检：源码里 ALLOW_LOCAL_REMOTE 的**字面量默认值**为 False（生产 fail-closed）",
+           _default_local == [False], str(_default_local))
+        ck("反向自检：显式 allow_local=False 时本地路径远端被拒（行为与默认值一致）",
+           guard_remote_url(str(bare), allow_local=False) is not None)
+        ck("反向自检：显式 allow_local=True 才放行（证明上一条不是恒真）",
+           guard_remote_url(str(bare), allow_local=True) is None)
+        ck("反向自检：路径判据**真会**因路径不同而拒绝（同一个合法主机，只换路径）",
+           guard_remote_url(f"{SSH_ALIAS}:{OWNER}/other.git") is not None)
+
+        # ---- ⑥ 远端不可达：必须失败 + 留痕 + **不给假绿灯** ----
+        #     ⚠ 这一段是「⑥」而不是「②」的补充：② 是"被守卫拦下"，这里是"守卫放行
+        #       但网络/远端真的不通"。两者都会"没推上去"，但成因与处置完全不同，
+        #       在状态文件里必须能分开（否则排障只能猜）。
+        work2 = root / "work2"
+        subprocess.run(("git", "init", "-q", str(work2)), capture_output=True)
+        REPO = work2
+        subprocess.run(("git", "checkout", "-q", "-b", "main"), cwd=str(work2),
+                       capture_output=True)
+        subprocess.run(("git", "config", "user.email", "selftest@local"), cwd=str(work2),
+                       capture_output=True)
+        subprocess.run(("git", "config", "user.name", "selftest"), cwd=str(work2),
+                       capture_output=True)
+        for m in CAPABILITY_MARKERS:
+            p = work2 / m
+            if m == "plugins":
+                p.mkdir(parents=True, exist_ok=True)
+            else:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("x\n", encoding="utf-8")
+        (work2 / "README.md").write_text("v1\n", encoding="utf-8")
+        (work2 / "tools").mkdir(parents=True, exist_ok=True)
+        (work2 / "tools" / "preflight.py").write_text("import sys\nsys.exit(0)\n",
+                                                      encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-q", "-m", "first")
+        git("remote", "add", "origin", str(root / "does-not-exist.git"))
+        STATE.write_text(json.dumps({"last_success": sentinel}), encoding="utf-8")
+        dead = work2 / "more.md"
+        dead.write_text("v2\n", encoding="utf-8")
+        os.utime(dead, (old, old))
+        rc_dead = main()
+        ck("远端不可达 → 主流程 rc=5（**是失败**，不是静默返回 0）", rc_dead == 5, f"rc={rc_dead}")
+        _st2 = {}
+        try:
+            _st2 = json.loads(STATE.read_text(encoding="utf-8"))
+        except ValueError:
+            pass
+        ck("远端不可达时失败原因落进状态文件（`--health` 才看得见）",
+           "推送失败" in str(_st2.get("last_error") or ""), str(_st2.get("last_error"))[:90])
+        ck("远端不可达时**未刷新 last_success**（「推失败」不得与「无变更」长得一样）",
+           _st2.get("last_success") == sentinel, f"{_st2.get('last_success')!r}")
+
+        # ---- ⑦ 预检失败注入：预检必须**拦在提交与推送之前** ----
+        #     ⭐ 这条同时是"出站内容闸真的在出站路径上"的**唯一硬证据** ——
+        #       光看源码里调用了 preflight 不算数（那正是本项目反复栽的"声称 vs 实际"）。
+        REPO = work
+        pfp = work / "tools" / "preflight.py"
+        pfp.write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+        mm = work / "later.md"
+        mm.write_text("v3\n", encoding="utf-8")
+        os.utime(mm, (old, old))
+        head_before = local_head()
+        cnt_before = _bare_count(bare)
+        rc_pf = main()
+        ck("预检失败 → 主流程 rc=7（拒推）", rc_pf == 7, f"rc={rc_pf}")
+        ck("预检失败 → **远端未变**（闸门确实在推送前生效）",
+           remote_head() == head_before, f"{head_before[:8]} vs {remote_head()[:8]}")
+        ck("预检失败 → **本地也未提交**（不留半成品提交，失败是干净的）",
+           local_head() == head_before, f"{local_head()[:8]} vs {head_before[:8]}")
+        ck("预检失败 → 远端提交数不变（第二维度外部事实）",
+           _bare_count(bare) == cnt_before, f"{cnt_before} → {_bare_count(bare)}")
+        _st3 = {}
+        try:
+            _st3 = json.loads(STATE.read_text(encoding="utf-8"))
+        except ValueError:
+            pass
+        ck("预检失败原因落进状态文件（不是只写日志）",
+           "预处理拒绝" in str(_st3.get("last_error") or ""), str(_st3.get("last_error"))[:80])
+
+        # ---- ⑧ 预检工具**缺失**：必须也拒推（"没做检查"不许静默读成"检查通过"）----
+        pfp.unlink()
+        rc_no = main()
+        ck("预检工具缺失 → 仍拒推 rc=7（fail-closed，不是静默跳过）",
+           rc_no == 7, f"rc={rc_no}")
     finally:
-        REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE = real
+        REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE, ALLOW_LOCAL_REMOTE = real
         log, rotate_log, ensure_remote = real_log, real_rotate, real_ensure
         d.cleanup()
 
@@ -698,6 +1096,47 @@ def main() -> int:
     log("=" * 60)
     log(f"开始每晚备份（仓库由 {LOCATE_SOURCE} 定位）" + ("（dry-run）" if args.dry_run else ""))
     ensure_remote()
+
+    # ---- 0) egress 守卫：**先确认"要推到哪儿"，再碰网络** ----
+    # ⚠ 位置很关键：必须在**任何联网的 git 操作之前**（`ls-remote` 就在下面几行），
+    #   否则守卫变成"事后再看"，而 `ls-remote` 已经拿着一个可疑 URL 出过网了。
+    url = effective_remote_url()
+    verdict = guard_remote_url(url)
+    if verdict:
+        log("!" * 62)
+        log(f"✗ egress 守卫拒绝：{verdict}")
+        log(f"     实际远端：{url or '(空)'}")
+        log(f"     预期远端：{REMOTE_URL}")
+        log("!" * 62)
+        write_state(last_error=f"egress 拒绝：{verdict}")
+        return 3
+    kind, host, _ = parse_remote(url)
+    if kind != "local":
+        verdict = guard_ssh_setup()
+        if verdict:
+            log("!" * 62)
+            log(f"✗ SSH 通道守卫拒绝：{verdict}")
+            log("!" * 62)
+            write_state(last_error=f"SSH 通道守卫拒绝：{verdict}")
+            return 3
+        log(f"· egress 守卫通过：{host} ← {SSH_ALIAS}（SSH 别名/主机密钥/身份均已落定）")
+    else:
+        log(f"· egress 守卫通过（本地远端，演练模式）：{url}")
+
+    # ---- 0.5) 推送前预检：语法 / 断链 / 内容解耦 / **内容泄漏** ----
+    # ⚠ 位置与 egress 守卫同理：必须在**提交与推送之前**。放后面等于"先推了再看"。
+    rc_pf, out_pf = run_preflight()
+    if rc_pf != 0:
+        log("!" * 62)
+        log(f"✗ 推送前预检未通过 ⇒ **本次不推送**")
+        for _line in (out_pf or "").splitlines():
+            log("     " + _line)
+        log("!" * 62)
+        write_state(last_error=f"预处理拒绝（rc={rc_pf}）：{out_pf.splitlines()[-1][:120] if out_pf else '无输出'}",
+                    preflight="fail")
+        return rc_pf
+    log("· 推送前预检通过（语法/断链/内容解耦/内容泄漏 全绿）")
+    write_state(preflight="pass")
 
     # ---- 1) 暂存全部改动 ----
     git("add", "-A", check=True)

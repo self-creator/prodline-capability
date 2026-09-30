@@ -71,11 +71,11 @@ def main() -> int:
     print("\nT1/T4 指纹比对：产物与判据输入任一变化都要作废结论")
     _gc = flow.gate_code_fingerprint()
     entry = {
-        "products": {"成片/E1/1-2b_红果规格.mp4": {"mtime": 100.0, "size": 1000}},
+        "products": {"成片/E9/9-9z_红果规格.mp4": {"mtime": 100.0, "size": 1000}},
         "inputs": {"产线/seam_types.json": {"mtime": 200.0, "size": 500}},
         "gate_code": _gc,
     }
-    same = {"成片/E1/1-2b_红果规格.mp4": {"mtime": 100.0, "size": 1000}}
+    same = {"成片/E9/9-9z_红果规格.mp4": {"mtime": 100.0, "size": 1000}}
     same_in = {"产线/seam_types.json": {"mtime": 200.0, "size": 500}}
     ck("都未变 → 不报 STALE", flow._stale(entry, same, same_in) == [],
        str(flow._stale(entry, same, same_in)))
@@ -88,9 +88,9 @@ def main() -> int:
 
     # 产物的三个方向
     ck("产物被改动 → 报 STALE",
-       bool(flow._stale(entry, {"成片/E1/1-2b_红果规格.mp4": {"mtime": 101.0, "size": 1000}}, same_in)))
+       bool(flow._stale(entry, {"成片/E9/9-9z_红果规格.mp4": {"mtime": 101.0, "size": 1000}}, same_in)))
     ck("产物新增（验证后才出现）→ 报 STALE",
-       bool(flow._stale(entry, {**same, "成片/E1/1-3_红果规格.mp4": {"mtime": 1.0, "size": 1}}, same_in)))
+       bool(flow._stale(entry, {**same, "成片/E9/9-8_红果规格.mp4": {"mtime": 1.0, "size": 1}}, same_in)))
     ck("产物消失 → 报 STALE", bool(flow._stale(entry, {}, same_in)))
 
     # ---------- T4 反向自检：指纹机制不能是"永远通过" ----------
@@ -531,33 +531,202 @@ def main() -> int:
     ck("真实判据确实读了 PRODLINE_INTENT_GRACE_HOURS（说明这项不是空占位）",
        "PRODLINE_INTENT_GRACE_HOURS" in flow.read_surface_envs(),
        str(flow.read_surface_envs()))
-    ck("指纹的键只含**已知后缀**的仓库内文件 + 环境变量项（不含无后缀目录名/日志文案）",
-       all(k == flow.ENV_READS_KEY or k.endswith((".py", ".toml", ".json", ".jsonl"))
-           for k in _fp), str([k for k in _fp if not k.endswith((".py", ".toml", ".json", ".jsonl"))]))
+    ck("指纹的键只含**仓库内文件** + 伪条目（不含无后缀目录名/日志文案）",
+       all((k.startswith("__") and k.endswith("__"))
+           or k.endswith((".py", ".toml", ".json", ".jsonl"))
+           for k in _fp),
+       str([k for k in _fp if not (k.startswith("__") or
+                                   k.endswith((".py", ".toml", ".json", ".jsonl")))]))
     ck("读取面确实抓到了**非 .py 的判据输入**（如 host.toml：只靠 import 闭包永远拿不到）",
        any(k.endswith(".toml") for k in _fp), str(sorted(_fp)[:6]))
 
-    print("\nT9-③ 判据指纹**语义版本化**：加宽定义不得让旧结论全表作废")
-    _gc2 = flow.gate_code_fingerprint()
-    _base = {"products": {}, "inputs": {}, "gate_code": dict(_gc2), "ts": "x"}
-    ck("同版本 + 指纹未变 → 不报 STALE",
-       flow._stale(_base, {}, {}) == [], str(flow._stale(_base, {}, {})))
-    _older = {"products": {}, "inputs": {},
-              "gate_code": {k: v for k, v in _gc2.items()
-                            if k not in sorted(_gc2)[:3]}}          # 模拟"当时少看了 3 个"
-    _bad3 = flow._stale(_older, {}, {})
-    ck("**加宽定义**（旧台账少记了几个文件）→ **不判 STALE**（这是本轮要消除的痛点）",
-       _bad3 == [], str(_bad3))
-    ck("但缺口必须**可见**：`coverage_gaps` 列出那 3 项（不判红 ≠ 假装没这回事）",
-       len(flow.coverage_gaps(_older)) == min(3, len(_gc2)),
-       str(flow.coverage_gaps(_older)))
-    _v1 = {"products": {}, "inputs": {}, "gate_code": dict(_gc2), "gate_code_schema": 1}
-    ck("**语义版本不同**（旧 schema）→ 硬 STALE（判定语义变了，fail-closed 不变）",
-       any("语义版本" in b for b in flow._stale(_v1, {}, {})), str(flow._stale(_v1, {}, {})))
+    print("\nT9-③ 判据覆盖缺口 = **不放行**（第六轮复检纠正的「已知缺口下的绿灯」）")
+    _gc3 = flow.gate_code_fingerprint()
+    _keep = (flow.load_entry, flow.stage_products, flow.stage_inputs)
+
+    def _mk_entry(extra=None, drop=None):
+        e = {"stage": flow.STAGES[0]["id"], "stage_name": "x", "ep": 9,
+             "status": flow.STATUS_PASS, "rc": 0, "note": "", "ts": "2026-01-01 00:00:00",
+             "products": {}, "inputs": {}, "gate_code": dict(_gc3)}
+        if extra:
+            e.update(extra)
+        for k in (drop or []):
+            e.pop(k, None)
+        if "self_digest" not in (drop or []):
+            e["self_digest"] = flow._self_digest(e)      # ⚠ 必须最后算
+        return e
+
+    cur = {"e": _mk_entry()}
+    flow.load_entry = lambda ep, sid: cur["e"]
+    flow.stage_products = lambda st, ep: []
+    flow.stage_inputs = lambda st, ep: []
+    try:
+        ok, rows = flow.ready(9, [flow.STAGES[0]])
+        ck("条目齐全（指纹 + 自摘要、无缺口）→ 放行",
+           ok and rows[0]["status"] == flow.STATUS_PASS, str(rows[0]))
+
+        cur["e"] = _mk_entry(drop=["self_digest"])
+        ok, rows = flow.ready(9, [flow.STAGES[0]])
+        ck("条目**缺**自摘要 → CORRUPT、**不放行**（'缺字段'不许当成'通过'）",
+           (not ok) and rows[0]["status"] == "CORRUPT", str(rows[0]))
+
+        _older = dict(_gc3)
+        for k in sorted(_gc3)[:2]:
+            _older.pop(k, None)                          # 模拟"当时少看了 2 个文件"
+        cur["e"] = _mk_entry(extra={"gate_code": _older})
+        ok, rows = flow.ready(9, [flow.STAGES[0]])
+        ck("**覆盖缺口未闭合 ⇒ GAPPED 不放行**（这是「已知缺口下的绿灯」的封堵）",
+           (not ok) and rows[0]["status"] == "GAPPED", str(rows[0]))
+
+        _gaps = flow.coverage_gaps(cur["e"])
+        cur["e"] = dict(cur["e"], gaps_acked={"gap_digest": flow._gap_digest(_gaps),
+                                              "gaps": _gaps, "reason": "自测",
+                                              "by": "selftest",
+                                              "ts": "2026-01-01 00:00:00"})
+        cur["e"]["self_digest"] = flow._self_digest(cur["e"])
+        ok, rows = flow.ready(9, [flow.STAGES[0]])
+        ck("出口②：**显式确认**（留痕）后放行",
+           ok and "已显式确认" in rows[0]["why"], str(rows[0]))
+
+        _older2 = dict(_older)
+        _older2.pop(sorted(_older)[0], None)             # 缺口集合又变了
+        cur["e"] = _mk_entry(extra={"gate_code": _older2})
+        ok, rows = flow.ready(9, [flow.STAGES[0]])
+        ck("**缺口集合一变，旧确认立即失效**（拒绝'一次确认永久豁免'的后门）",
+           (not ok) and rows[0]["status"] == "GAPPED", str(rows[0]))
+
+        # ⭐ 反向自检：确认**不能**绕过"已覆盖文件被改动"那类**硬**失效
+        _bad_code = dict(_gc3)
+        _k = sorted(_bad_code)[0]
+        _bad_code[_k] = "0" * 32
+        cur["e"] = _mk_entry(extra={"gate_code": _bad_code,
+                                    "gaps_acked": {"gap_digest": "x", "gaps": [],
+                                                   "reason": "想蒙混", "by": "t", "ts": "x"}})
+        ok, rows = flow.ready(9, [flow.STAGES[0]])
+        ck("已确认过缺口，也**不能**让'已覆盖文件被改动'放行（确认不是万能豁免）",
+           (not ok) and rows[0]["status"] == "STALE", str(rows[0]))
+    finally:
+        flow.load_entry, flow.stage_products, flow.stage_inputs = _keep
+
+    print("\nT9-⑥ **动态构造**的路径读取模板也要进指纹（静态定不到目标 ≠ 可以不记）")
+    with tempfile.TemporaryDirectory() as td:
+        droot = Path(td)
+        probe2 = droot / "readsurface_dyn_probe.py"
+        probe2.write_text(
+            'ROOT = "/tmp"\n'
+            'NAME = "x"\n'
+            'A = f"{ROOT}/anchors/{NAME}.json"\n'
+            'B = ROOT + "/plain.md"\n'
+            'C = "no_placeholder.txt"\n'
+            'D = 3 / 4\n',
+            encoding="utf-8")
+
+        class _FakeProj2:
+            CAPABILITY_ROOT = droot
+
+        real_pm2 = flow._proj_mod
+        flow._proj_mod = lambda: _FakeProj2
+        try:
+            dyn = flow._dyn_path_templates(probe2)
+            ck("f-string 拼出的路径被采为**模板**（占位符归一化）",
+               any("{…}" in t and t.endswith(".json") for t in dyn), str(dyn))
+            ck("字符串拼接（BinOp）里的路径也被采",
+               any("/plain.md" in t for t in dyn), str(dyn))
+            ck("**纯字面量**（没有占位符）不算动态模板（避免把普通字符串当依赖）",
+               all("no_placeholder.txt" not in t for t in dyn), str(dyn))
+            ck("**纯数字除法**不算路径模板（同一运算符，不做语义臆测）",
+               all("3 / 4" not in t for t in dyn), str(dyn))
+        finally:
+            flow._proj_mod = real_pm2
+
+    ck("真实仓库的动态路径模板已进指纹（`__dyn_paths__`）——静态定不到目标也**不静默**",
+       flow.DYN_PATHS_KEY in flow.gate_code_fingerprint(),
+       str(sorted(flow.gate_code_fingerprint())[:3]))
+    ck("且可被体检列出（供显式告警'解析目标未静态确定'）",
+       isinstance(flow.dyn_path_reads(), list), str(type(flow.dyn_path_reads())))
     _nofp = {"products": {}, "inputs": {}}
     ck("台账**根本没有**判据实现指纹 → 仍判 STALE（那不是'少看几个'，是当时没有这条判据）",
        any("根本没有" in b for b in flow._stale(_nofp, {}, {})),
        str(flow._stale(_nofp, {}, {})))
+
+    print("\nT9-⑧ **体检红 ⇒ 禁止交付**：这条规则必须可执行，不能只是文档里的约定")
+    # ⭐ 第六轮复检（DeepSeek#5，中）："放行总闸 fail-closed"在体检这边表现为
+    #   "体检退出码 1 仍可放行" —— 因为两面**各写了一份**条目完整性清单，
+    #   而放行闸那份只查 self_digest（`ts`/`products`/`gate_code` 缺失照样 PASS）。
+    #   ⇒ 现在统一到 `flow.entry_defects()`，并在这里逐项证伪"能漏过"。
+    _keep2 = (flow.load_entry, flow.stage_products, flow.stage_inputs)
+    _gc8 = flow.gate_code_fingerprint()
+
+    def _mk8(extra=None, drop=None):
+        e = {"stage": flow.STAGES[0]["id"], "stage_name": "x", "ep": 9,
+             "status": flow.STATUS_PASS, "rc": 0, "note": "", "ts": "2026-01-01 00:00:00",
+             "products": {}, "inputs": {}, "gate_code": dict(_gc8)}
+        if extra:
+            e.update(extra)
+        for k in (drop or []):
+            e.pop(k, None)
+        if "self_digest" not in (drop or []):
+            e["self_digest"] = flow._self_digest(e)
+        return e
+
+    _slot8 = {"e": _mk8()}
+    flow.load_entry = lambda ep, sid: _slot8["e"]
+    flow.stage_products = lambda st, ep: []
+    flow.stage_inputs = lambda st, ep: []
+    try:
+        # ① 正向：完好的条目，两面都必须"放行 / 无缺陷"（证明不是恒红）
+        ok8, rows8 = flow.ready(9, [flow.STAGES[0]])
+        ck("完好条目：`entry_defects()` 为空 **且** 闸门放行（判据不是恒红）",
+           flow.entry_defects(_slot8["e"]) == [] and ok8, str(rows8[0]))
+
+        # ② 逐项注入每个结构缺陷：体检会报 ⇒ 闸门**必须**同时不放行
+        for _drop in ("ts", "products", "inputs", "gate_code", "self_digest"):
+            _slot8["e"] = _mk8(drop=[_drop])
+            _d = flow.entry_defects(_slot8["e"])
+            _ok8, _rows8 = flow.ready(9, [flow.STAGES[0]])
+            ck(f"缺 `{_drop}`：体检判缺陷 **且** 闸门不放行（体检红 ⇔ 闸门红）",
+               bool(_d) and not _ok8, f"defects={_d} row={_rows8[0]}")
+
+        # ③ 自摘要被事后改动（字段在、值不对）：同样两面一致
+        #    ⚠ 必须**先造好条目再篡改** —— 直接走 `_mk8(extra=...)` 会被它结尾的
+        #      "重算自摘要"覆盖掉，于是注入根本没发生、断言变成**空洞通过**。
+        #      （第一版就是这么写的，被本条断言自己抓了出来。）
+        _tampered = _mk8()
+        _tampered["self_digest"] = "0" * 32
+        _slot8["e"] = _tampered
+        _d = flow.entry_defects(_slot8["e"])
+        _ok8, _rows8 = flow.ready(9, [flow.STAGES[0]])
+        ck("自摘要**不符**：体检判缺陷 **且** 闸门不放行",
+           bool(_d) and not _ok8 and _rows8[0]["status"] == "CORRUPT",
+           f"defects={_d} row={_rows8[0]}")
+    finally:
+        flow.load_entry, flow.stage_products, flow.stage_inputs = _keep2
+
+    # ④ **静态**断言：两个面不许各写一份清单（那正是漂移的源头）。
+    #    用 AST 找"同时含 status/stage/ep/ts/products/inputs 的集合字面量" ——
+    #    它只应存在于 `flow.entry_defects` 那一处。
+    import ast as _ast8
+    _want8 = {"status", "stage", "ep", "ts", "products", "inputs"}
+
+    def _has_dup_required(path: Path) -> bool:
+        try:
+            _t = _ast8.parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError):
+            return False
+        for n in _ast8.walk(_t):
+            if isinstance(n, (_ast8.Tuple, _ast8.List, _ast8.Set)):
+                vals = {e.value for e in n.elts
+                        if isinstance(e, _ast8.Constant) and isinstance(e.value, str)}
+                if _want8 <= vals:
+                    return True
+        return False
+
+    _cap = _ROOT / "capability.py"
+    _cap_src = _cap.read_text(encoding="utf-8")
+    ck("体检面**调用了** flow 的 `entry_defects()`（一处定义、两面引用）",
+       "entry_defects" in _cap_src)
+    ck("体检面**不再自带**一份必填字段清单（清单副本 = 漂移的源头）",
+       not _has_dup_required(_cap), "capability.py 里仍有重复的必填字段集合")
 
     print("\nT9-④ 台账条目自摘要：事后被改动 ⇒ 条文不可信（须重验）")
     _e = {"stage": "4", "ep": 1, "status": "PASS"}

@@ -348,22 +348,19 @@ def _md5_of(p: Path) -> str:
 GATE_PLUGIN_DIRS = ("stage-gates", "qc-gate")
 
 
-#: 判据实现指纹的**语义版本**（**人工递增**，只在"判定语义"变了时才 +1）。
-#:
-#: ⭐ 2026-10-01 第五轮复检（混元 / DeepSeek / GLM **三家一致**）：
-#:   之前"**完善指纹定义本身 ⇒ 全部既有结论作废**"（本轮已实际触发第二次）。
-#:   根因是把"**指纹集合加宽**"也当成 STALE 信号 —— 于是每改一次判据，
-#:   整张台账全红，而**红得没有信息量**（它并没有指出任何一条结论真的变过）。
-#:   ⇒ 分离两件事：
-#:     · **语义版本**（本常量）：判定**语义**变化 ⇒ 旧结论**真的**不再可靠 ⇒ 全表作废（fail-closed 不变）；
-#:     · **实现指纹**（`gate_code_fingerprint`）：同一语义下的实现变化 ⇒
-#:       只作废"**已被旧台账记录过的文件**"确实变了的那些阶段；
-#:       只是"**指纹集合加宽**"（验证后才纳入的文件）⇒ **不判 STALE**，
-#:       转为 `coverage_gaps()` 信息级 + `--rebuild` 差分重验。
-#:   ⚠ **递增纪律**：改了 `_stale` 的比较语义、`STAGES` 的关卡区间、
-#:     或任何门禁的**判定阈值**，都必须 +1；只做重构/日志/性能优化则**不动**。
-#:     台账里没有 `gate_code_schema` 的旧条目按"视同现行"处理（否则会再触发一次全表红）。
-GATE_CODE_SCHEMA = 2
+#: 指纹里代表"判据**动态构造**的路径读取模板"的伪条目（见 `_dyn_path_templates`）
+DYN_PATHS_KEY = "__dyn_paths__"
+
+# ⚠ **没有**"人工递增的语义版本"这个字段了（第六轮复检后移除，三家一致要求）。
+#   V5 曾引入一个人工 +1 的整数来区分"语义变更（全表作废）"与"实现变更（按文件比）"。
+#   复检指出：那是**把失效开关从"闭包没覆盖"挪到了"人没 +1"** —— 单点人为失效面，
+#   而它要防的病根（"代码已修、台账还绿"）一个字都没治好。
+#   移除的理由（可自行核算）：只要下面两条同时成立，语义变更**必然**被捕获，
+#   不需要任何人记 +1 ——
+#     ① **已覆盖文件**的哈希变了 → 硬 STALE（语义只存在于字节里，改语义必改字节）；
+#     ② **新纳入覆盖**的文件 → 记为**覆盖缺口**，且缺口现在**阻塞放行**（见 `ready`），
+#        不是信息级提示 ⇒ 不存在"新入集文件在首纳前的改动不可检测且照样放行"的静默窗口。
+#   ⇒ 机械推导取代人工维护：`_stale`（已覆盖）+ `coverage_gaps`（未覆盖）两条合起来是完备的。
 
 
 def _under_root(p: Path, root: Path) -> bool:
@@ -531,6 +528,61 @@ def _module_to_file(mod: str, root: Path, near: Path) -> Path | None:
     return None
 
 
+def _dyn_path_templates(src: Path) -> list[str]:
+    """**动态构造**的路径读取模板（f-string / 路径拼接）→ 归一化文本。
+
+    ⭐ 2026-10-01 第六轮复检（GLM / DeepSeek 各自提到）：
+      只取**字面量**路径会漏掉"拼出来的"路径 ——
+      `f"{{root}}/_anchors/{{name}}.json"`、`Path(HERE) / name / "x.json"`，
+      以及 `environ.get(前缀 + 名)`。这类读取的目标**静态定不下来**。
+      处置分两半（**都不静默**）：
+        · **模板本身进指纹**（本函数）⇒ 模板一改就失效 —— 虽然不知道目标是谁，
+          但"读取方式变了"这件事被记录下来；
+        · **体检显式告警**：这些读取点的**解析目标未被静态确定**（见 `dyn_path_reads`），
+          属于已知的**判据覆盖边界**，不许当成"覆盖完整"。
+      ⚠ 不硬凑"把目标也静态解析出来"：那需要一个近似解释器，
+        代价与误报都远大于收益；如实标注边界比假装覆盖更诚实。
+    """
+    import ast
+    try:
+        tree = ast.parse(src.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return []
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            consts = [v.value for v in node.values
+                      if isinstance(v, ast.Constant) and isinstance(v.value, str)]
+            tmpl = "".join(v.value if (isinstance(v, ast.Constant) and isinstance(v.value, str))
+                           else "{…}" for v in node.values)
+            # ⚠ 噪声闸：**含空白的 f-string 一律不当作路径模板** ——
+            #   日志/提示文案里常带 "/"（如 "抽到 3/12 帧"），把它们当成"路径读取"
+            #   会让指纹虚胖（改一句提示就失效）。路径是不会带空格的。
+            if any((" " in c) or ("\t" in c) for c in consts):
+                continue
+            if "{…}" in tmpl and (tmpl.endswith(_READ_PATH_SUFFIXES)
+                                   or "/" in tmpl or "\\" in tmpl):
+                out.append(tmpl)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add, ast.Mod)):
+            # ⚠ 三种运算符都算：`Path(a)/x`（Div）、`a + "/x.json"`（Add）、
+            #   `"%s/x.json" % name`（Mod）。**不做语义臆测**：仅靠"含路径样字面量"过滤，
+            #   所以 `3 / 4` 这类纯数字运算不会被误收（它没有字符串常量）。
+            consts = [n.value for n in ast.walk(node)
+                      if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+            if consts and any(c.endswith(_READ_PATH_SUFFIXES) or "/" in c for c in consts):
+                out.append(_safe_unparse(node))
+    return sorted(set(out))
+
+
+def _safe_unparse(node) -> str:
+    """`ast.unparse` 的兜底（解析不出就退回类型名，绝不让指纹整个炸掉）。"""
+    import ast
+    try:
+        return ast.unparse(node)
+    except Exception:                                     # noqa: BLE001
+        return type(node).__name__
+
+
 def _read_surface(src: Path) -> tuple[list[Path], list[str]]:
     """单个文件的**非 import 读取面** → `(仓库内文件, 环境变量名)`。
 
@@ -541,7 +593,11 @@ def _read_surface(src: Path) -> tuple[list[Path], list[str]]:
           它是**判据输入**却没有任何 `stage_inputs` 声明，于是"改了锚点、台账还绿"；
         · 判据据以改变行为的**环境变量名**。
       改这些都不动 import 图 ⇒ 指纹不变 ⇒ V3-② 那条判据的洞可以原样复现。
-      ⇒ 把这三类都纳入闭包；并对每条加**注入必红**元测试（见 `_test_flow_ready.py`）。
+
+    ⭐ 第六轮复检放宽了**路径字面量**的收法：原来只收"后缀在白名单里"的，
+      于是**无后缀**的锚点/清单文件（`_style_baseline` 这类）漏在外面。
+      现在改为"**看起来像路径**（带分隔符 或 带已知后缀）**且确实存在于仓库内**"
+      —— 存在的文件是硬约束，足以压住噪声（不存在的候选一律丢弃）。
     """
     root = _proj_mod().CAPABILITY_ROOT.resolve()
     near = src.parent
@@ -554,7 +610,7 @@ def _read_surface(src: Path) -> tuple[list[Path], list[str]]:
         t = s.strip()
         if not t or len(t) > 200 or any(ch in t for ch in "\n\r\t"):
             continue
-        if not t.endswith(_READ_PATH_SUFFIXES):
+        if not (t.endswith(_READ_PATH_SUFFIXES) or "/" in t or "\\" in t):
             continue
         for c in ((root / t), (near / t)):
             try:
@@ -600,6 +656,7 @@ def gate_code(use_cache: bool = True) -> list[Path]:
                       if not p.name.startswith("_test_")]
     seen: set[Path] = set()
     envs: set[str] = set()
+    dyn: set[str] = set()
     queue = list(seeds)
     while queue and len(seen) <= 400:                  # 上限：防止依赖环/意外爆量
         f = queue.pop()
@@ -611,7 +668,10 @@ def gate_code(use_cache: bool = True) -> list[Path]:
         rf, re_ = _read_surface(f)
         queue += [d for d in rf if d not in seen]
         envs |= set(re_)
-    _GATE_CODE_CACHE = (sorted(p for p in seen if _under_root(p, root)), sorted(envs))
+        # ⭐ **动态构造**的路径读取模板（静态定不到目标）—— 见 `_dyn_path_templates`
+        dyn |= {f"{f.name}::{t}" for t in _dyn_path_templates(f)}
+    _GATE_CODE_CACHE = (sorted(p for p in seen if _under_root(p, root)),
+                        sorted(envs), sorted(dyn))
     return _GATE_CODE_CACHE[0]
 
 
@@ -619,6 +679,12 @@ def read_surface_envs() -> list[str]:
     """判据读取的环境变量**名**（进指纹；进的是名字，不是值）。"""
     gate_code()
     return list(_GATE_CODE_CACHE[1]) if _GATE_CODE_CACHE else []
+
+
+def dyn_path_reads() -> list[str]:
+    """判据里**动态构造**的路径读取模板（静态定不到目标 ⇒ 属已知覆盖边界）。"""
+    gate_code()
+    return list(_GATE_CODE_CACHE[2]) if _GATE_CODE_CACHE else []
 
 
 def gate_code_fingerprint() -> dict:
@@ -648,25 +714,71 @@ def gate_code_fingerprint() -> dict:
     if envs:
         # 值是**名字的拼接**（不是哈希）：STALE 消息里要能直接看出"多了/少读了哪个变量"。
         out[ENV_READS_KEY] = ",".join(envs)
+    dyn = dyn_path_reads()
+    if dyn:
+        # 动态路径模板的**集合指纹**：不列全文（太长且含源码片段），只留哈希。
+        out[DYN_PATHS_KEY] = _md5_text("\n".join(dyn))
     return out
+
+
+def _md5_text(s: str) -> str:
+    import hashlib
+    return hashlib.md5(s.encode("utf-8")).hexdigest()
 
 
 #: 指纹里代表"判据读取的环境变量名清单"的伪条目（不是文件，故用醒目键名）
 ENV_READS_KEY = "__env_reads__"
 
 
+def _gap_digest(gaps: list[str]) -> str:
+    """缺口集合的指纹 —— 用于把"显式确认"**绑定到当时那一批缺口**。
+
+    ⚠ 关键：确认只对**当次这批缺口**有效。缺口集合一变（又加宽了指纹定义），
+      旧的确认**自动失效** ⇒ 不存在"一次确认永久豁免"这种后门。
+    """
+    return _md5_text("\n".join(sorted(gaps)))
+
+
 def coverage_gaps(entry: dict) -> list[str]:
     """台账**没覆盖到**的现行判据实现项（指纹定义曾被加宽）。
 
-    ⭐ 2026-10-01 第五轮复检（混元 / DeepSeek / GLM 三家一致）：
-      **加宽指纹定义本身不应让旧结论作废** —— 那只是"当时少看了几个文件"，
-      并不能推出"结论已错"。但**也不能假装没这回事**：
-      ⇒ 不判 STALE，改为**显式列出**（信息级），并让 `--rebuild` 对存在缺口的阶段
-        做**差分重验**（新旧结论不一致才升级处理）。**缺口可见 + 可重验**，而非一刀切全红。
+    ⭐ 2026-10-01 第五轮复检（三家一致）：**加宽指纹定义本身不该让旧结论作废** ——
+      那只是"当时少看了几个文件"，并不能推出"结论已错"。
+
+    ⚠⚠ **第六轮复检（GLM / DeepSeek）纠正了上一轮的落点**：
+      上一轮把缺口做成"**信息级**提示"，结果是**"已知缺口下的绿灯"** ——
+      存在缺口的阶段旧结论照样过放行闸，与体系自设契约
+      「**没验证过就不许放行**」直接相悖（正是前几轮反复命中的同族缺陷）。
+      ⇒ 现在缺口**阻塞放行**（`ready` 判 `GAPPED`），出口有两条、**都要留痕**：
+        ① `--rebuild` 差分重验（跑一遍就把新文件记进台账，缺口自然闭合）；
+        ② `--ack-gaps` 显式确认（**绑定当次缺口集合的指纹**，缺口一变即失效）。
+      `coverage_gaps` 本身仍只负责"列出"，是否阻塞由调用方（放行闸）决定 ——
+      但放行闸的默认答案现在是**不放行**。
     """
     now = set(gate_code_fingerprint())
     old = set(entry.get("gate_code") or {})
     return sorted(now - old)
+
+
+def ack_coverage_gaps(ep: int, stage_id: str, reason: str, by: str = "") -> dict:
+    """**显式确认**某阶段当前这批覆盖缺口（留痕，且绑定缺口指纹）。
+
+    出口 ② 的落地：允许"人看过、知道少看了几个文件、仍接受这条旧结论"，
+    但必须（a）写进台账，（b）绑定当时的缺口集合 —— 缺口一变就自动失效。
+    ⚠ 这不是"给个 --force 就过"，它**不允许**绕过"已覆盖文件被改动"那类硬失效。
+    """
+    import time
+    e = load_entry(ep, stage_id)
+    if e is None:
+        raise KeyError(f"没有台账条目 E{ep}_{stage_id}（无从确认缺口；先跑一次验证）")
+    gaps = coverage_gaps(e)
+    if not gaps:
+        return {"ok": False, "note": "该条目没有覆盖缺口，无需确认"}
+    e["gaps_acked"] = {"gap_digest": _gap_digest(gaps), "gaps": gaps, "reason": reason,
+                       "by": by, "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
+    e["self_digest"] = _self_digest(e)          # 改了内容 ⇒ 必须重算自摘要
+    save_entry(ep, stage_id, e)
+    return {"ok": True, "gaps": gaps, "note": f"已确认 {len(gaps)} 项覆盖缺口"}
 
 
 def _stale(entry: dict, now_fp: dict, now_ifp: dict | None = None,
@@ -678,19 +790,18 @@ def _stale(entry: dict, now_fp: dict, now_ifp: dict | None = None,
     **再加上判据实现指纹** —— 「判据代码变了」同样让旧结论失效。
 
     ⭐ 2026-10-01 第五轮复检（三家一致）修订判据实现那一段：**加宽定义 ≠ 结论作废**。
-      · 语义版本（`gate_code_schema`）**不同** → 硬 STALE（判定语义变了，fail-closed 不变）；
-      · 同版本下，**已被旧台账记录过的文件** md5 变了 → 硬 STALE（真的改过）；
-      · 同版本下，**只在现行集合里、旧台账没记过** → **不判 STALE**
-        （只是"当时少看了几个文件"）→ 由 `coverage_gaps()` 显式列出 + `--rebuild` 差分重验。
+      · **已被旧台账记录过的文件** md5 变了 → 硬 STALE（真的改过）；
+      · **只在现行集合里、旧台账没记过** → 本函数**不判 STALE**
+        （只是"当时少看了几个文件"）→ 由 `coverage_gaps()` 交给**放行闸**处理，
+        放行闸的默认答案是 **GAPPED（不放行）**。
+      ⚠ 第六轮复检后**不再有人工语义版本**：语义变更必然落在"已覆盖文件的字节"里
+        （→ 硬 STALE）或"新纳入覆盖"（→ GAPPED），两条合起来是完备的。
     ⚠ 旧条目若**完全没有** `gate_code`（早于该判据引入）→ 仍判 STALE：那不是"少看几个"，
       是"当时根本没有这条判据"，两种情形不能混。
     """
     bad = _diff(entry.get("products") or {}, now_fp, use_md5, "产物")
     if now_ifp is not None:
         bad += _diff(entry.get("inputs") or {}, now_ifp, False, "判据输入")
-    old_schema = entry.get("gate_code_schema")
-    if old_schema is not None and int(old_schema) != GATE_CODE_SCHEMA:
-        bad.append(f"判据语义版本变更（台账 {old_schema} → 现行 {GATE_CODE_SCHEMA}）")
     old_code = entry.get("gate_code") or {}
     now_code = gate_code_fingerprint()
     if not old_code:
@@ -700,7 +811,8 @@ def _stale(entry: dict, now_fp: dict, now_ifp: dict | None = None,
         if rel not in old_code:
             continue                       # ⭐ 加宽指纹不判 STALE（见 coverage_gaps）
         if old_code[rel] != h:
-            label = "读取的环境变量名" if rel == ENV_READS_KEY else f"判据实现 {rel}"
+            label = {ENV_READS_KEY: "判据读取的环境变量名",
+                     DYN_PATHS_KEY: "判据里的动态路径读取模板"}.get(rel, f"判据实现 {rel}")
             bad.append(f"{label}（验证后被改动）")
     for rel in old_code:
         if rel not in now_code:
@@ -786,6 +898,37 @@ def verify_stage(st: dict, ep: int, use_md5: bool = False, timeout: int = 3600) 
     return _record(st, ep, status, p.returncode, tail, prods, use_md5)
 
 
+#: 台账条目**必须具备**的结构字段。少任何一个，这条结论就**不许当作有效结论**。
+ENTRY_REQUIRED = ("status", "stage", "ep", "ts", "products", "inputs")
+
+
+def entry_defects(entry: dict) -> list[str]:
+    """条目**结构完整性 / 可信度**缺陷 —— **体检面与放行闸唯一共用的一处定义**。
+
+    ⭐ 2026-10-01 第六轮复检（DeepSeek#5，"中"）：体检报了红**却仍能放行** ——
+      因为没有一条**可执行**的规则把两面绑在一起。
+      ⇒ 本函数就是那条规则。两边**不许各写一份**：
+
+        · `ready()`（放行闸）：有条目缺陷 ⇒ 判 `CORRUPT` ⇒ **不放行**；
+        · `capability.py doctor`（体检面）：同一函数 ⇒ 报 problem ⇒ **rc≠0**。
+
+      ⚠ 为什么非得共用：第一版两面**各有一份**"缺字段"清单，而放行闸那份
+        只查 `self_digest`，`ts`/`products` 缺失它**照样 PASS** ——
+        体检红、闸门绿，正是复检指出的那条缝。两份清单的漂移是**必然**的
+        （改一处忘另一处），所以这里改成"一处定义、两面引用"，
+        并由回归测试**静态断言** doctor 里不再有那份副本。
+    """
+    d = [f"缺 {f}" for f in ENTRY_REQUIRED if f not in entry]
+    if entry.get("status") != "CORRUPT":
+        if "gate_code" not in entry:
+            d.append("缺 gate_code（未经判据实现指纹校验）")
+        if "self_digest" not in entry:
+            d.append("缺 self_digest")
+        elif entry["self_digest"] != _self_digest(entry):
+            d.append("self_digest 不符（条目被事后改动）")
+    return d
+
+
 def _self_digest(entry: dict) -> str:
     """条目**自身**的内容摘要（算的时候排除 `self_digest` 键本身）。
 
@@ -819,9 +962,10 @@ def _record(st: dict, ep: int, status: str, rc: int, note: str,
              "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
              "products": fp, "inputs": ifp,
              # ⭐ 判据**实现**指纹（2026-10-01 V3 复检）：门禁代码一改，旧 PASS 即作废。
-             "gate_code": gate_code_fingerprint(),
-             # ⭐ 判据实现指纹的**语义版本**（第五轮复检）：让"完善定义"不再全表清空。
-             "gate_code_schema": GATE_CODE_SCHEMA}
+             #   ⚠ 第六轮起**不再有** `gate_code_schema`（人工语义版本已移除，见文件上方注释）：
+             #     语义变更要么落在"已覆盖文件的字节"（→ 硬 STALE），
+             #     要么表现为"新纳入覆盖"（→ 放行闸判 GAPPED）。两条合起来完备。
+             "gate_code": gate_code_fingerprint()}
     entry["self_digest"] = _self_digest(entry)   # 条目自摘要（体检端独立重算比对）
     save_entry(ep, st["id"], entry)          # 一阶段一文件，原子替换
     return entry
@@ -833,8 +977,17 @@ def ready(ep: int, stages: list[dict] | None = None, use_md5: bool = False) -> t
 
     逐阶段检查（**只读台账，不跑门禁**，秒级）：产物在不在 / 有没有验过 / 结论是不是 PASS / 结论新不新鲜。
 
-    返回 (是否可放行, 逐阶段明细)。**任何一项不 PASS 或 STALE 都不放行** ——
+    返回 (是否可放行, 逐阶段明细)。**任何一项不 PASS / STALE / GAPPED / CORRUPT / NEVER 都不放行** ——
     这正是用户那句"到了我这验证必须是没有真 bug 才可以"的落地形态。
+
+    ⚠⚠ 第六轮复检（GLM / DeepSeek）修正了一处**自相矛盾**：
+      上一轮把"判据覆盖缺口"做成**信息级**提示（仍算 PASS），于是存在缺口的阶段
+      **照样过放行闸** —— 这就是"**已知缺口下的绿灯**"，与本函数存在的全部意义相悖。
+      ⇒ 现在：缺口**未闭合** ⇒ 判 `GAPPED`（**不放行**）。出口两条，都要留痕：
+        · `--rebuild` 差分重验（跑一遍即把新文件记进台账，缺口自然闭合）；
+        · `--ack-gaps` 显式确认（**绑定当次缺口集合的指纹**，缺口一变即失效）。
+    ⚠ 同样地，条目**缺** `self_digest` 现在也判 CORRUPT（旧版只在"存在但不符"时拦，
+      等于"缺字段 = 通过" —— 又一处 fail-open）。
     """
     rows = []
     for st in (stages or STAGES):
@@ -851,11 +1004,14 @@ def ready(ep: int, stages: list[dict] | None = None, use_md5: bool = False) -> t
         elif entry.get("status") != STATUS_PASS:
             row["status"] = entry.get("status") or "ERROR"
             row["why"] = (entry.get("note") or "")[:200] or f"rc={entry.get('rc')}"
-        elif entry.get("self_digest") and entry.get("self_digest") != _self_digest(entry):
-            # ⭐ 条目**事后被改动**（手工编辑/截断/并发覆盖的尾巴）⇒ 条文不可信 ⇒ 须重验。
-            #   不是 STALE（那说的是"前提变了"），而是"**这条结论本身不可信**"。
+        elif (dfects := entry_defects(entry)):
+            # ⭐ 第六轮复检（DeepSeek#5）：这里原来**只**查 self_digest 的两态，
+            #   `ts`/`products`/`gate_code` 缺失它照样 PASS ⇒ **体检红、闸门绿**。
+            #   现在改叫 `entry_defects()` —— 与体检面**同一个函数**（一处定义、两面引用）。
             row["status"] = "CORRUPT"
-            row["why"] = "台账条目自摘要不符（文件被事后改动）⇒ 须重跑该阶段验证"
+            row["why"] = ("台账条目**结构不完整/不可信**：" + "；".join(dfects)
+                          + " ⇒ 该条结论不许当作有效结论、须重跑该阶段验证"
+                            "（修法：`flow.py --rebuild`，**不动判据**）")
         else:
             # 最后阶段放行前**复核内容哈希**（其余阶段用 mtime+size，够用且快）。
             bad = _stale(entry, fingerprint(prods), fingerprint(inps),
@@ -864,14 +1020,24 @@ def ready(ep: int, stages: list[dict] | None = None, use_md5: bool = False) -> t
                 row["status"] = "STALE"
                 row["why"] = "；".join(bad[:4])
             else:
-                row["status"] = STATUS_PASS
-                row["why"] = f"验证于 {entry.get('ts')}"
-                # ⭐ 指纹**覆盖缺口**（定义加宽）→ 不判 STALE，但必须**可见**，
-                #   由 `--rebuild` 差分重验。藏起来 = 把"少看了几个文件"变成永久的静默。
                 gaps = coverage_gaps(entry)
-                if gaps:
+                ack = entry.get("gaps_acked") or {}
+                if gaps and ack.get("gap_digest") != _gap_digest(gaps):
+                    # ⭐ **未闭合的覆盖缺口 = 不放行**（第六轮复检：这是"已知缺口下的绿灯"）。
+                    row["status"] = "GAPPED"
                     row["coverage_gaps"] = gaps
-                    row["why"] += f"（⚠ 判据覆盖缺口 {len(gaps)} 项，建议 --rebuild 差分复核）"
+                    row["why"] = (f"判据覆盖缺口 {len(gaps)} 项**未闭合**（当时少看了这些）"
+                                  f"⇒ 不放行。修法二选一且都要留痕："
+                                  f"`flow.py --rebuild`（差分重验，跑完即闭合）"
+                                  f"或 `flow.py --ack-gaps --ep {ep} --stage {st['id']} "
+                                  f"--reason <理由>`（绑定本次缺口集合，缺口一变即失效）")
+                else:
+                    row["status"] = STATUS_PASS
+                    row["why"] = f"验证于 {entry.get('ts')}"
+                    if gaps:                      # 已显式确认过
+                        row["coverage_gaps"] = gaps
+                        row["why"] += (f"（覆盖缺口 {len(gaps)} 项**已显式确认**："
+                                       f"{ack.get('by') or '未署名'}，{ack.get('ts')}）")
         rows.append(row)
     return all(r["status"] == STATUS_PASS for r in rows), rows
 
@@ -1130,6 +1296,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ready", action="store_true", help="**总闸**：能不能交给用户确认")
     ap.add_argument("--rebuild", action="store_true",
                     help="批量重验所有未达放行条件的阶段（升级后旧台账被判 STALE 时用）")
+    ap.add_argument("--ack-gaps", action="store_true",
+                    help="显式确认某阶段的**判据覆盖缺口**（须配 --stage 与 --reason；"
+                         "确认绑定当次缺口集合，缺口一变即失效）")
+    ap.add_argument("--reason", default=None, help="配合 --ack-gaps：凭什么接受这批缺口")
+    ap.add_argument("--by", default=None, help="配合 --ack-gaps：确认人（留痕用）")
     ap.add_argument("--log", action="store_true", help="看事件日志与验证台账")
     ap.add_argument("--md5", action="store_true", help="指纹用全量 md5（慢，交付前终检用）")
     ap.add_argument("--json", action="store_true", help="以 JSON 输出结论")
@@ -1215,22 +1386,52 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ep": a.ep, "ready": ok, "stages": rows}, ensure_ascii=False, indent=2))
             return 0 if ok else 3
         print("═" * 78)
-        print(f"放行总闸 ｜ 第 {a.ep} 集 ｜ 判据：**全阶段新鲜 PASS**（FAIL/UNVERIFIED/STALE/MISSING 任一 → 不放行）")
+        print(f"放行总闸 ｜ 第 {a.ep} 集 ｜ 判据：**全阶段新鲜 PASS**"
+              f"（FAIL/UNVERIFIED/STALE/GAPPED/CORRUPT/MISSING 任一 → 不放行）")
         print("═" * 78)
         icon = {"PASS": "✓", "FAIL": "✗", "UNVERIFIED": "⚠", "ERROR": "!", "STALE": "↻",
-                "NEVER": "∅", "MISSING": "·"}
+                "NEVER": "∅", "MISSING": "·", "GAPPED": "◐", "CORRUPT": "☠"}
         for r in rows:
             print(f"  {icon.get(r['status'], '?')} [阶段 {r['id']}] {r['name']}")
             print(f"        {r['status']:<11} {r['why']}")
+            gaps = r.get("coverage_gaps") or []
+            if len(gaps) > 4:
+                print(f"        └ 覆盖缺口示例：{'；'.join(gaps[:4])} …（共 {len(gaps)} 项）")
         print("─" * 78)
         if ok:
             print("  ✓ **READY_FOR_REVIEW** —— 全部阶段新鲜 PASS，可以交给人确认。")
             return 0
         bad = [r for r in rows if r["status"] != STATUS_PASS]
         print(f"  ⛔ **NOT_READY** —— {len(bad)} 个阶段未达放行条件"
-              f"（{'、'.join(r['id'] for r in bad)}）。")
-        print("     这些是**必须修掉**的项，不是「待确认」项 —— 先修，再交人。")
+              f"（{'、'.join(r['id'] + ':' + r['status'] for r in bad)}）。")
+        if any(r["status"] == "GAPPED" for r in bad):
+            print("     ◐ 其中含 **判据覆盖缺口未闭合**（GAPPED）：这不是'结论错了'，"
+                  "而是'当时少看了几个文件'。\n"
+                  "        修法二选一，**都会留痕**："
+                  f"`--rebuild`（差分重验）或 "
+                  f"`--ack-gaps --ep {a.ep} --stage <编号> --reason <理由>`（显式确认）。")
+        print("     其余是**必须修掉**的项，不是「待确认」项 —— 先修，再交人。")
         return 3
+
+    if a.ack_gaps:
+        st = STAGE_BY_ID.get(a.stage or "")
+        if st is None:
+            print(f"未知阶段 {a.stage!r}；可选：{'、'.join(STAGE_BY_ID)}", file=sys.stderr)
+            return 1
+        if not a.reason:
+            print("必须给 --reason（留痕：凭什么接受这批缺口）", file=sys.stderr)
+            return 1
+        try:
+            res = ack_coverage_gaps(a.ep, st["id"], a.reason, by=a.by or "")
+        except KeyError as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            return 1
+        if not res.get("ok"):
+            print(f"· {res.get('note')}")
+            return 0
+        print(f"✓ 已确认 [阶段 {st['id']}] 的 {len(res['gaps'])} 项覆盖缺口"
+              f"（绑定缺口指纹；缺口集合一变则本次确认自动失效）")
+        return 0
 
     # 默认：跑验证
     if a.stage not in STAGE_BY_ID:

@@ -34,19 +34,19 @@ CAP = Path(__file__).resolve().parent.parent
 CAP_BOOT = '''
 
 def _cap_root() -> Path:
-    """定位 产线能力/ —— 兼容「产线/ 下的 runpy 垫片」这种跑法。
+    """定位能力仓库根 —— 兼容「产线/ 下的 runpy 垫片」这种跑法。
 
-    ⚠ 垫片的 __file__ 在 产线/ 下，向上找不到 产线能力/proj.py，故需第二条路径。
+    ⚠ 垫片的 __file__ 在 产线/ 下，向上找不到 能力仓库根的 proj.py，故需第二条路径。
     """
     here = Path(__file__).resolve()
-    for p in here.parents:                          # 真身在 产线能力/ 下
+    for p in here.parents:                          # 真身在能力仓库下
         if (p / "proj.py").exists():
             return p
-    for p in here.parents:                          # 垫片：产线/x.py → 项目根/产线能力/
+    for p in here.parents:                          # 垫片：产线/x.py → 项目根下的能力仓库
         cand = p / "产线能力"
         if (cand / "proj.py").exists():
             return cand
-    raise RuntimeError("找不到 产线能力/proj.py —— 路径真相源缺失")
+    raise RuntimeError("找不到 能力仓库根的 proj.py —— 路径真相源缺失")
 
 
 _CAP = _cap_root()

@@ -31,29 +31,40 @@ import cv2
 sys.path.insert(0, _proj_mod().LATENTSYNC_ROOT.as_posix())
 from insightface.app import FaceAnalysis  # noqa: E402
 
-E1 = Path(_proj_mod().PROJ.as_posix() + r"/成片/E1")
-PROBE = E1 / "_lipsync_probe"
-AUD = Path(_proj_mod().PROJ.as_posix() + r"/配音/E1_gptsovits")
+# ---- 用例表 = **项目侧数据包**（内容外置范式：逻辑留、内容外置）----
+# ⚠ 2026-10-01 出站泄漏扫描（preflight P4）发现本文件内联了本集**真实素材名**
+#   （镜号 + 参考音段号）。那属**内容本体**，留在能力仓库里既让仓库带项目特征，
+#   也逼着换剧时改代码。⇒ 按本项目既定范式外置：
+#     数据包 = `<项目侧>/产线/_project_data/lip_metric_cases.json`；
+#     本脚本只负责"找到并读"。**读不到就明确报错**（不猜、不静默用空表 ——
+#     空表会让整个标定"跑完 0 个用例还报成功"）。
+import json as _json
+
+_PKG = _proj_mod().PROJECT_DATA / "lip_metric_cases.json"
+if not _PKG.exists():
+    raise SystemExit(f"✗ 缺用例数据包 {_PKG} ⇒ 标定无法进行（fail-closed，不用空表兜底）")
+_C = _json.loads(_PKG.read_text(encoding="utf-8"))
+_PROJ = _proj_mod().PROJ
+E1 = _PROJ / _C["ep_dir"]
+PROBE = _PROJ / _C["probe_dir"]
+AUD = _PROJ / _C["audio_dir"]
 DIAG = PROBE / "_diag"
 FF = _proj_mod().SOFT.as_posix() + r"/ffmpeg/ffmpeg"
+
 MOUTH = list(range(52, 72))          # insightface 2d106 唇部点
 
-# (标签, 视频, 音频: "emb"=自带 / Path)
-CASES = [
-    ("T1 官方demo",        PROBE / "T1_官方demo1(真人正面).mp4", "emb"),
-    ("1-2b 原片(自带音)",  E1 / "1-2b_红果规格.mp4",            "emb"),
-    ("1-4A 原片(自带音)",  E1 / "1-4A_红果规格.mp4",            "emb"),
-    ("1-6b 原片(自带音)",  E1 / "1-6b_红果规格.mp4",            "emb"),
-    ("1-9b 原片(自带音)",  E1 / "1-9b_红果规格.mp4",            "emb"),
-    ("1-2b v2(自带音)",    PROBE / "1-2b_口型_gs1.5_v2.mp4",    "emb"),
-    ("1-4A v2(自带音)",    PROBE / "1-4A_口型_gs1.5_v2.mp4",    "emb"),
-    ("1-6b v2(自带音)",    PROBE / "1-6b_口型_gs1.5_v2.mp4",    "emb"),
-    ("1-9b v2(自带音)",    PROBE / "1-9b_口型_gs1.5_v2.mp4",    "emb"),
-    ("1-2b v2(vs台词)",    PROBE / "1-2b_口型_gs1.5_v2.mp4",    AUD / "seg_02.wav"),
-    ("1-4A v2(vs台词)",    PROBE / "1-4A_口型_gs1.5_v2.mp4",    AUD / "seg_03.wav"),
-    ("1-6b v2(vs台词)",    PROBE / "1-6b_口型_gs1.5_v2.mp4",    AUD / "seg_05.wav"),
-    ("1-9b v2(vs台词)",    PROBE / "1-9b_口型_gs1.5_v2.mp4",    AUD / "seg_08.wav"),
-]
+
+def _resolve(spec: str):
+    """用例里的相对路径 → 绝对路径；`@probe/`、`@audio/` 指到对应目录，`emb` 原样返回。"""
+    if spec == "emb":
+        return spec
+    for pre, base in (("@probe/", PROBE), ("@audio/", AUD), ("@ep/", E1)):
+        if spec.startswith(pre):
+            return base / spec[len(pre):]
+    return _PROJ / spec
+
+
+CASES = [(c["label"], _resolve(c["video"]), _resolve(c["audio"])) for c in _C["cases"]]
 
 app = FaceAnalysis(allowed_modules=["detection", "landmark_2d_106"],
                    root=_proj_mod().LATENTSYNC_ROOT.as_posix() + r"/checkpoints/auxiliary",

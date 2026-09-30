@@ -7,8 +7,8 @@ audio-conditioned latent diffusion 的 lip-sync，把「人脸区域」按台词
 再无损贴回原视频（其余像素不动）——所以不会破坏背景/服装/构图。
 
 用法：
-  python lipsync_shot.py --video 1-9b_红果规格.mp4 --audio 顾_进来别冻着.wav \
-      --out ../成片/E1/_lipsync/1-9b_lip.mp4
+  python lipsync_shot.py --video <镜号>_红果规格.mp4 --audio <角色>_<台词片段>.wav \
+      --out <成片目录>/_lipsync/<镜号>_lip.mp4
 
 要点（踩坑记录）：
   * **输出的时长 = 音频时长，不是视频时长**（latentsync/pipelines/lipsync_pipeline.py

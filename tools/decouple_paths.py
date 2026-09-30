@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+# regression: selftest
 """路径解耦 —— 把写死的 `D:\\...` 字面量换成对「路径真相源」的引用。
 
 背景（2026-09-30 实测）
@@ -14,7 +15,7 @@
   → Path(str(_proj_mod().LATENTSYNC_ROOT) + r"/checkpoints/auxiliary")
 
 本机解析值与原值**完全相同**（所以不改变任何现有行为）；
-换机后自动指向新位置（真相源 = `产线能力/proj.py`）。
+换机后自动指向新位置（真相源 = 本仓库的 `proj.py`）。
 
 不做的事
 --------
@@ -37,7 +38,7 @@ import re
 import sys
 from pathlib import Path
 
-CAP = Path(__file__).resolve().parent.parent          # 产线能力/
+CAP = Path(__file__).resolve().parent.parent          # 能力仓库/
 sys.path.insert(0, str(CAP))
 import proj  # noqa: E402  —— 供"替换后取值校验"用（证明行为等价）
 

@@ -16,8 +16,8 @@ gate_lipsync.py —— 口型同步自动门禁（行业标准 LSE-C / LSE-D）
   → 自实现 SyncNet 评估（不调用 SyncNetEval.evaluate，避免其内部 rmtree 触发沙箱批量删除保护）
 
 用法
-  python gate_lipsync.py --video 成片/E1/1-2b_红果规格.mp4
-  python gate_lipsync.py --shots 1-2b,1-4A,1-6b,1-9b --dir 成片/E1 --json out.json
+  python gate_lipsync.py --video <成片目录>/<镜号>_红果规格.mp4
+  python gate_lipsync.py --shots <镜号,镜号,...> --dir <成片目录> --json out.json
 退出码：0 = 全部 PASS；2 = 存在 FAIL（可直接接重出队列）
 """
 

@@ -25,7 +25,7 @@
 - `gate_appearance.py`
 - `_diag_L3.py`
 - `_lip_check.py`
-- `_lip_metric.py`
+- `_lip_metric.py`（**用例表已外置**到项目侧 `产线/_project_data/lip_metric_cases.json`）
 - `_scan_band.py`
 - `_test_L3_swap.py`
 

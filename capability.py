@@ -321,26 +321,18 @@ def cmd_doctor(ctx: Context, report: dict, metas: dict, args) -> int:
         #    ⭐ V4 复检（DeepSeek）指出：写后读回校验发生在**被验证方**一侧，
         #      逻辑上是"自证"，不能替代独立复核。⇒ 体检端**另外**读一遍台账，
         #      并校验每条**结构是否完整** —— 缺字段的结论**不许被当成有效结论**。
+        #    ⭐ 第六轮复检（DeepSeek#5）：这份清单**不能是体检端自己的一份副本** ——
+        #      第一版两面各写一份，放行闸那份只查 self_digest，于是"体检红、闸门绿"。
+        #      ⇒ 现在统一调 `flow.entry_defects()`（同一函数），
+        #        并由回归测试**静态断言**本文件里不再出现那份副本。
         if flow_mod is not None:
             try:
                 ent = flow_mod.all_entries()
-                need = ("status", "stage", "ep", "ts", "products", "inputs")
                 broken = []
                 for k, e in ent.items():
-                    miss = [f for f in need if f not in e]
-                    # 非 CORRUPT 的条目还必须带判据实现指纹（否则是"未经新判据校验"）
-                    if e.get("status") != "CORRUPT" and "gate_code" not in e:
-                        miss.append("gate_code")
-                    # ⭐ 第五轮复检（DeepSeek / GLM）：条目**自摘要**由写方落盘，
-                    #   体检端**独立重算**比对 —— 防"文件事后被改动/截断/手工编辑"。
-                    #   ⚠ 与"写后读回"互补而非重复：那个查"写的当时有没有被覆盖"。
-                    if e.get("status") != "CORRUPT":
-                        if "self_digest" not in e:
-                            miss.append("self_digest")
-                        elif e["self_digest"] != flow_mod._self_digest(e):
-                            miss.append("self_digest**不符**（条目被事后改动）")
+                    miss = flow_mod.entry_defects(e)
                     if miss:
-                        broken.append(f"{k}（缺 {'/'.join(miss)}）")
+                        broken.append(f"{k}（{'；'.join(miss)}）")
                 if broken:
                     print(f"  ⚠ 台账有 {len(broken)} 条**结构不完整/被改过**："
                           f"{'；'.join(broken[:3])}")
@@ -353,28 +345,78 @@ def cmd_doctor(ctx: Context, report: dict, metas: dict, args) -> int:
                 else:
                     print(f"  · 台账 {len(ent)} 条结构完整，自摘要独立复核一致")
 
-                # ③c **判据覆盖缺口**（指纹定义曾加宽）：不判 STALE，但**必须可见**。
-                #    ⭐ 第五轮复检（三家一致）把"加宽定义 ⇒ 全表作废"判为痛点。
-                #      放宽之后**不能**顺手把缺口藏起来 —— 那只是把"红色可闻"
-                #      换成"绿色静默"。⇒ 这里显式列出，并指向差分重验通道。
+                # ③c **未闭合的判据覆盖缺口 = 不放行**（第六轮复检纠正）
+                #    ⚠ 上一轮把它做成信息级 → 成了"**已知缺口下的绿灯**"：
+                #      存在缺口的阶段旧结论照样过放行闸。现在它与放行闸一致：**阻断**。
                 gapped = []
                 for k, e in ent.items():
                     if e.get("status") != "PASS":
                         continue
                     gaps = flow_mod.coverage_gaps(e)
-                    if gaps:
+                    ack = e.get("gaps_acked") or {}
+                    if gaps and ack.get("gap_digest") != flow_mod._gap_digest(gaps):
                         gapped.append(f"{k}（{len(gaps)} 项）")
                 if gapped:
-                    print(f"  ⚠ 台账 {len(gapped)} 条的判据覆盖有缺口（指纹定义后加宽）："
+                    print(f"  ⚠ 台账 {len(gapped)} 条的判据覆盖缺口**未闭合**："
                           f"{'、'.join(gapped[:4])}")
-                    print("      → 不判 STALE（只是「当时少看了几个文件」），"
-                          "但建议跑 `flow.py --rebuild` 做**差分重验**")
-                    notes.append(f"判据覆盖缺口 {len(gapped)} 条（"
-                                 f"{'、'.join(gapped[:4])}）→ 建议 --rebuild 差分复核")
+                    print("      → 这**阻断放行**（不是提示）。修法二选一且都留痕："
+                          "`flow.py --rebuild`（差分重验）/ `--ack-gaps`（显式确认，绑定本次缺口集合）")
+                    problems.append(
+                        f"判据覆盖缺口未闭合 {len(gapped)} 条（{'、'.join(gapped[:4])}）"
+                        f"→ 放行总闸会判 GAPPED、**不放行**（修法：--rebuild 或 --ack-gaps）")
+
+                # ③d **动态构造的路径读取**：属已知的判据覆盖边界 —— 必须**说出来**，
+                #    不能因为"静态定不到目标"就当它不存在。
+                try:
+                    dyn = flow_mod.dyn_path_reads()
+                    if dyn:
+                        print(f"  · 判据里有 {len(dyn)} 处**动态构造**的路径读取"
+                              f"（模板已进指纹；但**解析目标未被静态确定**）：")
+                        for d in dyn[:3]:
+                            print(f"      {d[:110]}")
+                        notes.append(
+                            f"判据含 {len(dyn)} 处动态路径读取：模板变化会触发失效，"
+                            f"但**目标文件本身不在此指纹内**（已知覆盖边界）")
+                except Exception as exc:                      # noqa: BLE001
+                    notes.append(f"动态路径模板检查失败（{type(exc).__name__}: {exc}）")
+
+                # ③e **体检面 ⇄ 放行闸 一致性**（第六轮复检 · DeepSeek#5）
+                #    "体检红 ⇒ 禁止交付"必须是一条**可执行断言**，不能只是文档里的约定
+                #    （否则就是"把判据写进注释"——注释不会被强制执行，也不会失败）。
+                #    做法：对台账里出现过的每一集，**真的调一次放行总闸**，
+                #    再核对：体检判"该条目不可用"的，闸门必须**不是 PASS**。
+                #    ⚠ 只断言这一个方向。反向**不应该**成立：闸门还看"当前产物指纹"
+                #      （产物变了 ⇒ STALE），那是体检面看不到的输入 ——
+                #      硬要求对称会把"闸门更严"错判成不一致，制造假红。
+                try:
+                    blocked = {(e.get("ep"), e.get("stage"))
+                               for e in ent.values() if flow_mod.entry_defects(e)}
+                    eps = sorted({e.get("ep") for e in ent.values() if e.get("ep")})
+                    mism = []
+                    for _ep in eps:
+                        try:
+                            _ok, _rows = flow_mod.ready(_ep)
+                        except Exception as exc:              # noqa: BLE001
+                            notes.append(f"放行闸一致性核对：ep{_ep} 取闸门结论失败"
+                                         f"（{type(exc).__name__}: {exc}）")
+                            continue
+                        for r in _rows:
+                            if (_ep, r.get("id")) in blocked and r.get("status") == "PASS":
+                                mism.append(f"ep{_ep} 阶段{r.get('id')}")
+                    if mism:
+                        problems.append(
+                            f"**体检面与放行闸不一致**：{len(mism)} 处体检判「不可用」"
+                            f"却被闸门放行（{'、'.join(mism[:5])}）⇒ "
+                            f"这就是「体检红却仍可交付」，两个面已经漂移")
+                    else:
+                        print(f"  · 体检面 ⇄ 放行闸一致：体检判不可用的条目，闸门均未放行"
+                              f"（核对 {len(eps)} 集 / {len(blocked)} 条阻断项）")
+                except Exception as exc:                      # noqa: BLE001
+                    notes.append(f"体检面⇄放行闸一致性检查失败（{type(exc).__name__}: {exc}）")
             except Exception as exc:                          # noqa: BLE001
                 notes.append(f"台账结构复核失败（{type(exc).__name__}: {exc}）")
 
-        # ③d **台账锁残留**（第五轮复检 · DeepSeek）：`_EntryLock` 在"身份判不出"时
+        # ③f **台账锁残留**（第五轮复检 · DeepSeek）：`_EntryLock` 在"身份判不出"时
         #    要等到 timeout×10 才夺锁 —— 这是**刻意**用可用性换"不误夺活锁"。
         #    但那个代价必须**可观测**，否则夜里一个残缺锁文件就能让写入按设计卡住，
         #    而没有任何地方看得出来。

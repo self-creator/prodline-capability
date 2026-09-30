@@ -41,17 +41,48 @@ def base_of(prob_line: str) -> str:
 
 print("═══ 口型链命名一致性测试 ═══")
 
+# ---- 0) 期望集**现推自项目侧数据**，本文件不写任何真实镜号 ----
+# ⚠ 纪律（同 `_test_content_decoupled.py`）：守卫/测试文件自己也不得出现内容串。
+#   旧版把本集 4 个说话镜号写死在断言里 ⇒ 换个集就得改测试，而且把内容带进了能力仓库。
+#   ⇒ 改成：说话镜集合从**项目侧** `产线/shots_manifest.json` 现推，
+#     装配侧镜号从**数据包**现推，两者的交集就是期望集（两个独立来源 ⇒ 非自证）。
+import json as _json                                        # noqa: E402
+
+_MAN = A.ROOT / "产线" / "shots_manifest.json"
+SPEAKS = {it["shot"] for it in _json.loads(_MAN.read_text(encoding="utf-8"))["items"]
+          if it.get("speak")}
+
+
+def _slot_base(c: str) -> str:
+    """装配侧候选素材 → 镜号（与 `precheck_lipsync` 的取法**同规则、独立实现**）。"""
+    b = Path(c).name
+    if b.lower().endswith(".mp4"):
+        b = b[:-4]
+    if b.endswith(A.SPEC_SUFFIX):
+        b = b[: -len(A.SPEC_SUFFIX)]
+    return b
+
+
+EXPECT = sorted({_slot_base(c)
+                 for (name, kind, d, src, label, note) in A.T if kind == "video"
+                 for c in (list(src) if isinstance(src, (list, tuple)) else [src])
+                 if _slot_base(c) in SPEAKS})
+print(f"\nT0 期望集现推自项目侧数据：说话镜 ∩ 装配表 T = {len(EXPECT)} 个")
+ck("期望集非空（空集 ⇒ 下面的断言恒真）", len(EXPECT) > 0, str(EXPECT))
+
 # ---- 1) sr_variant 纯函数：`_口型` 必须插在规格后缀**之前** ----
-print("\nT1 sr_variant 命名规则")
+# ⭐ 这一段用**合成镜号**（`7-3z`）：它测的是**字符串规则**，与具体哪个镜号无关，
+#    而合成号还额外证明了"命名规则不依赖真实素材"。
+print("\nT1 sr_variant 命名规则（合成镜号）")
 ck("lip 版 = <base>_口型_红果规格.mp4",
-   A.sr_variant("1-2b_红果规格.mp4", "lip") == "_sr/1-2b_口型_红果规格.mp4",
-   A.sr_variant("1-2b_红果规格.mp4", "lip"))
+   A.sr_variant("7-3z_红果规格.mp4", "lip") == "_sr/7-3z_口型_红果规格.mp4",
+   A.sr_variant("7-3z_红果规格.mp4", "lip"))
 ck("plain 版 = <base>_红果规格.mp4",
-   A.sr_variant("1-2b_红果规格.mp4", "plain") == "_sr/1-2b_红果规格.mp4",
-   A.sr_variant("1-2b_红果规格.mp4", "plain"))
-ck("`-ref` 变体保号（1-5a-ref → _sr/1-5a-ref_口型_红果规格.mp4）",
-   A.sr_variant("1-5a-ref_红果规格.mp4", "lip") == "_sr/1-5a-ref_口型_红果规格.mp4",
-   A.sr_variant("1-5a-ref_红果规格.mp4", "lip"))
+   A.sr_variant("7-3z_红果规格.mp4", "plain") == "_sr/7-3z_红果规格.mp4",
+   A.sr_variant("7-3z_红果规格.mp4", "plain"))
+ck("`-ref` 变体保号（7-3z-ref → _sr/7-3z-ref_口型_红果规格.mp4）",
+   A.sr_variant("7-3z-ref_红果规格.mp4", "lip") == "_sr/7-3z-ref_口型_红果规格.mp4",
+   A.sr_variant("7-3z-ref_红果规格.mp4", "lip"))
 ck("不带规格后缀时退化为 <stem>_口型.mp4",
    A.sr_variant("foo.mp4", "lip") == "_sr/foo_口型.mp4",
    A.sr_variant("foo.mp4", "lip"))
@@ -61,35 +92,39 @@ ck("不带规格后缀时退化为 <stem>_口型.mp4",
 print("\nT2 门禁受检对象 = 装配表 T（不是另立清单）")
 probs, warns = A.precheck_lipsync()
 got = sorted(base_of(p) for p in probs)
-ck("报出全部说话镜（1-2b/1-4A/1-6b/1-9b）",
-   got == ["1-2b", "1-4A", "1-6b", "1-9b"], got)
-ck("无『核不了』提示（本集说话镜都在 T 里）", warns == [], warns)
+ck(f"报出全部说话镜（{len(EXPECT)} 个，现推自项目数据）", got == EXPECT, got)
+ck("**且不含**非说话镜（受检面没有外溢）", set(got) <= SPEAKS, got)
+ck("无『核不了』提示（说话镜都在 T 里）", warns == [], warns)
 
 # ---- 3) 临时 EP 模拟 _sr/ 存在：三方必须指向同一文件 ----
 print("\nT3 生成方 / 取用方 / 门禁方 同名（核心不变量）")
+ONE = next((e for e in EXPECT if e.count("-") == 1), EXPECT[0])
+# 槽号 = 镜号去掉字母变体后缀（`1-2b` → `1-2`）；优先挑**无 `-ref` 后缀**的那个，
+# 免得把"变体保号"这条规则的边界耦合进本用例。
+SLOT = "-".join(ONE.split("-")[:2])
 tmp = Path(tempfile.mkdtemp(prefix="sr_test_"))
 try:
     (tmp / "_sr").mkdir()
-    lip = tmp / "_sr" / "1-2b_口型_红果规格.mp4"
+    lip = tmp / "_sr" / f"{ONE}_口型_红果规格.mp4"
     lip.write_bytes(b"x")
     saved = A.EP
     A.EP = tmp
     try:
-        got_src = A.resolve_src("1-2", "1-2b_红果规格.mp4")
+        got_src = A.resolve_src(SLOT, f"{ONE}_红果规格.mp4")
         ck("resolve_src 取到口型版", got_src == lip, str(got_src))
 
-        names = A.resolve_slot_names("1-2", "1-2b_红果规格.mp4")
-        ck("resolve_slot_names 与之一致", names == ["_sr/1-2b_口型_红果规格.mp4"], names)
+        names = A.resolve_slot_names(SLOT, f"{ONE}_红果规格.mp4")
+        ck("resolve_slot_names 与之一致", names == [f"_sr/{ONE}_口型_红果规格.mp4"], names)
 
         probs2, _ = A.precheck_lipsync()
         got2 = sorted(base_of(p) for p in probs2)
-        ck("门禁随 _sr/ 正确消警（1-2b 不再报）",
-           got2 == ["1-4A", "1-6b", "1-9b"], got2)
+        ck("门禁随 _sr/ 正确消警（该镜不再报）",
+           got2 == [g for g in EXPECT if g != ONE], got2)
 
         # 决定性判据：门禁**期待的文件名** == 取用方**实际取到的文件名**
         ck("门禁期待名 == 取用实得名（fail-open 回归防线）",
-           Path(A.sr_variant("1-2b_红果规格.mp4", "lip")).name == got_src.name,
-           f"{A.sr_variant('1-2b_红果规格.mp4','lip')} vs {got_src.name}")
+           Path(A.sr_variant(f"{ONE}_红果规格.mp4", "lip")).name == got_src.name,
+           f"{A.sr_variant(f'{ONE}_红果规格.mp4','lip')} vs {got_src.name}")
     finally:
         A.EP = saved
 finally:

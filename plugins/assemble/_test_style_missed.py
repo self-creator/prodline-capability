@@ -91,8 +91,8 @@ ck("1-5a-ref_红果规格.mp4 命中且 seg=1-5a-ref",
    "旧正则此处**不匹配** → 假绿根因")
 ck("1-5a_红果规格.mp4 命中且 seg=1-5a",
    (lambda m: bool(m) and m.group("seg") == "1-5a")(VID_RE.match("1-5a_红果规格.mp4")))
-ck("1-4A_红果规格.mp4 命中且 seg=1-4A（大写后缀）",
-   (lambda m: bool(m) and m.group("seg") == "1-4A")(VID_RE.match("1-4A_红果规格.mp4")))
+ck("9-8A_红果规格.mp4 命中且 seg=9-8A（大写后缀）",
+   (lambda m: bool(m) and m.group("seg") == "9-8A")(VID_RE.match("9-8A_红果规格.mp4")))
 ck("1-4cond_红果规格.mp4 **不**命中（experiment，无 - 分隔）",
    VID_RE.match("1-4cond_红果规格.mp4") is None)
 ck("1-9b_红果规格.legacy_realistic.mp4 **不**命中（隔离改名版）",
