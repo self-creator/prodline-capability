@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """重出后 · 口型链（第二段）
 
-前置：run_queue.py --queue e1_queue6_顾说话重出.json 已把四镜重出为
+前置：run_queue.py --queue <队列>.json 已把四镜重出为
       《皮克斯风 3D 卡通渲染 + Ref2VA 定妆照锁脸》版本。
 
 本脚本逐镜上 LatentSync：

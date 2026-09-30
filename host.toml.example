@@ -1,0 +1,35 @@
+# 使用方配置示例 —— 复制成 `host.toml`（**同名、不带 .example**）再按本机实际填。
+#
+# 为什么需要它
+# ------------
+# 本仓库是**通用产品**：它不知道自己被哪个项目使用，也**不写死任何本机盘符**。
+# 所有"外部根"必须由使用方显式给定，否则 proj.py **当场报错**（不猜）。
+# 报错是故意的 —— "看着合理、实则全错"的路径会一路传到成片环节才暴露。
+#
+# 解析优先级（每个键各自判定）
+# --------------------------
+#   ① 环境变量（最高优先，便于临时切换 / CI）
+#        PRODLINE_PROJECT / PRODLINE_SOFT / PRODLINE_CODE / PRODLINE_TOOLS
+#   ② 本文件 host.toml 的 [paths]
+#   ③ project.txt（**只针对 project_root** 的简化形式：一行纯文本）
+#   ④ 兼容旧布局：本仓库恰是 `<项目根>/` 下的一个子目录（带判据）
+#   ⑤ 都不成立 → 报错
+#
+# 本文件与 project.txt 都**不进 git**（属使用方配置，每台机器可能不同）。
+
+[paths]
+
+# 项目根：包含 `产线/` `成片/` `配音/` `角色库/` `场景库/` `编剧/` `分镜/` 的目录。
+# 能力仓库按这套目录约定去读写项目内容。
+project_root = "<项目根路径，例如 /path/to/your-drama-project>"
+
+# 外部软件安装根：H3 / ComfyUI / LatentSync / vsr / ffmpeg / GPT-SoVITS 等都装在这下面。
+# 各运行时默认按此派生（如 <soft_root>/MinimaxH3-ONNX）；要单独指定可另设环境变量
+# PRODLINE_H3 / PRODLINE_COMFY / PRODLINE_LATENTSYNC / PRODLINE_VSR。
+soft_root = "<外部软件安装根，例如 /opt/soft 或 D:/soft>"
+
+# 自研代码 / 工具仓根：boot launcher、备份工具、交叉复检工具等住在这里。
+code_root = "<自研代码根，例如 /path/to/code>"
+
+# 外部素材根：语音数据集、参考素材等（体量大、不进项目仓库的那类）。
+tools_root = "<外部素材根，例如 /path/to/tools>"

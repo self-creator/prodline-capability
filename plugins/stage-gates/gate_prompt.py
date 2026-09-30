@@ -38,9 +38,9 @@ gate_prompt.py —— 第 5.5 关「出片输入门禁」（队列 → prompt �
 纯规则、纯 CPU、零 API、不占 GPU，<0.1 秒。
 
 用法：
-    P="<HOME>/.workbuddy/binaries/python/versions/3.13.12/python.exe"
-    "$P" gate_prompt.py --queue 产线/e1_queue8_全量卡通重做.json \
-        --script 编剧/分集剧本/第01集_再吃一碗就旺了_完整剧本.md --ep 1 \
+    P="<python>"
+    "$P" gate_prompt.py --queue 产线/<队列>.json \
+        --script <剧本>.md --ep 1 \
         --style-hint "3D卡通" --json
 
 退出码：0 = 无 FAIL | 1 = 用法错误 | 2 = 存在 FAIL
@@ -98,7 +98,7 @@ def base_of(s: str) -> str:
 
 
 def resolve(p) -> Path:
-    """相对路径两种基准都试：项目根（`编剧/xx.md`）与 产线/（`e1_queue8.json`）。
+    """相对路径两种基准都试：项目根（`编剧/xx.md`）与 产线/（`<队列>.json`）。
 
     与 `run_queue.py` 的 `PROJ/'产线'/qpath` 对齐 —— 否则同一份队列，
     跑 run_queue 能找到、单跑 gate_prompt 却报「文件不存在」（2026-09-29 踩到）。
@@ -162,7 +162,7 @@ def check_refs(shot: str, refs, bare_collector: list | None = None) -> list[dict
     """校验队列项的 `ref` 参考图列表。
 
     为什么值得单列一条闸：**H3 的 Ref2VA 是按传入顺序吃参考图的**。
-    我们此前的写法是裸路径数组（`["角色库/年糕/参考图/00-定妆照.png", ...]`），
+    我们此前的写法是裸路径数组（`["角色库/小兽主角/参考图/00-定妆照.png", ...]`），
     顺序与角色**没有任何机制可校验** —— 有人调整数组顺序、或换进别的角色的图，
     生成结果会「串味」，而**没有任何东西会报错**（2026-09-29 从外部 QC 库对照发现）。
 
@@ -405,7 +405,7 @@ def main() -> int:
         else:
             print("→ 无 FAIL，可启动队列")
 
-    outdir = HERE / "_prompt_gate"
+    outdir = _proj_mod().WORKSPACE / "_prompt_gate"
     outdir.mkdir(exist_ok=True)
     (outdir / f"{qp.stem}_promptgate.json").write_text(
         json.dumps(summ, ensure_ascii=False, indent=2) + "\n",

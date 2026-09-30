@@ -33,6 +33,7 @@
 - `trim_seeds.py`
 - `probe_audio.py`
 - `fetch_bgm.py`
+- `_test_voice_decoupled.py`
 
 ## 要点与坑
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""《<PROJECT>》短剧产线能力 —— 统一入口（装配器）
+"""短剧产线能力 —— 统一入口（装配器）
 
     python capability.py list                   # 这台机器实际会挂载哪些能力
     python capability.py info qc-gate           # 某个能力的元数据与命令
@@ -169,6 +169,31 @@ def cmd_doctor(ctx: Context, report: dict, metas: dict, args) -> int:
     running, why = locks.production_running()
     print(f"  队列在跑: {running}  （{why}）")
     print(f"  .keeper_lock: {locks.keeper.describe()}")
+
+    # ---- 工作流验证：**"没验证"必须看得见**（2026-10-01 V2 三模型复检一致指出）----
+    # 旧设计里"找不到工作流插件就静默跳过" = 闸门可被静默关掉（fail-open）。
+    # 现在的约定：跳过就留痕（`flow.verify_missing`），**这里必须把它报出来** ——
+    # 否则"留了痕但没人看"等于没留。
+    print("== 工作流验证 ==")
+    try:
+        ev = ctx.get("events")
+        rows = ev.read() if ev else []
+        missing = [r for r in rows if r.get("event") == "flow.verify_missing"]
+        bad = [r for r in rows if r.get("event") == "verify.error"]
+        if missing:
+            last = missing[-1]
+            print(f"  ⚠ {len(missing)} 次「完成即验证」**未执行**"
+                  f"（最近 {last.get('ts')}　阶段 {last.get('stage')}　{last.get('reason')}）")
+            problems.append(
+                f"工作流验证有 {len(missing)} 次未执行 —— 那几批产物**没验证过**就流向了人前")
+        else:
+            print("  · 无「未执行的验证」记录")
+        if bad:
+            print(f"  ⚠ {len(bad)} 次订阅者异常（详见事件日志）")
+            problems.append(f"工作流订阅者异常 {len(bad)} 次")
+    except Exception as exc:                                  # noqa: BLE001
+        print(f"  · 事件服务不可用（{type(exc).__name__}）—— 无法查「未执行的验证」")
+        problems.append("事件服务不可用 → 无法确认「完成即验证」是否真的执行过")
 
     print("== 结论 ==")
     for n in notes:

@@ -28,7 +28,7 @@
 ## 二、执行前（基线）
 
 ```bash
-cd <CODE>/prodline-capability
+cd <能力仓库根>
 git rev-parse --short HEAD        # ← 记下回滚点
 git status --short                # 应干净；有改动先提交或 stash
 python tools/selftest_kernel.py   # 应 15 条全绿
@@ -103,9 +103,9 @@ git add -A && git commit -m "..."   # 每步一次提交，便于二分回滚
 
 **复跑队列**（确认端到端）：
 ```bash
-cd <PROJECTS>/<PROJECT>/产线
-python run_queue.py --queue e1_queue8_全量卡通重做.json --skip-finish \
-    --script 编剧/分集剧本/第01集_再吃一碗就旺了_完整剧本.md --style-hint 3D卡通
+cd <项目根>/产线
+python run_queue.py --queue <队列>.json --skip-finish \
+    --script <剧本>.md --style-hint 3D卡通
 ```
 ⚠️ 启动后**盯 5 分钟**：
   · `.gpu_lock` 内容应为**三行**（pid / 出生指纹 / 人可读时间）
@@ -120,7 +120,7 @@ python run_queue.py --queue e1_queue8_全量卡通重做.json --skip-finish \
 ```bash
 FAKE="C:/tmp/prodline-fakehost"
 rm -rf "$FAKE"; mkdir -p "$FAKE"
-cp -r <CODE>/prodline-capability "$FAKE/prodline-capability"
+cp -r <能力仓库根> "$FAKE/prodline-capability"
 rm -rf "$FAKE/prodline-capability/.git"
 cd "$FAKE/prodline-capability"
 
@@ -128,10 +128,10 @@ cd "$FAKE/prodline-capability"
 #   所以这一步要验证的恰恰是「不指定 → 明确报错」「指定 → 正确解析」：
 rm -f project.txt; unset PRODLINE_PROJECT
 python proj.py                    # ✗ 应**报错**「项目根未定」← 这是对的，不是 bug
-printf '<PROJECTS>/<PROJECT>\n' > project.txt
-python proj.py                    # ✓ project_root 应 = <PROJECTS>/<PROJECT>
+printf '<项目根>\n' > project.txt
+python proj.py                    # ✓ project_root 应 = <项目根>
 python capability.py doctor       # 14 插件全挂载；项目根标「已显式指定」
-python capability.py run bootstrap-probe   # scriptable 层应就位（外部软件仍在本机 D:/soft）
+python capability.py run bootstrap-probe   # scriptable 层应就位（外部软件仍在本机 <SOFT>）
 python plugins/queue-runner/run_queue.py --help     # ← 能加载 = 换机可用（关键）
 
 ```
@@ -143,18 +143,26 @@ python plugins/queue-runner/run_queue.py --help     # ← 能加载 = 换机可�
 
 ## 附录 B：内容搬迁清单（第 4 项）
 
-### A 类 —— 可移（**无运行时引用**，仅迁移工具清单提到）
+### A 类 —— ✅ **2026-10-01 已移出**（无运行时引用）
 
-| 文件 | 性质 |
-|---|---|
-| `plugins/assemble/_build_e1_v3.py` | E1 镜头 prompt 生成（一次性构建） |
-| `plugins/assemble/_build_subs.py` | E1 字幕生成 |
-| `plugins/assemble/_chain_e1_finish.py` | E1 收尾链 |
-| `plugins/assemble/_patch_boards.py` | 分镜表补丁 |
+| 原位置 | 性质 | 现位置 |
+|---|---|---|
+| `plugins/assemble/_build_e1_v3.py` | 镜头 prompt + 队列生成（**内容本体**） | `<项目根>/产线/_project_scripts/` |
+| `plugins/assemble/_build_subs.py` | 台词字幕 SRT/ASS 生成 | 同上 |
+| `plugins/assemble/_chain_e1_finish.py` | 队列接续守护 | 同上 |
+| `plugins/assemble/_patch_boards.py` | 分镜表补场景编号 | 同上 |
 
-目标：`产线/_project_data/build/`。移后需在 `产线侧` 留 README 说明用途。
+**为什么放 `_project_scripts/` 而不是原计划的 `_project_data/build/`**：
+`_project_data/` 的定位是**数据**（JSON 数据包），而这四个是**代码**。混在一起会让
+"内容外置范式（数据包 = `_project_data/<域>.json`）"的判据含糊。故另开一处放**项目专有的脚本**。
 
-### B 类 —— **需拆解重构**（✅ 2026-09-30 已完成，见 SCOPE §6.4）
+**搬迁时改了什么**：只改了一处 —— 原来它们靠 `_proj_mod()` 向上找**能力仓库**的 `proj.py`；
+现在它们住在项目里，改为**自包含定位**（向上找到含 `产线/` 的目录 = 项目根，可用
+`PRODLINE_PROJECT` 覆盖）。`_chain_e1_finish.py` 另需借能力仓库的 `run_queue.py`，
+改用 `PRODLINE_CAPABILITY` 显式给定（找不到就报错，不猜）。
+逻辑一行未动。顺带给 `_patch_boards.py` 补了 `__main__` 守卫（它原先**一 import 就改写分镜表**）。
+
+### B 类 —— ✅ 2026-09-30 已完成（见 SCOPE §6.4）
 
 | 文件 | 做了什么 |
 |---|---|

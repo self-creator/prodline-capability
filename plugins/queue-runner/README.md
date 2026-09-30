@@ -12,15 +12,17 @@
 
 ## 命令
 
-- `capability.py run queue -- <参数>` — 跑一个队列 JSON（例：run queue -- --queue e1_queue8_全量卡通重做.json）（`run_queue.py`）
+- `capability.py run queue -- <参数>` — 跑一个队列 JSON（例：run queue -- --queue <队列>.json）（`run_queue.py`）
 - `capability.py run queue-when-idle -- <参数>` — 等 GPU 空闲后再投队列（`_start_queue_when_idle.py`）
 
 ## 文件
 
 - `run_queue.py`
 - `_start_queue_when_idle.py`
-- `_watch_pilot.py`
-- `_watch_1-4A_appearance.py`
+
+> **一次性哨兵不在本仓库**（"等某个镜号重出落地 → 自动跑某某门禁"那类）。
+> 它们绑死具体镜号与扫描带，属项目内容 ⇒ 已归位到项目侧 `<项目根>/产线/_project_scripts/`。
+> 通用化的部分（队列本身、GPU 空闲后再投）留在这里。
 
 ## 要点与坑
 

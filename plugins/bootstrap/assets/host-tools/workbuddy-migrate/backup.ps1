@@ -3,21 +3,21 @@
   ------------------------------------------------------------
   用法（PowerShell 5.1 可直接运行，或双击 backup.bat）：
     .\backup.ps1
-        # 备份到本地 <CODE>\workbuddy-migrate\backup
+        # 备份到本地 <本工具目录>\backup
         # 并自动找 U 盘（按"哪个盘下有 WorkBuddy-Backup"认盘），写到 <U盘>:\WorkBuddy-Backup
 
-    .\backup.ps1 -Removable "F:\"
+    .\backup.ps1 -Removable "<U盘>:\"
         # 显式指定 U 盘盘符
 
     .\backup.ps1 -NoRemovable
         # 只备份到本地，不动 U 盘
 
-    .\backup.ps1 -Workspace "D:\soft" -Workspace2 "<PROJECTS>"
+    .\backup.ps1 -Workspace "<软件根>" -Workspace2 "<自研代码根>"
         # 一并备份这些工作区下的 .workbuddy\memory（项目日志 + 项目记忆）
         # 自 2026-09-29 起 Workspace/Workspace2 支持逗号分隔多值，例如：
-        #   -Workspace "D:\soft" -Workspace2 "<PROJECTS>,D:\WorkBuddy\提示词"
+        #   -Workspace "<软件根>" -Workspace2 "<自研代码根>,<提示词库>"
 
-    .\backup.ps1 -Projects "<PROJECTS>\<PROJECT>"
+    .\backup.ps1 -Projects "<项目根>"
         # 把「有 .git 的项目」打成 git bundle 一并备份（单文件、可 clone 恢复）
         # ⚠ 体积取决于 **git 历史**：.gitignore 只挡未来，历史里提交过的媒体照样进 bundle。
         #   本项目实测 .git 508MB（含历史 BGM/成片/参考图），故 bundle 约 507MB。
@@ -37,10 +37,10 @@
   的 DriveType=2 筛不到它，所以认盘逻辑改成"找哪个盘下有 WorkBuddy-Backup"。
 #>
 param(
-  [string]$Local       = "<CODE>\workbuddy-migrate\backup",
+  [string]$Local       = (Join-Path $PSScriptRoot "backup"),
   [string]$Removable   = "",
   [switch]$NoRemovable = $false,
-  [string]$Workspace   = "D:\soft",
+  [string]$Workspace   = $env:PRODLINE_SOFT,    # 未设则跳过"工作区记忆"备份
   [string]$Workspace2  = "",
   [string]$Projects    = ""
 )
@@ -284,7 +284,7 @@ if (-not $NoRemovable) {
     }
   } else {
     Write-Host "!! 没找到 U 盘（未发现带 WorkBuddy-Backup 的盘符），本次只备份到本地。" -ForegroundColor Yellow
-    Write-Host "   插上 U 盘后可用 .\backup.ps1 -Removable `"F:\`" 指定。" -ForegroundColor Yellow
+    Write-Host "   插上 U 盘后可用 .\backup.ps1 -Removable `"<U盘>:\`" 指定。" -ForegroundColor Yellow
   }
 }
 

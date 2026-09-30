@@ -30,8 +30,8 @@ gate_seam.py —— 阶段 8a「拆段接缝一致性」（**同镜拆段之间*
 
 **接缝有两种，判据必须分流（2026-09-29 实测推翻了初版一刀切判据）**：
   E1 抽帧人眼核实后发现：8 个"拆段"里**绝大多数不是"同一连续镜头分段"，而是"同一镜号内的多个镜头"**——
-  例如 1-4A(顾长守) / 1-4B(年糕) 是分镜明写的「**节奏快切 2 个角度**」；
-  1-9a(年糕) / 1-9b(顾长守) 是按口型纪律「**切到说话人**」拆的两个镜头。
+  例如 1-4A(主角) / 1-4B(小兽主角) 是分镜明写的「**节奏快切 2 个角度**」；
+  1-9a(小兽主角) / 1-9b(主角) 是按口型纪律「**切到说话人**」拆的两个镜头。
   它们的色调本来就该**跳**（硬切），初版拿"色调必须连续"去判 → **3 条全是误报**。
   → 与「剧本可静帧 vs 逐场【静】」同源：**同一个"拆段"符号承载两种语义**。故按声明分流：
 
@@ -312,7 +312,7 @@ def main():
                     help="队列 JSON（**权威段清单**；prompt_*.txt 被清理后声明对账仍可用）")
     a = ap.parse_args()
 
-    tpath = _rp(a.types) if a.types else (HERE / "seam_types.json")
+    tpath = _rp(a.types) if a.types else (PROJ / "产线" / "seam_types.json")
     typ = {}
     if tpath.is_file():
         raw = json.loads(tpath.read_text(encoding="utf-8"))
@@ -324,7 +324,7 @@ def main():
     if not shots_dir.is_dir():
         print(f"[ERR] 成片段目录不存在：{shots_dir}", file=sys.stderr)
         return 1
-    out_dir = _rp_out(a.json_dir) if a.json_dir else (HERE / "_seam")
+    out_dir = _rp_out(a.json_dir) if a.json_dir else (_proj_mod().WORKSPACE / "_seam")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     segs = scan_segments(shots_dir, a.ep)
@@ -345,7 +345,8 @@ def main():
     if typ:
         print(f"类型声明：{tpath}（{len(typ)} 组）")
     else:
-        print(f"⚠ 未找到类型声明 {tpath} —— **全部按 CONT（连续）处理，CUT 硬切会误报**")
+        print(f"⚠ 未找到类型声明 {tpath} —— **本批接缝一律记 UNVERIFIED（未判定）**，rc≥3。")
+        print("   （旧版只警告、不改 rc，会让「该跳的没跳」被读成「连续正常」＝ 假绿）")
     print(f"扫到正式段 {len(segs)} 个；已排产声明段 {len(declared)} 个{qsrc}")
     print(f"拆段镜 {len(multi)} 个（{sorted(multi)}）")
     print(f"可检查接缝 {len(pairs)} 条；因缺素材无法配对 {len(isolated)} 组")
@@ -368,7 +369,7 @@ def main():
     print()
 
     tmp = Path(tempfile.mkdtemp(prefix="seam_"))
-    rows, nf, nw, ni = [], 0, 0, 0
+    rows, nf, nw, ni, nunv = [], 0, 0, 0, 0
     checked_shots = {s for s, _, _ in pairs}
 
     for shot, na, nb in pairs:
@@ -397,7 +398,9 @@ def main():
 
         def bump(lv):
             nonlocal st
-            rank = {"PASS": 0, "INFO": 1, "WARN": 2, "FAIL": 3}
+            # UNVERIFIED 排在 WARN 之上、FAIL 之下："没判定"比"可疑"更该被看见，
+            # 但真正的 FAIL 仍然最重（判据铁律：FAIL 只留给客观缺陷）。
+            rank = {"PASS": 0, "INFO": 1, "WARN": 2, "UNVERIFIED": 3, "FAIL": 4}
             if rank[lv] > rank[st]:
                 st = lv
 
@@ -436,9 +439,17 @@ def main():
         if not msgs:
             msgs.append(f"接缝正常（色调 {ts:.3f} / 亮度差 {dv:.3f} / 帧差 {dd:.4f}）")
         if unk:
-            msgs.append("（⚠ 无类型声明，已按 CONT 处理 —— 请补 seam_types.json）")
+            # ⭐ **缺声明 = 判据无根据**（2026-10-01 三模型交叉复检一致指出，属真缺陷）。
+            #    旧版只 print 一句警告、**不影响 rc** —— 于是"按 CONT 判过了"被当成
+            #    "验证通过"。而声明表缺失时，本应 CUT 的接缝按 CONT 判会**假绿**：
+            #    "该跳的没跳"（疑漏拍/重复）被读成"连续镜头正常"。
+            #    ⇒ 缺声明一律记 UNVERIFIED，与"配对失败 / 整组缺素材"**同权** → rc≥3。
+            bump("UNVERIFIED")
+            msgs.append("（⚠ 无类型声明 → **本接缝未判定**，请补 产线/seam_types.json）")
         if st == "FAIL":
             nf += 1
+        elif st == "UNVERIFIED":
+            nunv += 1
         elif st == "WARN":
             nw += 1
         rows.append((shot, na, nb, st, f"{stype}｜" + "；".join(msgs),
@@ -467,7 +478,7 @@ def main():
         "types_file": str(tpath), "types": typ,
         "n_segments": len(segs), "n_declared": len(declared),
         "n_split_shots": len(multi),
-        "n_pairs": len(pairs), "FAIL": nf, "WARN": nw,
+        "n_pairs": len(pairs), "FAIL": nf, "WARN": nw, "UNVERIFIED": nunv,
         "unchecked_pairs": ni, "blind_groups": n_blind,
         "unchecked": ni + n_blind,
         "stills": sorted(stills),
@@ -475,7 +486,7 @@ def main():
         "groups": groups,
         "blind": [{"shot": s, "segments": names, "reason": why} for s, names, why in isolated],
         "seams": [
-            {"shot": s, "type": typ.get(s, "CONT"), "a": na, "b": nb,
+            {"shot": s, "type": typ.get(s) or "(未声明)", "a": na, "b": nb,
              "status": st, "msg": msg, "metrics": m}
             for s, na, nb, st, msg, m in rows
         ],
@@ -483,10 +494,11 @@ def main():
     outp = out_dir / f"E{a.ep}_seam.json"
     outp.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    print(f"\n汇总：FAIL {nf} ／ WARN {nw} ／ 未检查 {ni + n_blind}"
-          f"（配对抽帧失败 {ni} + 整组缺素材 {n_blind}）")
+    print(f"\n汇总：FAIL {nf} ／ WARN {nw} ／ **未判定 {nunv}**（缺接缝类型声明）"
+          f" ／ 未检查 {ni + n_blind}（配对抽帧失败 {ni} + 整组缺素材 {n_blind}）")
     print(f"报告：{outp}")
-    rc = 2 if nf else (2 if (a.strict and nw) else (3 if (ni + n_blind) else 0))
+    # 缺声明（nunv）与"未检查"同权：都是"内容未经判定"，不能算过。
+    rc = 2 if nf else (2 if (a.strict and (nw or nunv)) else (3 if (ni + n_blind + nunv) else 0))
     return rc
 
 

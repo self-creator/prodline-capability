@@ -19,7 +19,7 @@
   # 全部角色
   <qwen-venv>/python.exe make_seed_voice.py
   # 只做某几个（先试听再铺开）
-  <qwen-venv>/python.exe make_seed_voice.py --who 年糕 团子
+  <qwen-venv>/python.exe make_seed_voice.py --who 小兽主角 小兽配角
   # 只出音频、不动配置
   <qwen-venv>/python.exe make_seed_voice.py --no-write-map
 """
@@ -166,7 +166,7 @@ def main() -> int:
         VOICE_MAP.write_text(json.dumps(vm, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"\n✓ 已回写 {VOICE_MAP.name}：{n} 个角色 ref_audio + prompt_text → 情绪种子")
         print("  ⚠ 别忘了跑 产线/trim_seeds.py 修剪到 ≤9.5s（超 10s 会被 SoVITS 判 400）")
-        print("  下一步：启动 SoVITS API（D:\\soft\\GPT-SoVITS-v2pro-20250604\\start-api-v2.bat），")
+        print("  下一步：启动 SoVITS API（<SOFT>\\GPT-SoVITS-v2pro-20250604\\start-api-v2.bat），")
         print("          再用 make_narration.py --engine gpt-sovits 出配音")
 
     print(f"\n结束：生成 {len(results)}/{len(cast)}")

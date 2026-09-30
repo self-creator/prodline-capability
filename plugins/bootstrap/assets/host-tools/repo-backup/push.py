@@ -10,13 +10,14 @@
 凭据：SSH Deploy Key（无口令 ed25519），经 `~/.ssh/config` 的 `Host github-prodline`
        别名走 ssh.github.com:443（本机 22 端口被封，443 端点实测可达）。
 
-⚠ 2026-10-01 改名与迁移：
-   · 能力仓库从 `<项目根>/产线能力/` 迁到 `<CODE>/prodline-capability/`
+⚠ 2026-10-01 去项目化改名与迁移：
+   · 能力仓库从 `<项目根>/<旧目录名>/` 迁到独立位置（**不再住在项目里**）
      —— 它是**通用产品**，不该住在某个项目里，更不该叫项目名。
-   · SSH 别名 `github-prodline` → `github-prodline`；
-     本地密钥 `id_ed25519_prodline` → `id_ed25519_prodline`
-     （**只改了本地文件名**；GitHub 上的 Deploy Key 按公钥内容绑定，无需重加）。
-   · GitHub 仓库名需同步改为 `prodline-capability`（改名后 GitHub 会保留旧名重定向）。
+   · SSH 别名与本地密钥名**均已改为不带项目名的通用名**（旧名一律弃用；
+     改动只涉及本地文件名与别名，GitHub 上的 Deploy Key 按**公钥内容**绑定，无需重加）。
+   · GitHub 仓库名需同步改为不带项目名的通用名（改名后 GitHub 会保留旧名重定向）。
+   · 旧名 → 新名的**具体对照**不在本仓库留存（本仓库要能公开且不带项目特征），
+     见项目侧记忆日志 `2026-10-01.md`。
 
 设计要点（每条都对应一个真实踩过的坑）：
   1. **stdio 编码**：计划任务/重定向下子进程 stdout 会退化为 GBK(cp936)，
@@ -58,16 +59,41 @@ for _s in (sys.stdout, sys.stderr):
 #   为了不靠"记得别改错"来保证这件事，下面加了 guard_capability_repo() **硬守卫**：
 #   仓库标记缺失、或暂存区里出现任何媒体文件 → 直接拒绝，退出码 3。
 #
-# ⚠ 2026-10-01 路径变更：能力仓库已从 `<项目根>/产线能力/` 迁到
-#   `<CODE>/prodline-capability/` —— 它现在是**与项目解耦的通用产品**，不再住在项目里。
+# ⚠ 2026-10-01 路径变更：能力仓库已从 `<项目根>/<旧目录名>/` 迁到独立位置
+#   （现名 `prodline-capability/`）—— 它现在是**与项目解耦的通用产品**，不再住在项目里。
 #   守卫判据（下面那 4 个标记）不变。
-REPO = Path(r"<CODE>\prodline-capability")
+#
+# ⭐ **本脚本不写死仓库位置**，按下面顺序定位：
+#     ① 环境变量 PRODLINE_CAPABILITY
+#     ② **同目录的 `repo_path.txt`**（一行 = 能力仓库根；本机指针，**不进 git**）
+#        —— 本工具**通常装在能力仓库之外**（本机就是如此），此时"向上找标记"必然找不到，
+#           所以这个指针是**装机时唯一必需的本机配置**，别删。
+#     ③ 向上逐级找"同时含 capability.py 与 cordis.toml"的那一级
+#        （只有工具**住在仓库内**时才成立，如仓库存档副本）
+#   ⇒ 三条都落空时返回哨兵路径，`guard_capability_repo()` 会**拒绝推送**（rc=3）
+#     —— 宁可今晚不备份，也不把内容推到错的地方。
+def _default_repo() -> Path:
+    env = os.environ.get("PRODLINE_CAPABILITY")
+    if env:
+        return Path(env).expanduser()
+    pointer = Path(__file__).resolve().parent / "repo_path.txt"
+    if pointer.exists():
+        text = pointer.read_text(encoding="utf-8", errors="replace").strip()
+        if text:
+            return Path(text.splitlines()[0].strip()).expanduser()
+    for p in Path(__file__).resolve().parents:
+        if (p / "capability.py").exists() and (p / "cordis.toml").exists():
+            return p
+    return Path("<未定位：请设 PRODLINE_CAPABILITY 或在本目录放 repo_path.txt>")
+
+
+REPO = _default_repo()
 HERE = Path(__file__).resolve().parent
 LOG = HERE / "push.log"
 STATE = HERE / "push_state.json"
 
 OWNER = "self-creator"
-REPO_NAME = "prodline-capability"      # ⚠ 需在 GitHub 同步改名（旧名 nian-shou-drama-pipeline）
+REPO_NAME = "prodline-capability"      # ⚠ 若在 GitHub 上改了名，这里要同步改
 REMOTE = "origin"
 BRANCH = "main"
 SSH_ALIAS = "github-prodline"          # 定义在 ~/.ssh/config（443 + 指定密钥）

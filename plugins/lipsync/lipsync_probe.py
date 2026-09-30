@@ -1,15 +1,18 @@
 # -*- coding: utf-8 -*-
 """
-LatentSync 可行性实测：12GB 显存能否跑 1.6？我们的角色能否被人脸检测器认出？
+LatentSync 可行性实测：<显存档> 能否跑 1.6？我们的角色能否被人脸检测器认出？
 
 三组对照：
   T1  官方 demo1（真人脸、正面）        —— 环境基线，验证链路能跑通
-  T2  顾长守 01-正面特写（静图转视频）  —— 我们的写实 CG 老人脸，正面
-  T3  顾长守 02-45度侧脸               —— 验证 45° 与"小脸"的边界
+  T2  <主角> 正面特写（静图转视频）      —— 我们的写实 CG 人脸，正面
+  T3  <主角> 45 度侧脸                  —— 验证 45° 与"小脸"的边界
 
-驱动音频统一用 顾长守 第2句「关你三天，就没人来了。」(seg_02.wav, 3.5s)
+驱动音频统一用 <主角> 的一句短台词（项目侧配置，约 3.5s）。
 
 每组记录：耗时、峰值显存、退出码、产物规格。**GPU 空闲时才跑。**
+
+素材（角色名 / 参考图 / 驱动音频）取自项目侧 `产线/_project_data/cast.json`
+的 `probes.lipsync_probe`，**不在本文件里**。
 
 用法：
   python lipsync_probe.py                # 跑全部
@@ -41,14 +44,29 @@ from pathlib import Path
 
 LS = Path(str(_proj_mod().LATENTSYNC_ROOT))
 PY = LS / ".venv" / "Scripts" / "python.exe"
-FFMPEG = Path(str(_proj_mod().SOFT) + r"\ffmpeg\ffmpeg.exe")   # 注意：在 D:\soft\ffmpeg\ 根下，不在 bin/
+FFMPEG = Path(str(_proj_mod().SOFT) + r"\ffmpeg\ffmpeg.exe")   # 注意：在 <SOFT>\ffmpeg\ 根下，不在 bin/
 FFPROBE = Path(str(_proj_mod().H3_ROOT) + r"\.h3-workbench\bin\ffprobe.exe")
 NVSMI = "nvidia-smi"
 
 PRJ = Path(str(_proj_mod().PROJ))
-REF = PRJ / "角色库" / "顾长守" / "参考图"
-SEG02 = PRJ / "配音" / "E1_gptsovits" / "seg_02.wav"
-OUT = PRJ / "成片" / "E1" / "_lipsync_probe"
+_LP = _proj_mod().cast_probe("lipsync_probe", {}) or {}
+CHAR = _LP.get("char") or _proj_mod().cast_default("human")
+FRONT = _LP.get("front") or "01-正面特写.png"
+PROFILE = _LP.get("profile") or "02-45度侧脸.png"
+_REF_REL = _LP.get("ref_dir")
+_AUD_REL = _LP.get("audio")
+AUDIO_SEC = _LP.get("audio_sec") or 4.0
+if not CHAR or not _REF_REL or not _AUD_REL:
+    raise SystemExit(
+        "✗ 取不到实测素材 —— 请在项目侧 `产线/_project_data/cast.json` 里配置 "
+        "`probes.lipsync_probe`：\n"
+        "  { \"char\": \"<主角>\", \"ref_dir\": \"<参考图目录>\",\n"
+        "    \"front\": \"01-正面特写.png\", \"profile\": \"02-45度侧脸.png\",\n"
+        "    \"audio\": \"<驱动音频路径>\", \"audio_sec\": 3.5 }"
+    )
+REF = PRJ / _REF_REL
+SEG02 = PRJ / _AUD_REL
+OUT = PRJ / (_LP.get("out_dir") or "产线/_probe_out/lipsync")
 IN = OUT / "_in"
 
 CFG16 = "configs/unet/stage2_512.yaml"   # LatentSync 1.6 / 512
@@ -178,8 +196,8 @@ def main():
     IN.mkdir(parents=True, exist_ok=True)
 
     print("== 准备测试输入 ==")
-    t2v = still_to_video(REF / "01-正面特写.png", 4.0, IN / "T2_正面特写_4s.mp4")
-    t3v = still_to_video(REF / "02-45度侧脸.png", 4.0, IN / "T3_45度侧脸_4s.mp4")
+    t2v = still_to_video(REF / FRONT, AUDIO_SEC, IN / "T2_正面特写.mp4")
+    t3v = still_to_video(REF / PROFILE, AUDIO_SEC, IN / "T3_45度侧脸.mp4")
     print(f"  T2 输入 {t2v.name}  {vinfo(t2v)}")
     print(f"  T3 输入 {t3v.name}  {vinfo(t3v)}")
 
@@ -188,8 +206,8 @@ def main():
 
     tests = [
         ("T1", "官方demo1(真人正面)", demo_v, demo_a),
-        ("T2", "顾长守-正面特写", t2v, SEG02),
-        ("T3", "顾长守-45度侧脸", t3v, SEG02),
+        ("T2", f"{CHAR}-正面特写", t2v, SEG02),
+        ("T3", f"{CHAR}-45度侧脸", t3v, SEG02),
     ]
     want = set(a.which) if a.which else {"T1", "T2", "T3"}
 

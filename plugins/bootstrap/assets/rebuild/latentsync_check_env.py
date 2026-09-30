@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """LatentSync 环境自检：依赖可导入 + 权重齐全 + CUDA 可用。
 
-在 D:\\soft\\LatentSync 目录下运行：
+在 <软件根>/LatentSync 目录下运行：
   .venv/Scripts/python.exe _check_env.py
 """
 import importlib

@@ -104,7 +104,7 @@ finally:
 print("\nT3 依赖缺失（fail-closed）")
 orig_here = assemble_e1.HERE
 try:
-    assemble_e1.HERE = Path(r"D:\__no_such_dir__")
+    assemble_e1.HERE = Path(r"__不存在的目录__")
     ok, why = assemble_e1.precheck_style(1)
     ck("缺 gate_style.py → **拒绝**", ok is False and "fail-closed" in why, f"why={why[:90]}")
 finally:

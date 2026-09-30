@@ -9,7 +9,7 @@
 验证：逐帧打印 intra（该帧到段内中位嵌入的余弦）+ 与参考图的余弦，
 并与一个 PASS 段（1-2b）对照。
 
-用 CV_PY 跑（D:/soft/LatentSync/.venv/Scripts/python.exe，带 insightface/cv2）。
+用 CV_PY 跑（<SOFT>/LatentSync/.venv/Scripts/python.exe，带 insightface/cv2）。
 """
 import sys
 from pathlib import Path
@@ -36,7 +36,10 @@ sys.path.insert(0, str(HERE))
 import gate_identity as gi  # noqa: E402
 
 EP = Path(_proj_mod().PROJ.as_posix()) / "成片" / "E1"
-REF = HERE.parents[2] / "角色库" / "顾长守" / "参考图" / "01-正面特写.png"
+# ⚠ 原为 `HERE.parents[2] / "角色库"` —— 一条**硬位置假设**（能力仓库迁出后
+#   parents[2] 不再是项目根，会静默指错）。改用 proj.py；默认取 cast.json 的默认人类角色。
+_refs = _proj_mod().cast_refs(_proj_mod().cast_default("human"))
+REF = _refs[0] if _refs else Path(_proj_mod().PROJ.as_posix()) / "角色库" / "_缺_cast.json_"
 N = 12
 
 
@@ -44,7 +47,8 @@ def cos(a, b):
     return float(np.dot(a, b))
 
 
-def analyze(seg: str, char: str = "顾长守"):
+def analyze(seg: str, char: str = None):
+    char = char or _proj_mod().cast_default("human")
     path = EP / f"{seg}_红果规格.mp4"
     if not path.exists():
         print(f"⚠ 缺 {path.name}")

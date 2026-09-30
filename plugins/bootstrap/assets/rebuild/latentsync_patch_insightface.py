@@ -9,7 +9,28 @@ albumentations 2.x 会把 numpy 顶到 2.x 并装冲突的 opencv-python-headles
 """
 from pathlib import Path
 
-SP = Path(r"D:\soft\LatentSync\.venv\Lib\site-packages\insightface")
+import os
+import sys
+from pathlib import Path
+
+
+def _soft_root() -> Path:
+    """软件安装根 —— 优先环境变量 PRODLINE_SOFT；其次借能力仓库的 `proj.py`
+    （本副本就住在它下面）；都没有才降级为占位符（装到别处请显式设 PRODLINE_SOFT）。"""
+    env = os.environ.get("PRODLINE_SOFT")
+    if env:
+        return Path(env)
+    for p in Path(__file__).resolve().parents:
+        if (p / "proj.py").exists():
+            sys.path.insert(0, str(p))
+            import proj
+            return Path(proj.SOFT)
+    return Path(r"<软件根>")
+
+
+SOFT = _soft_root()
+
+SP = SOFT / "LatentSync" / ".venv" / "Lib" / "site-packages" / "insightface"
 
 # --- 1) insightface/app/__init__.py：mask_renderer 改可选 ---
 p1 = SP / "app" / "__init__.py"
@@ -54,7 +75,7 @@ else:
 
 print("\n--- 校验 ---")
 import subprocess
-r = subprocess.run([r"D:\soft\LatentSync\.venv\Scripts\python.exe", "-c",
+r = subprocess.run([str(SOFT / "LatentSync" / ".venv" / "Scripts" / "python.exe"), "-c",
                     "from insightface.app import FaceAnalysis; print('OK  FaceAnalysis 可导入')"],
                    capture_output=True, text=True, encoding="utf-8", errors="replace")
 print(r.stdout.strip() or r.stderr.strip()[-600:])

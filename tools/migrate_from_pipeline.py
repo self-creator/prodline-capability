@@ -10,13 +10,23 @@
 也可以在出问题时整体回退。
 
 搬迁的两条硬约束（都源自"生产不能停"）：
-  ① **只改会失效的东西**。脚本里硬编码的绝对路径（`<PROJECTS>\\...`）搬完依然正确，
+  ① **只改会失效的东西**。脚本里硬编码的绝对路径（`<项目根>\\...`）搬完依然正确，
      一律不动 —— 顺手"美化"成相对路径才是真风险。
   ② **正在跑的队列不许断**。运行中的 run_queue 进程把 h3_shot/qc_gate/ref_probe 的
      绝对路径固化在内存里，文件一搬它的下一段就失败 ⇒ 旧位置必须留**转发垫片**。
 
 产物里凡"生成"的（plugin.json / README.md / index.py / cordis.toml / 垫片）都可由本脚本重放，
 所以它们不会变成没人敢改的一次性文本。
+
+⚠ **去本地化约定（2026-10-01）** —— 本文件是**迁移审计留痕**，原文里逐条写死了
+  源码中的绝对路径字面量（那是"替换什么"的凭据）。为满足
+  **"仓库里不出现本机盘符与剧场描述"**，这些字面量已按下列约定换成占位：
+
+      <项目根>   <软件根：SOFT> 写作 <SOFT>    <自研代码根> 写作 <CODE>
+
+  ⇒ 代价如实写明：**本文件的"搬迁/改路径"部分已不可重放**（这些占位匹配不到任何真实源码）。
+  迁移已于 2026-09-29 执行完毕；仍然可用的只有**第 4/6 步的产物重生成**。
+  **真要重放搬迁，必须先把占位换回真实值** —— 别指望它现在跑得动。
 """
 from __future__ import annotations
 
@@ -26,7 +36,7 @@ import shutil
 import sys
 from pathlib import Path
 
-CAP = Path(__file__).resolve().parent.parent          # 产线能力/
+CAP = Path(__file__).resolve().parent.parent          # prodline-capability/
 PROJ = CAP.parent                                     # 项目根
 OLD = PROJ / "产线"                                    # 迁移来源
 PLUGINS = CAP / "plugins"
@@ -40,6 +50,10 @@ DOCS = CAP / "docs"
 #     拆开就会 ImportError。gate_* 全族、qc_gate 与其三个身份/口型门都属同一簇。
 #   · **领域**：同一条产线上的同一件事（出片 / 质检 / 装配 / 配音 …）。
 PLUGINS_SPEC: list[dict] = [
+    # ⚠ 第 14 个能力 `plugins/bootstrap/`（换机装配清单 probe/plan/verify/collect）**不在此表内**：
+    #   它是在**下面这次搬迁之后**才新增的，文件与 README 均由人工维护，本器不生成它。
+    #   本表是 2026-09-29 那次搬迁的**当时快照** + 后续的必要对齐（见各条 files_note）。
+    #   ⇒ 判断"仓库里有几个能力"要看 `plugins/` 目录，**不要数本表的条目**。
     dict(
         name="infra-ops", stage=5, title="托管运维（launcher / 自愈 / 体检）",
         desc="让长跑 GPU 生产进程真正活得下来的那一层：计划任务托管的 launcher、幂等自愈 keeper、锁与进程身份校验、只读体检。",
@@ -95,10 +109,13 @@ PLUGINS_SPEC: list[dict] = [
         desc="串行跑队列、GPU 不留空档：出片 → 后处理 → 质检 → 不合格换 seed 重出（≤2 轮）→ 下一段。",
         status="active", tags=["gpu", "scheduler"],
         requires=["shot-h3", "stage-gates", "qc-gate"],
-        files=["run_queue.py", "_start_queue_when_idle.py", "_watch_pilot.py", "_watch_1-4A_appearance.py"],
+        files=["run_queue.py", "_start_queue_when_idle.py"],
         assets=[], docs=[],
+        files_note="""> **一次性哨兵不在本仓库**（"等某个镜号重出落地 → 自动跑某某门禁"那类）。
+> 它们绑死具体镜号与扫描带，属项目内容 ⇒ 已归位到项目侧 `<项目根>/产线/_project_scripts/`。
+> 通用化的部分（队列本身、GPU 空闲后再投）留在这里。""",
         commands=[
-            ("queue", "run_queue.py", [], "跑一个队列 JSON（例：run queue -- --queue e1_queue8_全量卡通重做.json）"),
+            ("queue", "run_queue.py", [], "跑一个队列 JSON（例：run queue -- --queue <队列>.json）"),
             ("queue-when-idle", "_start_queue_when_idle.py", [], "等 GPU 空闲后再投队列"),
         ],
         note="""**改本插件的脚本必须重启队列进程才生效**（队列是长驻进程，不会自读脚本）。
@@ -118,9 +135,13 @@ PLUGINS_SPEC: list[dict] = [
             "gate_refset.py", "gate_originality.py", "gate_delivery.py", "gate_style.py",
             "_style_sheet.py",
         ],
-        assets=["_style_baseline.json", "seam_types.json"],
+        assets=[],
         docs=["七阶段工作流门禁.md", "七阶段专家编制.md", "七阶段候选录用表.md",
               "创意与来源台账模板.md", "创意孵化_候选表模板.md", "阶段1_题材体检模板.md", "钩子库.md"],
+        files_note="""> ⚠ `seam_types.json`（接缝类型表）与 `_style_baseline.json`（逐段画风基线台账）
+> **已移出本仓库**：前者是项目侧配置（`<项目根>/产线/seam_types.json`），
+> 后者是**逐段运行记录**（随项目增长），都在项目侧。
+> 门禁按项目根定位并读；**换剧要换 seam_types，不是改代码**。""",
         commands=[
             ("gate", "pipeline_gate.py", [], "跑七阶段门禁编排（例：run gate -- --ep 1 --from 8a --with-film）"),
             ("gate-style-sheet", "_style_sheet.py", [], "重算画风基线台账"),
@@ -141,9 +162,13 @@ PLUGINS_SPEC: list[dict] = [
             "gate_appearance.py", "_diag_L3.py", "_lip_check.py", "_lip_metric.py",
             "_scan_band.py", "_test_L3_swap.py",
         ],
-        assets=["_identity_anchors.json", "_beast_anchors.json",
-                "_qc_beast_calib.json", "_qc_identity_实测.json"],
+        assets=[],
         docs=["_L3判据_待决清单.md", "_8c漏扫判据_待决清单.md"],
+        files_note="""> **身份/小兽门禁的锚点与标定不在本仓库** —— 它们是用**成片实测**标出来的阈值，
+> 属某一部剧的判定基准（换剧必须重标）。运行期落在
+> 项目侧 `<项目根>/产线/_anchors/`（`identity_anchors.json` / `beast_anchors.json` /
+> `beast_calib.json`），由本插件按项目根定位并读；目录不存在时自动建。
+> ⚠ 阈值**只能用成片实测定**，不能用"参考图自比"（自比恒为 1.000，会得出 0.879 这类不实际的值）。""",
         commands=[
             ("qc", "qc_gate.py", [], "跑成片质检（例：run qc -- --all --manifest 产线/shots_manifest.json）"),
             ("qc-identity", "gate_identity.py", [], "只跑 L3 身份门（ArcFace 人脸通道）"),
@@ -157,7 +182,7 @@ PLUGINS_SPEC: list[dict] = [
 - **只有人脸通道（ArcFace）判 FAIL**（PASS 0.60 / IMPOSTOR 0.35 / INTRA 0.85）。
   **DINOv2 整体嵌入判别力弱**（同角色 min 0.263 < 跨角色 max 0.681，两分布重叠）→ 最高只报 WARN；
   且两者维度不同（512/384），**绝不能混 stack**。
-- **拟人小兽（团子/年糕）ArcFace 不适用**（0.40–0.51 噪声，常检不出脸）。
+- **拟人小兽角色**的 ArcFace 不适用（0.40–0.51 噪声，常检不出脸）。
 - `blackdetect` **抓不到本项目的空槽占位**（占位是深灰蓝底 + 字幕，不是纯黑）→
   靠 L2b 灰度标准差判据才抓得出（实测 E1 预览版含 24.0s 空槽 = 全片 28%）。""",
     ),
@@ -168,7 +193,7 @@ PLUGINS_SPEC: list[dict] = [
         files=["lipsync_shot.py", "lipsync_batch.py", "lipsync_probe.py", "_stageB_lipsync_regen.py"],
         assets=[], docs=[],
         commands=[("lipsync", "lipsync_shot.py", [], "给单个镜头补口型")],
-        note="""跑在独立的 `D:\\soft\\LatentSync` venv 里，**与出片环境隔离**，避免动到 H3 的依赖。""",
+        note="""跑在独立的 `<SOFT>\\LatentSync` venv 里，**与出片环境隔离**，避免动到 H3 的依赖。""",
     ),
     dict(
         name="erase-text", stage=50, title="幻觉文字擦除",
@@ -188,19 +213,28 @@ PLUGINS_SPEC: list[dict] = [
         desc="按分镜时间轴把素材铺进槽位（缺槽用「待补卡」显式标注）+ 铺台词轨与 BGM，产出节奏预览版与纯净版。",
         status="active", tags=["assemble"],
         files=[
-            "assemble_e1.py", "_build_e1_v3.py", "_build_subs.py", "_chain_e1_finish.py",
-            "_patch_boards.py", "_mk_manifest.py", "_test_derived_stale.py",
-            "_test_style_missed.py", "_test_style_precheck.py",
+            "assemble_e1.py", "_mk_manifest.py",
+            "_test_derived_stale.py", "_test_style_missed.py", "_test_style_precheck.py",
+            "_test_content_decoupled.py", "_test_lipsync_naming.py",
         ],
         assets=[],
         docs=[],
+        files_note="""> `assemble_e1.py` 是装配主体（**逻辑通用**，内容在项目侧数据包）
+> `_mk_manifest.py` 从队列生成段→预期角色/类型/台词清单
+> 其余五个是**随能力走的守卫**（回归 / 内容解耦 / 口型命名单一来源），全 CPU、秒级，**改完必跑**
+
+> **剧集专用的一次性构建脚本不在本仓库**（镜头 prompt 生成、字幕、
+> 队列接续、分镜补场景号）。它们是**项目内容**而非能力，已归位到
+> 项目侧 `<项目根>/产线/_project_scripts/` —— 能力仓库只留"**怎么做**"，
+> "**做什么**"（哪一集、哪些镜头、什么台词）留在项目里。""",
         commands=[
             ("assemble", "assemble_e1.py", [], "装配第 1 集（可重跑，自动并入新出的段）"),
             ("manifest", "_mk_manifest.py", [], "从队列生成 shots_manifest.json（质检的身份/台词真值源）"),
         ],
-        note="""**装配前四道门禁全部 fail-closed**（rc≠0 不放行）：空槽 · 素材过短 · 派生物新鲜度 · 画风。
+        note="""**装配前五道门禁全部 fail-closed**（rc≠0 不放行）：空槽 · 素材过短 · 派生物新鲜度 · 画风 · **口型**。
+（第五道是"口型对不上"事故后补的 —— **前四道全绿照样把片子交出去了**。）
 
-- **派生物溯源**：取用版（如 `1-9a-trim_红果规格.mp4`）必须登记 `DERIVED` 表，
+- **派生物溯源**：取用版（如 `<段>-trim_红果规格.mp4`）必须登记 `DERIVED` 表，
   生成时把**源 md5** 写进 `_derived_state.json`；装配前比对，不一致即拒收 ⇒
   源素材重出后忘刷派生物**不会再静默用旧的**（曾因此出过"假绿"）。
 - 取用版命名纪律：**ASCII 后缀且置于 `_红果规格` 之前**（门禁段名正则只吃 ASCII），否则 UNCOVERED。
@@ -213,7 +247,7 @@ PLUGINS_SPEC: list[dict] = [
         files=["deliver.py", "ai_label.py"],
         assets=[], docs=["AI生成内容标识方案.md"],
         commands=[
-            ("deliver", "deliver.py", [], "生成交付包（例：run deliver -- --film 成片/E1/E1_字幕预览.mp4 --ep 1）"),
+            ("deliver", "deliver.py", [], "生成交付包（例：run deliver -- --film <成片目录>/<成片文件>.mp4 --ep 1）"),
             ("ai-label", "ai_label.py", [], "生成/校验 AI 生成内容标识"),
         ],
         note="""**刻意不做**的事（守红线）：不自动"定稿"标题（标题是点击率的命门，脚本只给骨架，
@@ -229,6 +263,7 @@ AI 内容标识是**强制项**，不是可选项。""",
             "make_seed_voice.py", "audition_captain.py", "audition_cast.py", "audition_cast_v2.py",
             "cast_roles.py", "audio_guard.py", "seed_voice_guard.py", "fetch_tts_models.py",
             "trim_seeds.py", "probe_audio.py", "fetch_bgm.py",
+            "_test_voice_decoupled.py",
         ],
         assets=[], docs=[],
         commands=[
@@ -280,13 +315,13 @@ DOCS_SPEC: list[tuple[str, str]] = [
 # --------------------------------------------------------------------------- #
 # 二、路径补丁（**显式**：逐条写死 old→new，不用正则乱扫）
 # --------------------------------------------------------------------------- #
-# 搬迁后目录深度从 `产线/x.py` 变成 `产线能力/plugins/<plug>/x.py`，深了 2 层。
+# 搬迁后目录深度从 `产线/x.py` 变成 `prodline-capability/plugins/<plug>/x.py`，深了 2 层。
 # 凡是"相对 __file__ 推算项目根"的地方都会算错 —— 这类只有 15 处，逐条列明比正则安全：
 # 正则一旦命中意料之外的位置，改出来的错比原样不动更难查。
 DEPTH_FIX = [
     "PROJ = HERE.parent",                                       # → PROJ = HERE.parents[2]
     "EP = HERE.parent / \"成片\" / \"E1\"",
-    "REF = HERE.parent / \"角色库\" / \"顾长守\" / \"参考图\" / \"01-正面特写.png\"",
+    "REF = HERE.parent / \"角色库\" / \"<角色>\" / \"参考图\" / \"01-正面特写.png\"",
     "DEFAULT_ROOT = HERE.parent",
     "ROOT = Path(__file__).resolve().parent.parent          # 项目根",
     "ROOT = Path(__file__).resolve().parent.parent",
@@ -321,11 +356,11 @@ CROSS_CALLS: dict[str, list[tuple[str, str]]] = {
          '[sys.executable, str(_PKG / "queue-runner" / "run_queue.py"), "--queue", Q7_JSON],'),
     ],
     "_test_gpu_lock.py": [
-        ('RUNQ = Path(r"<PROJECTS>\\<PROJECT>\\产线\\run_queue.py")',
+        ('RUNQ = Path(r"<项目根>\\产线\\run_queue.py")',
          'RUNQ = Path(__file__).resolve().parent.parent / "queue-runner" / "run_queue.py"'),
     ],
     "_test_stall.py": [
-        ('RUNQ = Path(r"<PROJECTS>\\<PROJECT>\\产线\\run_queue.py")',
+        ('RUNQ = Path(r"<项目根>\\产线\\run_queue.py")',
          'RUNQ = Path(__file__).resolve().parent.parent / "queue-runner" / "run_queue.py"'),
     ],
     "_restart_service.py": [
@@ -354,7 +389,7 @@ CROSS_CALLS: dict[str, list[tuple[str, str]]] = {
         #   故这里用更长的、不自我匹配的上下文作模式。
         ('str(CV_PY), "gate_appearance.py"',
          'str(CV_PY), str(_PKG / "qc-gate" / "gate_appearance.py")'),
-        ('HERE / "e1_queue8_全量卡通重做.json"', 'PROJ / "产线" / "e1_queue8_全量卡通重做.json"'),
+        ('HERE / "<队列>.json"', 'PROJ / "产线" / "<队列>.json"'),
         ('HERE / "_style_baseline.json"', 'PROJ / "产线" / "_style_baseline.json"'),
     ],
     "_mk_manifest.py": [
@@ -375,7 +410,7 @@ PKG_ANCHOR_AFTER = {
 # ⚠ 锚点必须在该常量**首次使用之前** —— 定义在使用点之后是 NameError，不是"没生效"。
 ANCHOR_INJECT: dict[str, list[tuple[str, str]]] = {
     "run_queue.py": [
-        ('PROJ = Path(r"<PROJECTS>\\<PROJECT>")',
+        ('PROJ = Path(r"<项目根>")',
          '_PKG = Path(__file__).resolve().parent.parent        # plugins/ 目录'),
         # 跨插件导入：queue-runner 要用 stage-gates 的 gate_prompt 做前置门禁。
         # 这是**追加一行**而不是**替换**，所以必须走注入机制 —— 用"替换"实现追加，
@@ -384,23 +419,23 @@ ANCHOR_INJECT: dict[str, list[tuple[str, str]]] = {
          'sys.path.insert(0, str(_PKG / "stage-gates"))  # 跨插件：前置门禁 gate_prompt 在 stage-gates'),
     ],
     "ref_probe.py": [
-        ('PROJ = Path(r"<PROJECTS>\\<PROJECT>")',
+        ('PROJ = Path(r"<项目根>")',
          '_PKG = Path(__file__).resolve().parent.parent        # plugins/ 目录'),
     ],
     "_chain_e1_finish.py": [
-        ('PROJ = Path(r"<PROJECTS>\\<PROJECT>")',
+        ('PROJ = Path(r"<项目根>")',
          '_PKG = Path(__file__).resolve().parent.parent        # plugins/ 目录'),
     ],
     "audio_guard.py": [
-        ('PROJ = Path(r"<PROJECTS>/<PROJECT>")',
+        ('PROJ = Path(r"<项目根>")',
          '_HERE = Path(__file__).resolve().parent              # 本插件目录'),
     ],
     "seed_voice_guard.py": [
-        ('PROJ = Path(r"<PROJECTS>\\<PROJECT>")',
+        ('PROJ = Path(r"<项目根>")',
          '_HERE = Path(__file__).resolve().parent              # 本插件目录'),
     ],
     "_restart_service.py": [
-        ('PROJ = Path(r"<PROJECTS>\\<PROJECT>")',
+        ('PROJ = Path(r"<项目根>")',
          '_HERE = Path(__file__).resolve().parent              # 本插件目录\n'
          '_PKG = _HERE.parent                                  # plugins/ 目录'),
     ],
@@ -519,6 +554,11 @@ def make_readme(plugin: dict, moved: list[str], assets: list[str], docs: list[st
     out += ["## 文件", ""]
     for f in moved:
         out.append(f"- `{f}`")
+    # 手工补充说明（生成器不生成，但**由本表持有**）——
+    # 这样 README 仍可由本脚本重放，而"某个文件为什么在这儿 / 搬到哪去了"的注解不会丢。
+    # 用 files_note 而不是往 README 里手工加行：手工加行会被下一次重放**静默抹掉**。
+    if plugin.get("files_note"):
+        out += ["", plugin["files_note"].strip()]
     if assets:
         out.append("")
         out.append("## 随插件走的标定/台账")
@@ -542,7 +582,7 @@ def make_readme(plugin: dict, moved: list[str], assets: list[str], docs: list[st
 
 def make_shim(target_rel: str, plugin: str, why: str) -> str:
     return f'''# -*- coding: utf-8 -*-
-"""⚠ 过渡垫片 —— 真身已迁到 `产线能力/plugins/{plugin}/{target_rel}`
+"""⚠ 过渡垫片 —— 真身已迁到 `prodline-capability/plugins/{plugin}/{target_rel}`
 
 为什么留这一个文件：{why}，
 而那个进程把脚本的**绝对路径固化在启动时的内存里**，文件一搬，它的下一步就失败。
@@ -554,7 +594,7 @@ def make_shim(target_rel: str, plugin: str, why: str) -> str:
 import runpy
 from pathlib import Path
 
-TARGET = Path(__file__).resolve().parent.parent / "产线能力" / "plugins" / "{plugin}" / "{target_rel}"
+TARGET = Path(__file__).resolve().parent.parent / "prodline-capability" / "plugins" / "{plugin}" / "{target_rel}"
 if not TARGET.exists():
     raise SystemExit(f"垫片失效：找不到真身 {{TARGET}}")
 runpy.run_path(str(TARGET), run_name="__main__")
@@ -573,9 +613,9 @@ def make_cordis_toml() -> str:
         "#   capability.py dump-config   看实际生效的配置与用到的层",
         "",
         "[paths]",
-        "# 显式优于推断：不写则按「本仓库位于 <项目根>/产线能力/」推断，",
+        "# 显式优于推断：不写则按「本仓库位于 <项目根>/prodline-capability/」推断，",
         "# 并在 doctor 里标注为「推断值」。换位置请设环境变量 PRODLINE_PROJECT。",
-        '# project_root = "<PROJECTS>/<PROJECT>"',
+        '# project_root = "<项目根>"',
         "",
     ]
     for plugin in sorted(PLUGINS_SPEC, key=lambda p: p["stage"]):

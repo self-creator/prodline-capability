@@ -23,4 +23,4 @@
 
 ## 要点与坑
 
-跑在独立的 `D:\soft\LatentSync` venv 里，**与出片环境隔离**，避免动到 H3 的依赖。
+跑在独立的 `<SOFT>\LatentSync` venv 里，**与出片环境隔离**，避免动到 H3 的依赖。

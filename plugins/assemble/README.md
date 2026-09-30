@@ -18,20 +18,28 @@
 ## 文件
 
 - `assemble_e1.py`
-- `_build_e1_v3.py`
-- `_build_subs.py`
-- `_chain_e1_finish.py`
-- `_patch_boards.py`
 - `_mk_manifest.py`
 - `_test_derived_stale.py`
 - `_test_style_missed.py`
 - `_test_style_precheck.py`
+- `_test_content_decoupled.py`
+- `_test_lipsync_naming.py`
+
+> `assemble_e1.py` 是装配主体（**逻辑通用**，内容在项目侧数据包）
+> `_mk_manifest.py` 从队列生成段→预期角色/类型/台词清单
+> 其余五个是**随能力走的守卫**（回归 / 内容解耦 / 口型命名单一来源），全 CPU、秒级，**改完必跑**
+
+> **剧集专用的一次性构建脚本不在本仓库**（镜头 prompt 生成、字幕、
+> 队列接续、分镜补场景号）。它们是**项目内容**而非能力，已归位到
+> 项目侧 `<项目根>/产线/_project_scripts/` —— 能力仓库只留"**怎么做**"，
+> "**做什么**"（哪一集、哪些镜头、什么台词）留在项目里。
 
 ## 要点与坑
 
-**装配前四道门禁全部 fail-closed**（rc≠0 不放行）：空槽 · 素材过短 · 派生物新鲜度 · 画风。
+**装配前五道门禁全部 fail-closed**（rc≠0 不放行）：空槽 · 素材过短 · 派生物新鲜度 · 画风 · **口型**。
+（第五道是"口型对不上"事故后补的 —— **前四道全绿照样把片子交出去了**。）
 
-- **派生物溯源**：取用版（如 `1-9a-trim_红果规格.mp4`）必须登记 `DERIVED` 表，
+- **派生物溯源**：取用版（如 `<段>-trim_红果规格.mp4`）必须登记 `DERIVED` 表，
   生成时把**源 md5** 写进 `_derived_state.json`；装配前比对，不一致即拒收 ⇒
   源素材重出后忘刷派生物**不会再静默用旧的**（曾因此出过"假绿"）。
 - 取用版命名纪律：**ASCII 后缀且置于 `_红果规格` 之前**（门禁段名正则只吃 ASCII），否则 UNCOVERED。

@@ -1,0 +1,45 @@
+{
+  "name": "pipeline-flow",
+  "version": "1.0.0",
+  "title": "七阶段工作流（事件驱动验证与放行总闸）",
+  "description": "把七阶段工作流做成事件驱动的流水线：阶段产物完成即触发本阶段门禁验证，产物送到人面前之前由 flow-ready 总闸要求全阶段新鲜 PASS（FAIL/UNVERIFIED/STALE/MISSING 任一不放行）。不重复实现判据，复用 pipeline_gate.py 的区间编排。",
+  "stage": 32,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "events",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [
+    "stage-gates"
+  ],
+  "commands": [
+    {
+      "name": "flow-stages",
+      "summary": "列出七阶段与各自的关卡区间/产物",
+      "script": "flow.py"
+    },
+    {
+      "name": "flow-verify",
+      "summary": "跑某阶段的验证并写台账（例：-- --ep 1 --stage 6）",
+      "script": "flow.py"
+    },
+    {
+      "name": "flow-ready",
+      "summary": "总闸：这一集能不能进「待用户确认」",
+      "script": "flow.py"
+    },
+    {
+      "name": "flow-log",
+      "summary": "看最近的事件与验证台账",
+      "script": "flow.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "flow",
+    "gate"
+  ]
+}

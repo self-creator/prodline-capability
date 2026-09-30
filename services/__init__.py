@@ -22,5 +22,8 @@ CORE_SERVICES: list[tuple[str, str, list[str], list[str]]] = [
     ("locks",        ["locks"],                    ["paths", "process"],  []),
     ("provenance",   ["provenance"],               ["paths"],             []),
     ("media",        ["media"],                    ["paths", "process"],  []),
+    # events 要排在各"会发事件"的插件之前（插件在 apply 时立刻 ctx.on 订阅，
+    # 订阅是幂等的；这里排前的意义是**服务可见性**：先注册，后订阅）。
+    ("events",       ["events"],                   ["paths"],             []),
     ("cli",          ["cli"],                      ["paths", "logging"],  []),
 ]

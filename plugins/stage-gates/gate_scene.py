@@ -19,7 +19,7 @@
                  室内近景判不定（报 INFO，不误报）。判据用**相对排序**而非绝对阈值。
   S5 跨段色调漂移 同一场景的不同段之间 BGR 均值差过大 = WARN（需 --shots-dir）
 
-环境：D:/soft/LatentSync/.venv/Scripts/python.exe（cv2 + onnxruntime，全 CPU）
+环境：<SOFT>/LatentSync/.venv/Scripts/python.exe（cv2 + onnxruntime，全 CPU）
 用法：
   python gate_scene.py --boards ../分镜/黄金三集分镜脚本.md
   python gate_scene.py --boards <分镜.md> --shots-dir ../成片/E1        # 加 S4/S5
@@ -64,7 +64,7 @@ TH = {
     # S4 判据分两级（2026-09-29 人眼核实后定稿）：
     #   ① **绝对地板**：画面里**根本看不到场景**时（人物特写 / 极暗 / 场景占比极小），
     #      与任何场景基准图的相似度都极低 → 判不定（INFO）。
-    #      实测锚点：顾长守特写（1-2b）语义最高仅 ~0.24、年糕扒门缝特写（1-9a）同样低；
+    #      实测锚点：主角特写（1-2b）语义最高仅 ~0.24、小兽主角扒门缝特写（1-9a）同样低；
     #      而外景大远景可达 0.425 —— 0.30 正好把「特写」与「能看到景」分开。
     #      ⚠️ 没有这一级，特写段会被下面的相对判据误判成「场景不符」（实踩）。
     #   ② **双通道相对判据**：语义 + 色调各自问「最像的是不是声明场景」，
@@ -455,7 +455,7 @@ def check(boards, shots_dir, seg_list, ep=None):
                 for (seg, sids, which, other, s_sem, s_ton, st, tt, txt) in unclear:
                     if which == "地板":
                         add("INFO", "S4", f"{seg}：画面里看不到场景 → **判不定**（{txt}）",
-                            "该镜头以**人物/特写**为主（实测：顾长守特写、年糕扒门缝特写都在此列），"
+                            "该镜头以**人物/特写**为主（实测：主角特写、小兽主角扒门缝特写都在此列），"
                             "本就不承载场景信息 —— **不是缺陷**，场景一致性对此类镜头不适用")
                     else:
                         add("INFO", "S4", f"{seg}：**{which}通道**指向声明场景 "

@@ -1,6 +1,6 @@
 # assets —— 从各软件目录收拢回来的重建件
 
-> **为什么有这个目录**：这些脚本原本散落在 `D:\soft\*` 和 `<CODE>\*` 里，
+> **为什么有这个目录**：这些脚本原本散落在 `<软件根>\*` 和 `<自研代码根>\*` 里，
 > **一个都不在任何 git 仓库**。D 盘是租赁机的数据盘，到期清空 —— 也就是说，
 > 只要不收进来，换台电脑这几个文件就永久消失，"自动装配"就无从谈起。
 >
@@ -13,23 +13,26 @@
 
 | 文件 | 原始位置 | 用途 |
 |---|---|---|
-| `h3_install.bat` | `D:\soft\MinimaxH3-ONNX\install.bat` | H3 工作台环境安装（uv sync --locked，自动检测 NVIDIA 卡加 gpu extra） |
-| `h3_start_webui.bat` | `D:\soft\MinimaxH3-ONNX\start_webui.bat` | 用现有 `.venv` 起 WebUI（7860） |
-| `h3_fast_download.py` | `D:\soft\MinimaxH3-ONNX\fast_download.py` | **多连接分块下载器**（断点续传；下完按精确字节数改名，跳过工作台自己的下载步骤） |
-| `latentsync_manual_install.py` | `D:\soft\LatentSync\_manual_install.py` | LatentSync 纯 Python 包手工装（绕开无 wheel 的坑） |
-| `latentsync_check_env.py` | `D:\soft\LatentSync\_check_env.py` | 环境自检。**默认不碰 CUDA**，加 `--cuda` 才检测（见 PATCHES `latentsync-checkenv-cuda`） |
-| `latentsync_patch_insightface.py` | `D:\soft\LatentSync\_patch_insightface.py` | insightface 可选导入补丁。**重装 insightface 后必须重跑** |
-| `latentsync_constraints.txt` | `D:\soft\LatentSync\constraints.txt` | 钉版本的依赖约束 |
-| `comfyui_setup_h3_opt.py` | `D:\soft\ComfyUI\_setup_h3_opt.py` | ComfyUI 侧 H3 优化落地（nvfp4 AWQ 编码器等） |
-| `comfyui_download_v41_ms.sh` | `D:\soft\ComfyUI\download_v41_ms.sh` | V4.1 模型清单下载（ModelScope 源，9 模型 66GB） |
-| `comfyui_dl_h3_opt.sh` | `D:\soft\ComfyUI\_dl_h3_opt.sh` | H3 优化用的权重下载 |
+| `h3_install.bat` | `<软件根>\MinimaxH3-ONNX\install.bat` | H3 工作台环境安装（uv sync --locked，自动检测 NVIDIA 卡加 gpu extra） |
+| `h3_start_webui.bat` | `<软件根>\MinimaxH3-ONNX\start_webui.bat` | 用现有 `.venv` 起 WebUI（7860） |
+| `h3_fast_download.py` | `<软件根>\MinimaxH3-ONNX\fast_download.py` | **多连接分块下载器**（断点续传；下完按精确字节数改名，跳过工作台自己的下载步骤） |
+| `latentsync_manual_install.py` | `<软件根>\LatentSync\_manual_install.py` | LatentSync 纯 Python 包手工装（绕开无 wheel 的坑） |
+| `latentsync_check_env.py` | `<软件根>\LatentSync\_check_env.py` | 环境自检。**默认不碰 CUDA**，加 `--cuda` 才检测（见 PATCHES `latentsync-checkenv-cuda`） |
+| `latentsync_patch_insightface.py` | `<软件根>\LatentSync\_patch_insightface.py` | insightface 可选导入补丁。**重装 insightface 后必须重跑** |
+| `latentsync_constraints.txt` | `<软件根>\LatentSync\constraints.txt` | 钉版本的依赖约束 |
+| `comfyui_setup_h3_opt.py` | `<软件根>\ComfyUI\_setup_h3_opt.py` | ComfyUI 侧 H3 优化落地（nvfp4 AWQ 编码器等） |
+| `comfyui_download_v41_ms.sh` | `<软件根>\ComfyUI\download_v41_ms.sh` | V4.1 模型清单下载（ModelScope 源，9 模型 66GB） |
+| `comfyui_dl_h3_opt.sh` | `<软件根>\ComfyUI\_dl_h3_opt.sh` | H3 优化用的权重下载 |
 | `vsr_env.sh` | 项目内 `产线/_archive/env_setup/_p0_vsr_env.sh` | VSR 纯 CPU 环境搭建（uv 建 venv → tuna 源装 torch → 跳 GUI 依赖 → paddle） |
 
 ## host-tools/ —— 本机独有、且**不在任何 git 仓库**的基建件
 
 这两件不属于"第三方软件安装"，但同样"换机就丢"，所以一并收进来。
 
-### `prodline-backup/` —— 每晚离机备份（来源：`<CODE>\prodline-backup\`）
+### `repo-backup/` —— 每晚离机备份
+
+> 来源：本机 `<自研代码根>\repo-backup\`。**2026-10-01 已两边统一**：磁盘原件就地改为本名
+> （旧名**含项目名**，而它是通用工具），并用本存档覆盖其内容 —— 现在**存档与磁盘逐字节一致**。
 
 | 文件 | 用途 |
 |---|---|
@@ -38,9 +41,17 @@
 | `run_backup.cmd` | 计划任务实际调用的入口 |
 | `README.md` | 原工具说明 |
 
-⚠ 未收：`push.log` / `push_state.json` / `__pycache__`（运行态，非资产）。
+✅ **一致性已修（2026-10-01）**：此前存档与磁盘是两版（任务名一个含旧项目名、一个不含；
+路径一个写死一个自定位）→ 会导致**装了任务却永久假红**。现已统一，并**实测**磁盘版可跑
+（`push.py --status` 正常、能正确定位到能力仓库）。
 
-### `cross-check-hub/` —— 三模型交叉复检执行器（来源：`<CODE>\cross-check-hub\`）
+⚠ 装机时**只有一样本机配置非做不可**：磁盘目录下的 `repo_path.txt`
+（一行 = 能力仓库根；**本机指针，不进 git**）。因为本工具**住在仓库之外**，
+"向上找标记"式自定位不成立；缺这个指针 → 守卫**拒推 rc=3**（宁可今晚不备份，也不推到错的地方）。
+
+⚠ 未收：`push.log` / `push_state.json` / `repo_path.txt` / `__pycache__`（运行态或本机态，非资产）。
+
+### `cross-check-hub/` —— 三模型交叉复检执行器（来源：`<自研代码根>\cross-check-hub\`）
 
 UAT 阶段"三家交叉"（混元 / DeepSeek / GLM）的执行枢纽，`short-drama-uat-review` skill 依赖它。
 
@@ -61,7 +72,7 @@ UAT 阶段"三家交叉"（混元 / DeepSeek / GLM）的执行枢纽，`short-dr
 - `node_modules/`（5MB，重跑 `npm install` 即可）
 - 各类 `*_payload.json` 与 `*.log` —— 属**项目复检载荷与痕迹**，不是工具本体。
 
-### `workbuddy-migrate/` —— WorkBuddy 配置与记忆的备份/恢复（来源：`<CODE>\workbuddy-migrate\`）
+### `workbuddy-migrate/` —— WorkBuddy 配置与记忆的备份/恢复（来源：`<自研代码根>\workbuddy-migrate\`）
 
 把 `~/.workbuddy\`（`MEMORY.md` / `SOUL·IDENTITY·USER.md` / `settings.json` / `skills` / `experts`
 / `teams` / `connectors`）加工作区 memory，一键备份到本地盘 + U 盘，**带 MD5 校验**
@@ -76,8 +87,8 @@ UAT 阶段"三家交叉"（混元 / DeepSeek / GLM）的执行枢纽，`short-dr
 
 ⚠ 未收：`backup/`（**1.1 GB 备份产物，非工具本体**）、`_bk_last.log` / `_bk_last.txt`（运行日志）。
 
-⚠ **与 `prodline-backup/` 是两件事、互相补位，缺一不可**：
-`prodline-backup` 每晚把**能力仓库（代码）**推到 GitHub；本工具备份的是 **agent 侧配置与记忆**
+⚠ **与 `repo-backup/` 是两件事、互相补位，缺一不可**：
+`repo-backup` 每晚把**能力仓库（代码）**推到 GitHub；本工具备份的是 **agent 侧配置与记忆**
 （`~/.workbuddy\`）—— **代码在 GitHub 上，记忆却只在这台机器上**。
 
 ⚠ **`-Projects` 会显著放大体积**：`.gitignore` 只挡未来，**历史里提交过的媒体照样进 bundle**

@@ -28,19 +28,12 @@
 - `_lip_metric.py`
 - `_scan_band.py`
 - `_test_L3_swap.py`
-- `_identity_anchors.json`
-- `_beast_anchors.json`
-- `_qc_beast_calib.json`
-- `_qc_identity_实测.json`
 
-## 随插件走的标定/台账
-
-⚠ 这些是**判据参数**，不是运行结果。它们必须和代码同目录：门禁用 `HERE / <文件名>` 定位，分开就找不到（改了阈值却没人知道自己改了）。
-
-- `_identity_anchors.json`
-- `_beast_anchors.json`
-- `_qc_beast_calib.json`
-- `_qc_identity_实测.json`
+> **身份/小兽门禁的锚点与标定不在本仓库** —— 它们是用**成片实测**标出来的阈值，
+> 属某一部剧的判定基准（换剧必须重标）。运行期落在
+> 项目侧 `<项目根>/产线/_anchors/`（`identity_anchors.json` / `beast_anchors.json` /
+> `beast_calib.json`），由本插件按项目根定位并读；目录不存在时自动建。
+> ⚠ 阈值**只能用成片实测定**，不能用"参考图自比"（自比恒为 1.000，会得出 0.879 这类不实际的值）。
 
 ## 文档
 
@@ -57,6 +50,6 @@
 - **只有人脸通道（ArcFace）判 FAIL**（PASS 0.60 / IMPOSTOR 0.35 / INTRA 0.85）。
   **DINOv2 整体嵌入判别力弱**（同角色 min 0.263 < 跨角色 max 0.681，两分布重叠）→ 最高只报 WARN；
   且两者维度不同（512/384），**绝不能混 stack**。
-- **拟人小兽（团子/年糕）ArcFace 不适用**（0.40–0.51 噪声，常检不出脸）。
+- **拟人小兽角色**的 ArcFace 不适用（0.40–0.51 噪声，常检不出脸）。
 - `blackdetect` **抓不到本项目的空槽占位**（占位是深灰蓝底 + 字幕，不是纯黑）→
   靠 L2b 灰度标准差判据才抓得出（实测 E1 预览版含 24.0s 空槽 = 全片 28%）。

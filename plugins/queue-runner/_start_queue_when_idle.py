@@ -12,8 +12,8 @@
 三重确认（连续 CONFIRM 次空闲，间隔 POLL 秒）才启动，避免卡在两段之间的瞬间空隙。
 
 用法：
-  python _start_queue_when_idle.py --queue e1_queue10_补拍1-7a.json
-  python _start_queue_when_idle.py --queue e1_queue10_补拍1-7a.json --dry-run
+  python _start_queue_when_idle.py --queue <队列>.json
+  python _start_queue_when_idle.py --queue <队列>.json --dry-run
 """
 from __future__ import annotations
 

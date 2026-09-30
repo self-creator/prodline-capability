@@ -3,8 +3,8 @@
 import json
 import pathlib
 
-SRC = pathlib.Path(r"<PROJECTS>/<PROJECT>/编剧/分集剧本/第01集_再吃一碗就旺了_完整剧本.md")
-OUT = pathlib.Path(r"<CODE>/cross-check-hub/e1_ep01_script_payload.json")
+SRC = pathlib.Path(r"<项目根>/<剧本>.md")
+OUT = pathlib.Path(r"<本工具目录>/e1_ep01_script_payload.json")
 
 script = SRC.read_text(encoding="utf-8")
 
@@ -28,7 +28,7 @@ scope = """【复检范围·必读（违反则本次复检无效）】
 """
 
 payload = {
-    "title": "E1《<PROJECT>》第 1 集剧本 · 三角色复检",
+    "title": "E1能力仓库第 1 集剧本 · 三角色复检",
     "prompt": scope + script,
 }
 OUT.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

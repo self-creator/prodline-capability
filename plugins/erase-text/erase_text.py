@@ -13,7 +13,7 @@ erase_text.py —— 擦除画面内 AI 幻觉乱码文字（替代「扫到乱�
 3. **先检测再处理**：只在真的检出文字的帧上做修复，其余帧原样拷贝（省时且零损失）。
 4. **保留原音轨**：重编码时 `-c:a copy`，不碰音画同步（口型链成果不受影响）。
 
-依赖环境：D:/soft/vsr/.venv/Scripts/python.exe
+依赖环境：<SOFT>/vsr/.venv/Scripts/python.exe
 权重（VSR 仓库自带，无需下载）：
   - 检测：backend/models/V5/ch_det（PP-OCRv5_server_det）
   - 修复：backend/models/big-lama/big-lama_{1..5}.pt（需合并为 big-lama.pt）
@@ -136,7 +136,7 @@ def probe_video(path):
 
 
 def build_detector(fast=False):
-    # ⚠️ 两条必须的规避（本机实测 D:/soft/vsr/.venv，2026-09-29）：
+    # ⚠️ 两条必须的规避（本机实测 <SOFT>/vsr/.venv，2026-09-29）：
     #  1) 关闭 paddle 的「CPU 默认 mkldnn」：paddle 3.3.1 的 PIR 执行器 + oneDNN
     #     在本检测模型上抛 NotImplementedError:
     #       ConvertPirAttribute2RuntimeAttribute not support

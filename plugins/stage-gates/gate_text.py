@@ -17,7 +17,7 @@ gate_text.py —— 第 2.5 关「文本层结构门禁」（剧本 ↔ 分镜�
 纯规则、纯 CPU、零 API、不占 GPU，<1 秒，可与出片队列并行。
 
 用法：
-    P="<HOME>/.workbuddy/binaries/python/versions/3.13.12/python.exe"
+    P="<python>"
     "$P" gate_text.py --script 编剧/分集剧本/第01集_xxx.md \\
         --boards 分镜/黄金三集分镜脚本.md \\
         --dialogue 配音/E1_gptsovits/dialogue_manifest.json --ep 1
@@ -376,7 +376,7 @@ def main() -> int:
     if fails:
         print("→ 拒收：先改上游文本，**不要用「换 seed 重出」去修输入错误**（重出只治生成随机性）。")
 
-    out = Path(a.outdir) if a.outdir else (HERE / "_text_gate")
+    out = Path(a.outdir) if a.outdir else (_proj_mod().WORKSPACE / "_text_gate")
     out.mkdir(parents=True, exist_ok=True)
     jf = out / f"{sp.stem}_text.json"
     jf.write_text(json.dumps(

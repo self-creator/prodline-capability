@@ -12,7 +12,7 @@
 失败的条目会记录原因（例如卡通角色 "Face not detected"），不中断其余条目。
 
 用法：
-  python lipsync_batch.py --list 口型清单.json [--root <PROJECTS>/<PROJECT>]
+  python lipsync_batch.py --list 口型清单.json [--root <项目根>]
       [--model 1.6] [--steps 20] [--guidance-scale 1.0] [--fps-out 30]
 """
 

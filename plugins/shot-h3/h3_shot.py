@@ -20,7 +20,7 @@
   python h3_shot.py --prompt "..." --shot test --no-upscale         # 只生成不放大
   python h3_shot.py --shot t --sr-only x.mp4 --mute                 # 明确丢弃音轨
 
-注意：超分接口要求 source_path 必须在 workspace(D:\\soft\\MinimaxH3-ONNX) 内，
+注意：超分接口要求 source_path 必须在 workspace(<SOFT>\\MinimaxH3-ONNX) 内，
       故超分统一用 workspace 内的原始产物路径，项目目录里的副本仅作归档。
 """
 

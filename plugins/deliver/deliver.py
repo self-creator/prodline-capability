@@ -20,7 +20,7 @@ E1 成片早就有（`E1_字幕预览.mp4`），**发布物料一份都没有** 
   · 不碰剧集备案 / 资质申报 —— 那是**人工办理项**，只列进清单打勾，不做任何自动判定
 
 用法：
-    P="<HOME>/.workbuddy/binaries/python/versions/3.13.12/python.exe"
+    P="<python>"
     "$P" deliver.py --film 成片/E1/E1_字幕预览.mp4 \\
         --dialogue 配音/E1_gptsovits/dialogue_manifest.json --ep 1
     "$P" deliver.py --film ... --ep 1 --force-material   # 覆盖已存在的发布物料
@@ -102,7 +102,7 @@ def probe_dur(ffprobe: str, film: Path) -> float:
 def resolve(p: str | Path) -> Path:
     """路径基准兼容：**cwd 优先，项目根兜底**。
     本脚本既可能从项目根跑（`成片/E1/E1_字幕预览.mp4`），也可能从 产线/ 跑
-    （`../成片/E1/E1_字幕预览.mp4`）—— 不兼容就会拼出 `douyin/成片/...`（实测踩过）。"""
+    （`../成片/E1/E1_字幕预览.mp4`）—— 不兼容就会拼出 `<上级目录>/成片/...`（实测踩过）。"""
     q = Path(p)
     if q.is_absolute():
         return q
@@ -210,7 +210,7 @@ def render_title_desc(mat: dict) -> str:
 """ + "\n".join(f"{i}. {c}" for i, c in enumerate(cands, 1)) + f"""
 
 > 红果标题口径：**「事件 + 悬念」**，不剧透、留悬念、带情绪词。
-> 反例：`第1集` / `<PROJECT>第1集`（= "标题敷衍"，平台明确列为低质特征）。
+> 反例：`第1集` / `<剧名>第1集`（= "标题敷衍"，平台明确列为低质特征）。
 
 ## 简介
 ```

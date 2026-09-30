@@ -47,15 +47,19 @@ PROJ = Path(_proj_mod().PROJ.as_posix())
 SYS_PY = sys.executable
 CV_PY = Path(_proj_mod().LATENTSYNC_ROOT.as_posix() + r"/.venv/Scripts/python.exe")
 
-SCR = PROJ / "编剧" / "分集剧本"
-BOARDS = PROJ / "分镜" / "黄金三集分镜脚本.md"
+SCR = PROJ / (_proj_mod().project_data("pipeline").get("script_dir") or "编剧/分集剧本")
+BOARDS = PROJ / (_proj_mod().project_data("pipeline").get("boards")
+                 or "分镜/黄金三集分镜脚本.md")
 
-EP_SCRIPT = {
-    1: SCR / "第01集_再吃一碗就旺了_完整剧本.md",
-}
-EP_DIALOGUE = {
-    1: PROJ / "配音" / "E1_gptsovits" / "dialogue_manifest.json",
-}
+# ⭐ 各集剧本 / 配音清单 / 在役队列**都不在本文件里** —— 属项目内容，
+#    从 `<项目根>/产线/_project_data/pipeline.json` 读（换剧 = 换数据包，不改代码）。
+_PIPE = _proj_mod().project_data("pipeline")
+EP_SCRIPT = {int(k): SCR / v for k, v in (_PIPE.get("episode_script") or {}).items()}
+EP_DIALOGUE = {int(k): PROJ / v for k, v in (_PIPE.get("episode_dialogue") or {}).items()}
+# 取不到就指向一个**显然不存在**的文件名：让第 5.5 关的 req 检查**响一声**（fail-closed），
+# 而不是静默跳过 —— 静默跳过会让"没配"看起来像"配了且过了"。
+_AQ = _PIPE.get("active_queue") or "<未配置 pipeline.json 的 active_queue>.json"
+QUEUE = PROJ / "产线" / _AQ
 
 
 def stage_defs(ep: int) -> list[dict]:
@@ -84,9 +88,9 @@ def stage_defs(ep: int) -> list[dict]:
                  "--ep", str(ep)], "py": "sys",
          "req": [sc, BOARDS]},
         {"id": "5.5", "name": "出片输入 · 队列/prompt 前置门禁（F1–F9）",
-         "cmd": [SYS_PY, "gate_prompt.py", "--queue", str(PROJ / "产线" / "e1_queue8_全量卡通重做.json"),
+         "cmd": [SYS_PY, "gate_prompt.py", "--queue", str(QUEUE),
                  "--script", str(sc)], "py": "sys",
-         "req": [PROJ / "产线" / "e1_queue8_全量卡通重做.json", sc]},
+         "req": [QUEUE, sc]},
         {"id": "6", "name": "图片场景生成 · 场景一致性（S1–S5）",
          "cmd": [str(CV_PY), "gate_scene.py", "--boards", str(BOARDS), "--ep", str(ep),
                  "--shots-dir", str(PROJ / "成片" / f"E{ep}")], "py": "cv",

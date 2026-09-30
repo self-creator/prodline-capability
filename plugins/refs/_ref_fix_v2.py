@@ -1,4 +1,4 @@
-"""顾长守参考图「保身份·换画风」v2 扫描器
+"""角色参考图「保身份·换画风」v2 扫描器
 针对 v1 缺陷：cfg=1.0(Lightning 蒸馏) 导致文本引导失效 -> 模型按先验把老人脸美颜年轻化。
 
 本脚本对比两条路线：
@@ -7,7 +7,7 @@
   D    路线2：关闭 Lightning，全步数 20 步 + cfg4.0，让 prompt 真正生效
 
 产出：_卡通版测试/fixv2_<tag>.png
-用法：python _ref_fix_v2.py [--views 01-正面特写] [--chars 顾长守]
+用法：python _ref_fix_v2.py [--views 01-正面特写] [--chars <角色>]
 """
 
 
@@ -65,20 +65,10 @@ STYLE_NEG = (
 )
 
 # ============ 角色卡 v2：把输入图的五官特征「逐项写死」============
-CHARS = {
-    "顾长守": (
-        "中国老年男性，58 岁，饺子馆掌勺，硬朗威严、外冷内热。"
-        "【脸型】方块脸、宽下颌角、颧骨外扩，必须与输入图完全相同的宽脸轮廓，禁止改成椭圆脸、鹅蛋脸、瘦长脸；"
-        "【鼻子·最高优先级】鼻翼宽大、鼻头圆钝肉感厚重、鼻梁宽厚低平，"
-        "必须与输入图完全一模一样，禁止变窄、变尖、变挺、变翘、禁止改成鹰钩鼻或高鼻梁；"
-        "【眉毛】与输入图完全一致的灰白色浓眉，眉尾略下垂，禁止改成黑色眉、浓黑眉；"
-        "【眼睛】小而有神、单眼皮或内双、眼尾下垂、眼袋明显；"
-        "【皱纹】保留输入图额头的横向抬头纹、眉间竖纹、深法令纹、眼角鱼尾纹，以卡通化的线条造型表现（不是写实皮肤纹理）；"
-        "【头发】灰黑花白短寸发，黑白灰三色混合，发际线略后移，与输入图一致；"
-        "【面部毛发】面部干净无胡须，仅下颌与唇上极淡的青色胡青阴影（不是白色胡茬、不是山羊胡、不是络腮胡）；"
-        "【服装】白色卷袖汗衫、深蓝色布围裙、白毛巾搭在左肩"
-    ),
-}
+# ⚠ **角色卡 prompt 不在这里** —— 逐项写死五官的正文属**内容本体**，
+#   故放项目侧 `产线/_project_data/ref_build.json` 的 `ref_style_chars`。
+_RB = _proj_mod().project_data("ref_build")
+CHARS: dict[str, str] = dict(_RB.get("ref_style_chars") or {})
 VIEW_HINT = {
     "00-定妆照": "全身站姿设定图，正面站立，双臂交叉抱胸，肩部以上为面部特写",
     "01-正面特写": "面部特写设定图，正面朝向镜头，肩部以上",
@@ -192,7 +182,8 @@ def run_one(src: Path, dst: Path, prompt, seed, denoise, steps, cfg, use_lora, t
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--char", default="顾长守")
+    ap.add_argument("--char", default=_proj_mod().cast_default("human"),
+                    help="角色名（默认取项目侧 cast.json 的 defaults.human）")
     ap.add_argument("--view", default="01-正面特写")
     ap.add_argument("--outdir", default="_卡通版测试")
     ap.add_argument("--only", default="", help="只跑某个 tag 前缀")

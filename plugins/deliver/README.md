@@ -12,7 +12,7 @@
 
 ## 命令
 
-- `capability.py run deliver -- <参数>` — 生成交付包（例：run deliver -- --film 成片/E1/E1_字幕预览.mp4 --ep 1）（`deliver.py`）
+- `capability.py run deliver -- <参数>` — 生成交付包（例：run deliver -- --film <成片目录>/<成片文件>.mp4 --ep 1）（`deliver.py`）
 - `capability.py run ai-label -- <参数>` — 生成/校验 AI 生成内容标识（`ai_label.py`）
 
 ## 文件

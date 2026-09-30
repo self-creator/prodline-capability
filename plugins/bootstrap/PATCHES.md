@@ -26,7 +26,7 @@
 
 ## `latentsync-vae-offline` ｜把 VAE 从联网改为本地
 
-**文件**：`D:/soft/LatentSync/scripts/inference.py`（约第 57 行）
+**文件**：`<SOFT>/LatentSync/scripts/inference.py`（约第 57 行）
 **实测现状**：
 ```python
 # 离线本地加载（原为 "stabilityai/sd-vae-ft-mse"，需联网；已改为本地目录，见 checkpoints/sd-vae-ft-mse）
@@ -94,7 +94,7 @@ _vae_src = _vae_local if os.path.isdir(_vae_local) else "stabilityai/sd-vae-ft-m
 
 ## `latentsync-checkenv-cuda` ｜自检脚本加 `--cuda` 开关
 
-**文件**：`D:/soft/LatentSync/_check_env.py`（**本机自建**，非上游文件）
+**文件**：`<SOFT>/LatentSync/_check_env.py`（**本机自建**，非上游文件）
 **实测现状**：第 60–66 行
 ```
 # 注意：torch.cuda.is_available() 会初始化 CUDA 上下文（约 200-400MB 显存）。

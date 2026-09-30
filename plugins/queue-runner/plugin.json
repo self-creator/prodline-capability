@@ -19,7 +19,7 @@
   "commands": [
     {
       "name": "queue",
-      "summary": "跑一个队列 JSON（例：run queue -- --queue e1_queue8_全量卡通重做.json）",
+      "summary": "跑一个队列 JSON（例：run queue -- --queue <队列>.json）",
       "script": "run_queue.py"
     },
     {

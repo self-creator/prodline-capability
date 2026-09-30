@@ -11,7 +11,7 @@
     正好解决「参考音频从哪来」这个卡点。
 
 用法：用 GPT-SoVITS 的 runtime python 跑（它已带 modelscope）：
-  D:\\soft\\GPT-SoVITS-v2pro-20250604\\runtime\\python.exe fetch_tts_models.py
+  <SOFT>\\GPT-SoVITS-v2pro-20250604\\runtime\\python.exe fetch_tts_models.py
 """
 from __future__ import annotations
 

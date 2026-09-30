@@ -28,11 +28,14 @@ __pycache__/
 # ---- 本机覆盖层（只影响这台机器的装配配置，不该共享）----
 cordis.local.toml
 
-# ---- 使用方配置：本仓库服务于哪个项目（每台机器/每个项目都可能不同）----
-# 本仓库是**通用产品**，不知道自己服务于哪个项目 —— 由使用方在此声明。
-# 换机后复制 project.txt.example 为 project.txt 并改路径即可；
-# 也可用环境变量 PRODLINE_PROJECT 覆盖（优先级更高）。
+# ---- 使用方配置：服务于哪个项目 / 外部根在哪（每台机器都可能不同）----
+# 本仓库是**通用产品**，不知道自己服务于哪个项目，也**不写死任何本机盘符** ——
+# 由使用方声明。两种形式任选（都不进 git）：
+#   · project.txt —— 简化形式，只给**项目根**（一行纯文本）
+#   · host.toml   —— 完整体：`[paths]` 下给 project_root / soft_root / code_root / tools_root
+# 也可用环境变量覆盖（优先级更高）：PRODLINE_PROJECT / PRODLINE_SOFT / PRODLINE_CODE / PRODLINE_TOOLS
 project.txt
+host.toml
 
 # ---- 媒体（一律不收；能力与内容分离）----
 *.mp4
@@ -59,6 +62,19 @@ project.txt
 queue*.json
 *_qc.json
 *_qc.summary.json
+
+# ---- 门禁/工具的运行态目录：`plugins/<插件>/_<名字>/` ----
+# ⚠ 2026-10-01 实测（真事故，未遂）：这类目录里出现过**文件名含剧名**的产物
+#   —— 形如 `plugins/stage-gates/_orig_gate/<剧名>_originality.json`，
+#   而当时它**没有被忽略** → 一次 `git add -A` 就会带上 GitHub。
+#   治本做法已做（写入点改到**项目侧** `产线/_<名字>/`）；此处再兜一道，
+#   防"哪天某个脚本又写回能力仓库"。
+# ⚠ 只忽略**目录**：`plugins/*/_test_*.py` 是回归测试，必须进仓库（它不匹配这条）。
+plugins/*/_*/
+
+# ---- 本机指针 / 跟机器绑定的配置 ----
+# `repo-path` 指针：备份工具住在仓库之外，靠它找到仓库根；一换机就不同，**不是资产**。
+repo_path.txt
 
 # ---- 诊断/临时产物 ----
 *.tmp

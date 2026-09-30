@@ -18,20 +18,20 @@ import subprocess
 import sys
 from pathlib import Path
 
-FF = str(_proj_mod().H3_ROOT) + r"\.h3-workbench\bin\ffmpeg.exe"
-FP = str(_proj_mod().H3_ROOT) + r"\.h3-workbench\bin\ffprobe.exe"
-BASE = Path(str(_proj_mod().PROJ))
+_PJ = _proj_mod()
+FF = str(_PJ.H3_ROOT) + r"\.h3-workbench\bin\ffmpeg.exe"
+FP = str(_PJ.H3_ROOT) + r"\.h3-workbench\bin\ffprobe.exe"
+BASE = Path(str(_PJ.PROJ))
 TMP = BASE / "产线" / "_wmcheck"
 TMP.mkdir(parents=True, exist_ok=True)
 
-IMGS = [
-    BASE / "场景库" / "01-饺子馆内景_基准图_竖版.png",
-    BASE / "场景库" / "02-雪夜老街外景_基准图_竖版.png",
-    BASE / "场景库" / "05-雪后放晴老街_竖版基准图.png",
-    BASE / "角色库" / "年糕" / "参考图" / "00-定妆照.png",
-    BASE / "角色库" / "年糕" / "参考图" / "06-角部形态特写.png",
-    BASE / "角色库" / "年糕" / "参考图" / "07-蔫版情绪（1-10用）.png",
-]
+# 取哪些图当「干净样本」是**项目内容**（哪几个场景基准图 / 哪个角色的参考图），
+# 故从项目侧 `产线/_project_data/cast.json` 的 `probes.watermark_samples` 读。
+_SAMPLES = _PJ.cast_probe("watermark_samples")
+if not _SAMPLES:
+    raise SystemExit("✗ 取不到水印自查样本 —— 请检查 "
+                     f"{_PJ.PROJECT_DATA / 'cast.json'} 的 probes.watermark_samples")
+IMGS = [BASE / s for s in _SAMPLES]
 
 crops = []
 for i, p in enumerate(IMGS):

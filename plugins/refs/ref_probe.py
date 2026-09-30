@@ -1,11 +1,14 @@
 """Ref2VA 参考图模式验证（自动排队）
 
-流程：等 GPU 空闲 → 用「年糕定妆照 + 角部形态特写」作参考图，出 1 段 5 秒视频
+流程：等 GPU 空闲 → 用「定妆照 + 角部形态特写」作参考图，出 1 段 5 秒视频
      → 抽帧存证，供人工对比角形态是否被锁定。
 
-背景：1-5a 已证伪「纯 prompt 锁角形态」；本验证测试 references 硬输入能否压住漂移。
+背景：纯 prompt 已证伪「锁角形态」；本验证测试 references 硬输入能否压住漂移。
 接口约束（app.py InferenceRequest）：temporal_mode=native、conditioning_mode=text、
 duration 5-15s、图片≤9 张。h3_shot.py 的 --ref-image 已处理这些。
+
+⚠ 用哪些参考图 / 哪个 prompt 是**项目内容** —— 从项目侧
+  `产线/_project_data/cast.json` 的 `probes.ref2va_probe` 读（换项目不改代码）。
 
 用法：python ref_probe.py            # 等空闲后自动跑
 """
@@ -42,10 +45,7 @@ LOG = PROJ / "产线" / "ref_probe.log"
 FFMPEG = str(_proj_mod().H3_ROOT) + r"\.h3-workbench\bin\ffmpeg.exe"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-REF_IMAGES = [
-    PROJ / "角色库" / "年糕" / "参考图" / "00-定妆照.png",
-    PROJ / "角色库" / "年糕" / "参考图" / "06-角部形态特写.png",
-]
+REF_IMAGES = [PROJ / p for p in (_proj_mod().cast_probe("ref2va_probe", {}) or {}).get("refs", [])]
 
 
 def log(msg: str) -> None:
@@ -80,9 +80,13 @@ def main() -> int:
         time.sleep(30)
 
     log("GPU 空闲 → 启动 Ref2VA 验证段（5s native，耗时未知，请观察前 3 分钟估算总时长）")
+    _prb = _proj_mod().cast_probe("ref2va_probe", {}) or {}
+    if not _prb.get("prompt_file") or not REF_IMAGES:
+        log("跳过：项目侧 cast.json 缺 probes.ref2va_probe（prompt_file / refs）")
+        return 1
     cmd = [PY, str(_PKG / "shot-h3" / "h3_shot.py"),
-           "--prompt-file", str(PROJ / "成片" / "E1" / "prompt_1-5a.txt"),
-           "--shot", "1-5a-ref", "--steps", "4"]
+           "--prompt-file", str(PROJ / _prb["prompt_file"]),
+           "--shot", _prb.get("shot", "ref-probe"), "--steps", "4"]
     for r in REF_IMAGES:
         cmd += ["--ref-image", str(r)]
 

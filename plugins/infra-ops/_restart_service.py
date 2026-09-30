@@ -14,7 +14,7 @@
 
 用法（在 产线/ 目录下）：
   python _restart_service.py --status                        # 只看状态，不动任何东西
-  python _restart_service.py --queue e1_queue8_全量卡通重做.json
+  python _restart_service.py --queue <队列>.json              # 队列名取自项目侧 pipeline.json
   python _restart_service.py --queue ... --no-queue           # 只起 WebUI
   python _restart_service.py --queue ... --dry-run            # 只体检，不启任何进程
   python _restart_service.py --queue ... --ensure             # 幂等自愈（计划任务周期调用）
@@ -54,19 +54,22 @@ LINE = PROJ / "产线"
 RUNQ = _PKG / "queue-runner" / "run_queue.py"
 LOGP = LINE / "queue.log"
 def _cap_root() -> Path:
-    """定位 产线能力/ —— 兼容「产线/ 下的 runpy 垫片」这种跑法。
+    """定位能力仓库根 —— 靠"哪一级有 `proj.py`"，**不写死仓库目录名**。
 
-    ⚠ 垫片的 __file__ 在 产线/ 下，向上找不到 产线能力/proj.py，故需第二条路径。
+    ⚠ 旧实现的兜底会在 `here.parents` 里找一个**名为 `产线能力` 的目录**。
+      2026-10-01 仓库改名 `prodline-capability/` 后，那条兜底**成了死代码**，
+      而且它抛的错还指着已经不存在的旧名 —— 排查时会被带到完全错误的方向。
+      **正确判据是"这一级有没有 proj.py"，不是"这一级叫什么名字"。**
     """
     here = Path(__file__).resolve()
-    for p in here.parents:                          # 真身在 产线能力/ 下
+    for p in here.parents:                                # plugins/infra-ops → … → 仓库根
         if (p / "proj.py").exists():
             return p
-    for p in here.parents:                          # 垫片：产线/x.py → 项目根/产线能力/
-        cand = p / "产线能力"
-        if (cand / "proj.py").exists():
-            return cand
-    raise RuntimeError("找不到 产线能力/proj.py —— 路径真相源缺失")
+    env = os.environ.get("PRODLINE_CAPABILITY")            # 显式覆盖（换机 / 软链 / 别处一份）
+    if env and (Path(env) / "proj.py").exists():
+        return Path(env).resolve()
+    raise RuntimeError(
+        f"能力仓库根定位失败：{here} 的各级父目录下都没有 proj.py —— 请设 PRODLINE_CAPABILITY")
 
 
 _CAP = _cap_root()
@@ -90,7 +93,10 @@ KEEPLOCK = LINE / ".keeper_lock"
 QCONSOLE = LINE / "_queue_console.log"
 KEEPLOG = LINE / "_keeper.log"
 STATE = LINE / "_service_state.json"
-SCRIPT = "编剧/分集剧本/第01集_再吃一碗就旺了_完整剧本.md"
+# 第 5.5 关（槽时长真值）用的剧本：**默认值属项目内容**，从
+# `<项目根>/产线/_project_data/pipeline.json` 的 `default_episode_script` 读。
+# 取不到就是空串 → 下游按"文件不存在"跳过 F3 槽覆盖检查（并留日志），不猜。
+SCRIPT = str(_proj_mod().project_data("pipeline").get("default_episode_script") or "")
 
 # boot.py 真身（纯 ASCII 路径 = 计划任务 /TR 能安全解析）与它在项目内的副本。
 # 副本存在的唯一理由：真身**既不在 git 仓库、也不在 backup.ps1 的备份范围**里
@@ -391,7 +397,7 @@ def start_webui(mod, timeout: int) -> int:
         if mod.health_ok():
             log(f"✓ WebUI 就绪（用时约 {i * 5 + 5}s）")
             return p.pid
-    log("✗ WebUI 未在超时内就绪 → 人工介入（查 D:\\soft\\MinimaxH3-ONNX\\_webui.log）")
+    log("✗ WebUI 未在超时内就绪 → 人工介入（查 <SOFT>\\MinimaxH3-ONNX\\_webui.log）")
     return -1
 
 

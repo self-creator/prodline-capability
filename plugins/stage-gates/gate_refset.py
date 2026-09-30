@@ -23,11 +23,11 @@
   检不到脸（兽形/侧脸/大远景） → 回退 DINOv2-small（整体形貌）
   报告里如实写出每个角色走的是哪条通道、人脸检出率多少。
 
-环境：D:/soft/LatentSync/.venv/Scripts/python.exe（cv2 + insightface + onnxruntime，全 CPU）
+环境：<SOFT>/LatentSync/.venv/Scripts/python.exe（cv2 + insightface + onnxruntime，全 CPU）
 用法：
   python gate_refset.py --calib              # 只出分布，用于标定阈值
   python gate_refset.py                      # 全角色体检
-  python gate_refset.py --char 年糕           # 单角色
+  python gate_refset.py --char <角色>        # 单角色
   python gate_refset.py --json _refset.json
 退出码：0 = 无 FAIL ｜ 1 = 用法错 ｜ 2 = 存在 FAIL
 """
@@ -61,7 +61,8 @@ CHAR_DIR = _proj_mod().PROJ.as_posix() + r"/角色库"
 ROOT_FACE = _proj_mod().LATENTSYNC_ROOT.as_posix() + r"/checkpoints/auxiliary"
 MODEL = _proj_mod().LATENTSYNC_ROOT.as_posix() + r"/checkpoints/dinov2/dinov2-small.onnx"
 HERE = os.path.dirname(os.path.abspath(__file__))
-ANCHOR_F = os.path.join(HERE, "_refset_anchors.json")
+# ⚠ 锚点是从**本项目参考图**算出来的（键是角色名）⇒ 属内容，放项目侧。
+ANCHOR_F = str(_proj_mod().WORKSPACE / "_anchors" / "refset_anchors.json")
 
 # ── 阈值：2026-09-29 **实测标定**（6 角色 / 30 张正式参考图，勿凭感觉改）──────
 #   同角色跨图[DINOv2] min 0.263 / 中位 0.754 ｜ [ArcFace] min 0.436 / 中位 0.877
@@ -87,10 +88,9 @@ TH = {
 # ── 角色出场级（2026-09-29 新增）：参考图的作用是锁「出镜形象」───────────────
 #   **不出镜的角色不需要 3 张**。判据不是"图少就补"，而是"这个角色到底怎么出镜"。
 #
-#   E1 实测：钱总全剧**不给脸** —— 剧本第 16 行明写「钱总 8 秒立住（不给脸）」，
-#   场 8/10 只有「黑车停街口 · 车窗降一条缝」（剧本第 229 行：窗内剪影不给脸），
-#   台词「月底前，搬空。」是**画外音**。→ 其参考图集只承担「锁车型 + 锁剪影轮廓」，
-#   2 张（定妆照 + 情绪照）已足够。
+#   实测：某个「剪影级」角色全剧**不给脸** —— 剧本明写「8 秒立住（不给脸）」，
+#   后续场景只有「车窗降一条缝 · 窗内剪影不给脸」，台词是**画外音**。
+#   → 其参考图集只承担「锁车型 + 锁剪影轮廓」，2 张（定妆照 + 情绪照）已足够。
 #
 #   ⚠️ 本项目裁定：**不补第 3 张，改阈值分级**。理由有三 ——
 #     ① 无出镜需求 → 补图是形式动作，不产生任何画面收益；
@@ -98,21 +98,16 @@ TH = {
 #        强行补只会给图集引入噪声；
 #     ③ 「张数」这类阈值本就是**假设**（原 min_refs=3 是拍脑袋定的），
 #        碰到反例应当**修正假设**，而不是扭曲现实去迎合假设。
-ROLE_TIER = {
-    "顾长守": "lead",        # 11 张，男主
-    "年糕":   "lead",        #  8 张，主角（兽形）
-    "顾小满": "lead",        #  6 张
-    "顾北":   "support",     #  6 张
-    "团子":   "support",     #  5 张
-    "钱总":   "silhouette",  #  2 张，不给脸（画外音 + 车窗剪影）
-}
+# 角色 → 出场级（决定「至少几张参考图」）。⚠ **不写死角色名** ——
+# 读项目侧 `产线/_project_data/cast.json` 的 `tier`（换剧不改代码）。
+ROLE_TIER = _proj_mod().cast_tier()
 TIER_MIN_REFS = {"lead": 3, "support": 3, "silhouette": 2}
 TIER_LABEL = {"lead": "主角（露脸·多镜）", "support": "配角（露脸）",
               "silhouette": "剪影级（不给脸/画外音）"}
 
 EXCLUDE_MARK = (".orig.", "_废弃_", "_thumb_", "_t.png", "_t.jpg", "_tmp", "_bak", "_old")
 # 「情绪/形态图」：脸与定妆照**本来就不该一样**（刻意设计的变化）。
-# 实测依据：年糕 `07-蔫版情绪` 与 `00-定妆照` 人眼是同一只（白毛/鹿角/大眼/红肚兜福字/腮红全一致），
+# 实测依据：小兽角色的 `07-蔫版情绪` 与 `00-定妆照` 人眼是同一只（毛色/角/眼/服饰全一致），
 # 但 ArcFace 仅 0.436 —— 差的是表情+构图+背景。对这类图低于阈值只记 INFO，不报 WARN。
 VARIANT_MARK = ("情绪", "蔫", "大战", "战斗", "形态", "特写", "凶相", "显形", "变装")
 IMG_EXT = (".png", ".jpg", ".jpeg", ".webp")
@@ -568,8 +563,11 @@ def main():
                                 "hallu": round(r["hallu"], 1), "color": r["color"]}
                                for r in recs]
         if anchors:
-            json.dump({k: v.tolist() for k, v in anchors.items()},
-                      open(ANCHOR_F, "w", encoding="utf-8"), ensure_ascii=False)
+            os.makedirs(os.path.dirname(ANCHOR_F), exist_ok=True)
+            with open(ANCHOR_F, "w", encoding="utf-8") as w:
+                json.dump({k: v.tolist() for k, v in anchors.items()}, w,
+                          ensure_ascii=False, indent=2)
+                w.write("\n")
             out["anchors_saved"] = ANCHOR_F
         with open(a.json, "w", encoding="utf-8") as w:
             json.dump(out, w, ensure_ascii=False, indent=2)

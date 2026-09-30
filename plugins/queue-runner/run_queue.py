@@ -7,14 +7,14 @@
   4) 全程写日志到 产线/queue.log
 
 用法：
-  python run_queue.py --queue e1_queue.json
-  python run_queue.py --queue e1_queue.json --skip-finish   # 不补做在跑任务的后处理
+  python run_queue.py --queue <队列>.json
+  python run_queue.py --queue <队列>.json --skip-finish   # 不补做在跑任务的后处理
 
 队列 JSON 格式（相对项目根目录或绝对路径）：
   [{"shot": "1-6a", "prompt": "成片/E1/prompt_1-6a.txt", "steps": 4}, ...]
 
 Ref2VA（锁角色形态）队列项扩展字段：
-  ref      : ["角色库/年糕/参考图/00-定妆照.png", ".../06-角部形态特写.png"]  # → --ref-image，自动切 native + 5s
+  ref      : ["角色库/小兽主角/参考图/00-定妆照.png", ".../06-角部形态特写.png"]  # → --ref-image，自动切 native + 5s
   duration : 15            # 秒（Ref2VA 要求 5-15）
   native   : true          # 标记 native 任务（停滞判据/硬上限按 native 放宽）
 
@@ -70,7 +70,17 @@ H3_ROOT = Path(str(_proj_mod().H3_ROOT))
 PROJ = Path(str(_proj_mod().PROJ))
 _PKG = Path(__file__).resolve().parent.parent        # plugins/ 目录
 SHOT_PY = _PKG / "shot-h3" / "h3_shot.py"          # 搬迁后：走能力仓库，见 _PKG 定义
-OUT = PROJ / "成片" / "E1"
+# 本集工作目录：代号由**队列 JSON 的 `ep` 字段**决定（main 读完队列后 `_set_ep()` 覆盖）。
+# ⚠ 不要把某一集的代号写死在代码里 —— 那是**内容回流**（换集/换剧就要改代码）。
+#    模块级先给默认值，是为了让 `--finish-shot` 这类**早于读队列**的路径也有目录可用。
+DEFAULT_EP = 1
+OUT = PROJ / "成片" / f"E{DEFAULT_EP}"
+
+
+def _set_ep(ep) -> None:
+    """按队列声明的集号切换本集工作目录（`main` 读到队列 JSON 后立即调用）。"""
+    global OUT
+    OUT = PROJ / "成片" / f"E{int(ep or DEFAULT_EP)}"
 LOG = PROJ / "产线" / "queue.log"
 
 # ---------- 质检钩子（2026-09-29）----------
@@ -143,7 +153,7 @@ def ensure_webui(timeout: int = 300, force: bool = False) -> bool:
     subprocess.run(["taskkill", "/F", "/IM", "h3-workbench.exe"],
                    capture_output=True, text=True)
     # 2) 杀真正占用 7860 的进程（实测 h3-workbench.exe 只是启动器，
-    #    实际服务是 D:\soft\python311\python.exe，只杀启动器杀不干净）
+    #    实际服务是 <SOFT>\python311\python.exe，只杀启动器杀不干净）
     try:
         r = subprocess.run(["netstat", "-ano"], capture_output=True, text=True,
                            encoding="utf-8", errors="replace")
@@ -594,6 +604,8 @@ def main() -> int:
     if not qpath.is_absolute():
         qpath = PROJ / "产线" / qpath
     raw = json.loads(qpath.read_text(encoding="utf-8"))
+    # 集号随队列走：**立刻**切换本集工作目录 —— 其后所有 `OUT` 的使用都依赖它。
+    _set_ep(raw.get("ep") if isinstance(raw, dict) else DEFAULT_EP)
     # 队列 JSON 两种形态都支持：
     #   旧： [ {...}, {...} ]
     #   新： { "shots":[...], "script":"...", "style_hint":"...", "ep":1 }   ← 集级字段随队列走，少漏参
@@ -754,6 +766,23 @@ def main() -> int:
 
     release_gpu_lock()
     log(f"队列结束：成功 {ok}/{len(queue)}（跳过已出 {skipped}）")
+
+    # ---- 队列收尾即验证（2026-10-01）----
+    # ⭐ 队列**全部成功** → 立刻跑阶段 6（接缝 / 画风台账 / 外观锚点漂移），
+    #    不等"交给人确认"才发现画面级缺陷。全 CPU，不与出片抢资源。
+    # ⚠ 只有**全部成功**才触发验证：有失败时跑门禁只会刷出一堆"缺素材 UNVERIFIED"，
+    #    把真问题淹掉（本项目反复踩过的"假红灯把真问题埋掉"）。
+    # ⚠ 通知失败**绝不影响队列结果**（flowhook 内部兜住一切异常，退出码不变）。
+    _ep = int((raw.get("ep") if isinstance(raw, dict) else 1) or 1)
+    try:
+        from services import flowhook
+        if ok == len(queue):
+            flowhook.notify("6", _ep, target=qpath.name, note=f"队列完成 {ok}/{len(queue)}")
+        else:
+            log(f"· 队列有失败（{ok}/{len(queue)}）→ 不触发阶段 6 验证（避免缺素材的假红淹掉真问题）")
+    except Exception as _e:                    # noqa: BLE001
+        log(f"⚠ 工作流通知不可用（不影响队列）：{type(_e).__name__}: {_e}")
+
     if args.then_ref_probe and ok == len(queue):
         log("队列全部成功 → 自动启动 ref_probe.py（Ref2VA 角形态验证）")
         subprocess.Popen([sys.executable, str(_PKG / "refs" / "ref_probe.py")],

@@ -30,15 +30,11 @@
 - `gate_delivery.py`
 - `gate_style.py`
 - `_style_sheet.py`
-- `_style_baseline.json`
-- `seam_types.json`
 
-## 随插件走的标定/台账
-
-⚠ 这些是**判据参数**，不是运行结果。它们必须和代码同目录：门禁用 `HERE / <文件名>` 定位，分开就找不到（改了阈值却没人知道自己改了）。
-
-- `_style_baseline.json`
-- `seam_types.json`
+> ⚠ `seam_types.json`（接缝类型表）与 `_style_baseline.json`（逐段画风基线台账）
+> **已移出本仓库**：前者是项目侧配置（`<项目根>/产线/seam_types.json`），
+> 后者是**逐段运行记录**（随项目增长），都在项目侧。
+> 门禁按项目根定位并读；**换剧要换 seam_types，不是改代码**。
 
 ## 文档
 

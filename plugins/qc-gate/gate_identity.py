@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """gate_identity.py —— 角色一致性（换脸 / 漂移）自动门禁
 
-背景：口型有 SyncNet、乱码有高频扫描、规格有 ffprobe，但**"这段里的人还是不是顾长守"
+背景：口型有 SyncNet、乱码有高频扫描、规格有 ffprobe，但**"这段里的人还是不是该出现的那个角色"
 一直只能靠人眼**（用户报过的"三排不是一个人"就是这类）。本脚本把这条也变成机器判据。
 
 原理：ArcFace(w600k_r50, buffalo_l) 人脸嵌入的余弦相似度。两类核查：
@@ -13,13 +13,15 @@
   # 1) 标定：算全角色参考图之间的相似度矩阵 → 给出可用阈值（先跑这个）
   python gate_identity.py --calib
   # 2) 核查一段（raw 或红果规格都行）
-  python gate_identity.py --video 成片/E1/1-2b_红果规格.mp4 --char 顾长守
+  python gate_identity.py --video 成片/<集>/<段>_红果规格.mp4 --char <角色>
   # 3) 批量 + 出 JSON（可接重出队列：退出码 2 = 有 FAIL）
-  python gate_identity.py --shots 1-1,1-2b,1-3 --dir 成片/E1 --char 顾长守 --json _qc_identity.json
+  python gate_identity.py --shots <段>,<段> --dir 成片/<集> --char <角色> --json _qc_identity.json
 
-环境：D:/soft/LatentSync/.venv/Scripts/python.exe（insightface 0.7.3 + onnxruntime，全 CPU 不抢 GPU）
-模型：D:/soft/LatentSync/checkpoints/auxiliary/models/buffalo_l/{det_10g,w600k_r50}.onnx
+环境：<SOFT>/LatentSync/.venv/Scripts/python.exe（insightface 0.7.3 + onnxruntime，全 CPU 不抢 GPU）
+模型：<SOFT>/LatentSync/checkpoints/auxiliary/models/buffalo_l/{det_10g,w600k_r50}.onnx
 退出码：0 = 全部 PASS；2 = 存在 FAIL
+
+⚠ 角色名来自项目侧 `产线/_project_data/cast.json`（**不在本文件里**）。
 """
 
 
@@ -49,7 +51,10 @@ CHAR_DIR = _proj_mod().PROJ.as_posix() + r"/角色库"
 E1 = _proj_mod().PROJ.as_posix() + r"/成片/E1"
 ROOT = _proj_mod().LATENTSYNC_ROOT.as_posix() + r"/checkpoints/auxiliary"
 HERE = os.path.dirname(os.path.abspath(__file__))
-ANCHOR_F = os.path.join(HERE, "_identity_anchors.json")
+_PJ = _proj_mod()
+# ⚠ 锚点是**从本项目的角色参考图算出来的**（键就是本项目角色名）⇒ 属**内容**，放项目侧。
+#   （阈值 PASS_T/IMPOSTOR_T/INTRA_T 才是通用参数，留在本文件。）
+ANCHOR_F = str(_PJ.WORKSPACE / "_anchors" / "identity_anchors.json")
 
 _APP = None
 
@@ -118,16 +123,28 @@ def build_anchors(verbose=True):
             per_img[char] = used
             if verbose:
                 print(f"  锚点 {char}: 用图 {len(used)}/{len(imgs)}  {used}")
+    os.makedirs(os.path.dirname(ANCHOR_F), exist_ok=True)
     with open(ANCHOR_F, "w", encoding="utf-8") as w:
         json.dump({k: v.tolist() for k, v in anchors.items()}, w)
+        w.write("\n")
     return anchors
 
 
 def load_anchors():
-    if not os.path.exists(ANCHOR_F):
-        return build_anchors(verbose=False)
-    d = json.load(open(ANCHOR_F, encoding="utf-8"))
-    return {k: norm(np.array(v, dtype=np.float32)) for k, v in d.items()}
+    if os.path.exists(ANCHOR_F):
+        d = json.load(open(ANCHOR_F, encoding="utf-8"))
+        anchors = {k: norm(np.array(v, dtype=np.float32)) for k, v in d.items()}
+    else:
+        anchors = build_anchors(verbose=False)
+    if not anchors:
+        # ⭐ **空锚点 = 判据无效，不是"通过"**（2026-10-01 三模型交叉复检一致指出）。
+        #    没有锚点时 `check_shot` 里 `anchors.get(char)` 恒为 None → 整关**形同虚设**，
+        #    而报告上会显示"FAIL 0" —— 这正是本项目最恨的一类假绿：**它根本没判**。
+        raise SystemExit(
+            f"✗ 身份锚点为空（`{ANCHOR_F}` 不存在，且无法从角色库重建）\n"
+            f"  → 身份判据**无法成立**，fail-closed。\n"
+            f"  先做标定：gate_identity.py --calib")
+    return anchors
 
 
 # ---------------- 标定 ----------------
@@ -144,9 +161,9 @@ def calib():
     if off:
         print(f"\n  跨角色锚点相似度 = {min(off):.3f} ~ {max(off):.3f}  (均值 {np.mean(off):.3f})")
         print("  ⚠️ 参考图两两是「同一角色不同角度」，自比恒为 1.000，**不能用来定阈值**。")
-    print("\n  ── 阈值只能由「成片实测」定（以下是 2026-09-29 E1 实测标定）──")
-    print("     真该角色出现的段：与角色锚点 0.70 ~ 0.79（1-2b 0.786 / 1-4A 0.703）")
-    print("     不该出现的段    ：与角色锚点 0.04 ~ 0.06（1-3 实为年糕，其锚点 0.507）")
+    print("\n  ── 阈值只能由「成片实测」定（以下是本机实测标定）──")
+    print("     真该角色出现的段：与角色锚点 0.70 ~ 0.79")
+    print("     不该出现的段    ：与角色锚点 0.04 ~ 0.06（那段实为另一只小兽，其锚点 0.507）")
     print("     段内一致性（同段逐帧 vs 段内中位）常态 0.92 ~ 0.98")
     print("\n  → 建议：PASS_T = 0.60    IMPOSTOR_T = 0.35    INTRA_T = 0.85")
     print("     分离带清晰（0.70 vs 0.06），且与「最像他人」交叉验证可识别整段换人。")
@@ -378,9 +395,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--calib", action="store_true")
     ap.add_argument("--video")
-    ap.add_argument("--shots", help="逗号分隔；支持 seg:角色 形式，如 1-2b:顾长守,1-3:年糕")
+    ap.add_argument("--shots", help="逗号分隔；支持 <段>:<角色> 形式")
     ap.add_argument("--dir", default=E1)
-    ap.add_argument("--char", default="顾长守")
+    ap.add_argument("--char", default=_proj_mod().cast_default("human"),
+                    help="角色名（默认取项目侧 cast.json 的 defaults.human）")
     ap.add_argument("--n", type=int, default=12, help="每段抽帧数")
     ap.add_argument("--pass-t", type=float, default=0.60)
     ap.add_argument("--impostor-t", type=float, default=0.35)

@@ -15,7 +15,7 @@
 | 外部软件（ComfyUI / H3 / LatentSync / VSR / SoVITS…） | 约 380 GB | ❌ 只能靠清单重建 |
 | 模型权重（H3 / LatentSync / Qwen3-TTS / GGUF / AISHELL） | 数十 GB | ❌ 且**各自许可不同** |
 | 系统装配（计划任务 / Deploy Key / 驱动） | —— | ❌ 必须人工 |
-| 重建脚本（install.bat / _manual_install.py …） | 数十 KB | ⚠️ 原本散在 `D:\soft\*`，**一个都不在 git** → 已收进 `assets/` |
+| 重建脚本（install.bat / _manual_install.py …） | 数十 KB | ⚠️ 原本散在 `<SOFT>\*`，**一个都不在 git** → 已收进 `assets/` |
 
 最后一行是真问题：D 盘是**租赁机的数据盘，到期清空**。不收进来，换机就永久失传。
 
@@ -56,8 +56,9 @@ python plugins/bootstrap/probe.py --collect [--write]   # --write 回填 pin
 | `scriptable` | 有脚本 + 源可达 | 按 `--plan` 第 1 步跑；耗时主要是下载 |
 | `manual` | 凭据 / 超大包 / 系统设置 | **必须人工**，见 `--plan` 第 2 步 |
 
-诚实结论：**当前这台机器**的 `scriptable` 层全绿，`manual` 层还差 3 项
-（`Prodline_GitBackup` 未安装、GitHub Deploy Key 未授权、SoVITS 服务未启动）。
+诚实结论：**当前这台机器**的 `scriptable` 层全绿，`manual` 层还差 2 项
+（`Prodline_GitBackup` 任务未安装、SoVITS 服务未启动）。
+（GitHub Deploy Key 已于 2026-10-01 授权，本行随之更新 —— 清单要跟着实测走。）
 
 ## 目录
 
@@ -69,9 +70,9 @@ plugins/bootstrap/
 ├── index.py         内核接线（登记 4 条命令）
 └── assets/
     ├── README.md            每个重建件的来源与用途
-    ├── rebuild/             11 个安装/重建脚本（原在 D:\soft\*）
+    ├── rebuild/             11 个安装/重建脚本（原在 <SOFT>\*）
     └── host-tools/          不在任何 git 仓库的基建件
-        ├── prodline-backup/     每晚离机备份（push.py + install_task.cmd）
+        ├── repo-backup/         每晚离机备份（push.py + install_task.cmd）
         └── cross-check-hub/     UAT 三模型交叉复检执行器
 ```
 

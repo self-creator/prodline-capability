@@ -1,4 +1,4 @@
-# 《<PROJECT>》AI 生成内容标识方案
+# AI 生成内容标识方案
 
 > 定稿：2026-09-28 ｜ 状态：**方案已定 + 工具已跑通（脚本 `产线/ai_label.py`）**
 > 性质：**上线硬性要求**，非可选项。红果短剧若未申报 AI 生成，存在下架/限流风险。
@@ -49,7 +49,7 @@
 
 | 字段 | 写入值 |
 |---|---|
-| `title` | 剧集名（如「<PROJECT> 第1集」） |
+| `title` | 剧集名（如「<剧名> 第1集」） |
 | `comment` | 本内容由人工智能（AI）生成合成，已按《人工智能生成合成内容标识办法》添加显式与隐式标识 |
 | `description` | AI-Generated Content / Synthetic Media |
 | `handler_name` | AI Generated Content |
@@ -63,15 +63,15 @@
 
 ## 三、工具与用法
 
-工具位置：`产线/ai_label.py`（依赖 `D:\soft\MinimaxH3-ONNX\.h3-workbench\bin\ffmpeg.exe`）
+工具位置：`产线/ai_label.py`（依赖 `<SOFT>\MinimaxH3-ONNX\.h3-workbench\bin\ffmpeg.exe`）
 
 ```bash
-PY="<HOME>/.workbuddy/binaries/python/versions/3.13.12/python.exe"
+PY="<python>"
 
 # 单集处理
 "$PY" 产线/ai_label.py --in 成片/E1/1-4B_红果规格.mp4 \
                        --out 成片/E1/1-4B_红果规格_已标识.mp4 \
-                       --title "<PROJECT> 第1集"
+                       --title "<剧名> 第1集"
 
 # 整目录批量（跳过已带 _已标识 的文件）
 "$PY" 产线/ai_label.py --batch-dir 成片/E1 --suffix _已标识

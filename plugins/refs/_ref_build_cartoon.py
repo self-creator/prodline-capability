@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""顾长守卡通参考图·批量定稿器（0.45 档 + 面部锁定保身份）
+"""角色卡通参考图·批量定稿器（0.45 档 + 面部锁定保身份）
 
 每张视角跑两遍：
   base  = denoise 0.45（强卡通质感：皮肤/头发/衣服/背景）
   face  = denoise 0.42（保身份：五官几何不漂）
 再用 insightface 检测人脸 → 椭圆 mask → 面部区域取 face、其余取 base。
 
-输出：角色库/顾长守/参考图/_卡通版_v045/<视角>.png
+输出：`<项目根>/角色库/<角色>/参考图/_卡通版_v045/<视角>.png`
+（角色名从项目侧 `产线/_project_data/cast.json` 取，不在本文件里）
 """
 
 
@@ -35,7 +36,12 @@ from _ref_faceblend import detect, face_mask, imread_u  # noqa: E402
 
 from PIL import Image  # noqa: E402
 
-REF = Path(_proj_mod().PROJ.as_posix() + r"/角色库/顾长守/参考图")
+_PJ = _proj_mod()
+_CHAR = _PJ.cast_default("human")
+if not _CHAR:
+    raise SystemExit("✗ 取不到角色名 —— 请检查 "
+                     f"{_PJ.PROJECT_DATA / 'cast.json'} 的 defaults.human")
+REF = _PJ.CAST / _CHAR / "参考图"
 TMP = REF / "_卡通版测试"
 OUT = REF / "_卡通版_v045"
 VIEWS = ["00-定妆照", "01-正面特写", "02-45度侧脸", "03-全身站姿", "04-情绪照"]
@@ -44,7 +50,7 @@ SEED = 7101
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    char = CHARS["顾长守"]
+    char = CHARS[_CHAR]
     for view in VIEWS:
         src = REF / f"{view}.png"
         if not src.exists():

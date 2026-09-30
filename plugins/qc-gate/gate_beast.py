@@ -2,8 +2,8 @@
 """gate_beast.py —— 拟人小兽角色一致性门禁（DINOv2 图像嵌入）
 
 背景：`gate_identity.py` 用 ArcFace 判人脸，对人类角色分离带清晰（0.70 vs 0.06）；
-但**拟人小兽（团子/年糕）没有"人脸"这种强结构** —— 实测兽脸与兽角色参考图只有
-0.40~0.51（噪声级），且经常根本检不出脸（1-4B 抽 12 帧有脸 0）。
+但**拟人小兽角色没有"人脸"这种强结构** —— 实测兽脸与兽角色参考图只有
+0.40~0.51（噪声级），且经常根本检不出脸（实测某小兽段抽 12 帧，有脸 0 帧）。
 → 换成通用图像嵌入 **DINOv2-small**（ViT-S/14, 88MB, ONNX, CPU 可跑，不抢 GPU）。
 
 与 gate_identity 的差异：
@@ -20,11 +20,13 @@
 
 用法：
   python gate_beast.py --calib                       # 建锚点 + 实测定阈值
-  python gate_beast.py --video 成片/E1/1-3_红果规格.mp4 --char 年糕
-  python gate_beast.py --shots 1-3:年糕,1-4B:年糕 --json _qc_beast.json
+  python gate_beast.py --video 成片/<集>/<段>_红果规格.mp4 --char <小兽角色>
+  python gate_beast.py --shots <段>:<角色>,<段>:<角色> --json _qc_beast.json
 退出码：0 = 全部 PASS；2 = 存在 FAIL
-环境：D:/soft/LatentSync/.venv/Scripts/python.exe（onnxruntime + cv2 + numpy，全 CPU）
-模型：D:/soft/LatentSync/checkpoints/dinov2/dinov2-small.onnx
+环境：<SOFT>/LatentSync/.venv/Scripts/python.exe（onnxruntime + cv2 + numpy，全 CPU）
+模型：<SOFT>/LatentSync/checkpoints/dinov2/dinov2-small.onnx
+
+⚠ 角色名来自项目侧 `产线/_project_data/cast.json`（**不在本文件里**）。
 """
 from __future__ import annotations
 
@@ -56,9 +58,15 @@ CHAR_DIR = _proj_mod().PROJ.as_posix() + r"/角色库"
 E1 = _proj_mod().PROJ.as_posix() + r"/成片/E1"
 MODEL = _proj_mod().LATENTSYNC_ROOT.as_posix() + r"/checkpoints/dinov2/dinov2-small.onnx"
 HERE = os.path.dirname(os.path.abspath(__file__))
-ANCHOR_F = os.path.join(HERE, "_beast_anchors.json")
+_PJ = _proj_mod()
+# ⚠ 锚点是**从本项目的角色参考图算出来的**（键就是本项目角色名）⇒ 属**内容**，放项目侧。
+ANCHOR_F = str(_PJ.WORKSPACE / "_anchors" / "beast_anchors.json")
+CALIB_F = str(_PJ.WORKSPACE / "_anchors" / "beast_calib.json")
 
-BEAST = ["年糕", "团子"]          # 需要走本脚本的角色（人类走 gate_identity.py）
+# 需要走本脚本的角色（人类走 gate_identity.py）。
+# ⚠ **不写死角色名** —— 读项目侧 `产线/_project_data/cast.json` 的 `kind.beast`。
+BEAST = _PJ.cast_names("beast")
+_DEFAULT_CHAR = _PJ.cast_default("beast")
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32) * 255.0
 STD = np.array([0.229, 0.224, 0.225], dtype=np.float32) * 255.0
 SZ = 224
@@ -154,24 +162,35 @@ def build_anchors(view="full", verbose=True):
             per[char] = len(es)
             if verbose:
                 print(f"  锚点 {char}: {len(es)}/{len(imgs)} 张参考图")
+    os.makedirs(os.path.dirname(ANCHOR_F), exist_ok=True)
     with open(ANCHOR_F, "w", encoding="utf-8") as w:
         json.dump({"view": view, "anchors": {k: v.tolist() for k, v in anchors.items()}}, w)
+        w.write("\n")
     return anchors
 
 
 def load_anchors():
-    if not os.path.exists(ANCHOR_F):
-        return build_anchors(verbose=False)
-    d = json.load(open(ANCHOR_F, encoding="utf-8"))
-    src = d.get("anchors", d)
-    return {k: norm(np.array(v, dtype=np.float32)) for k, v in src.items()}
+    if os.path.exists(ANCHOR_F):
+        d = json.load(open(ANCHOR_F, encoding="utf-8"))
+        src = d.get("anchors", d)
+        anchors = {k: norm(np.array(v, dtype=np.float32)) for k, v in src.items()}
+    else:
+        anchors = build_anchors(verbose=False)
+    if not anchors:
+        # 同 gate_identity：**空锚点 = 判据无效**（2026-10-01 三模型复检一致指出）。
+        # 空锚点下 `check_shot` 的 `anchors.get(char)` 恒为 None → 整关形同虚设，
+        # 报告却显示"无误" —— 「没判」被当成「判过了」。
+        raise SystemExit(
+            f"✗ 兽类锚点为空（`{ANCHOR_F}` 不存在，且无法从角色库重建）\n"
+            f"  → 兽类身份判据**无法成立**，fail-closed。")
+    return anchors
 
 
 # ---------------- 视频核查 ----------------
 MIN_INFO_STD = 8.0
 """灰度 std 低于此值 = 近乎无画面信息（全黑/纯色/极暗门板）。
 DINOv2 在这类帧上输出的是噪声级嵌入 → 会把"段内一致性"拉到 0.4x。
-实锤：1-9a（年糕扒门缝，前 60 帧是暗门板 f0 std=4.4 / f30 std=5.3，后段特写 std=61~64）
+实锤：某段（小兽主角扒门缝，前 60 帧是暗门板 f0 std=4.4 / f30 std=5.3，后段特写 std=61~64）
       未过滤时 intra_min=0.48（假报警），过滤后只剩有效画面帧。
 → 抽帧时跳过低信息帧，并把跳过数如实记录（不静默）。"""
 
@@ -289,18 +308,21 @@ def calib(view="full", n=12):
         print(f"{s:<8}" + "".join(f"{c:>22}" for c in cells))
     print("\n（每格 = 与锚点均值 / 段内一致性均值）")
     print("→ 兽类阈值需按上表的「该出现 vs 不该出现」分离带定，勿套用人脸 0.60。")
-    with open(os.path.join(HERE, "_qc_beast_calib.json"), "w", encoding="utf-8") as w:
+    os.makedirs(os.path.dirname(CALIB_F), exist_ok=True)
+    with open(CALIB_F, "w", encoding="utf-8") as w:
         json.dump({"view": view, "data": data}, w, ensure_ascii=False, indent=2)
-    print("→ _qc_beast_calib.json")
+        w.write("\n")
+    print(f"→ {CALIB_F}")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--calib", action="store_true")
     ap.add_argument("--video")
-    ap.add_argument("--shots", help="seg:角色，如 1-3:年糕,1-4B:年糕")
+    ap.add_argument("--shots", help="段:角色，逗号分隔，如 <段>:<角色>")
     ap.add_argument("--dir", default=E1)
-    ap.add_argument("--char", default="年糕")
+    ap.add_argument("--char", default=_DEFAULT_CHAR,
+                    help="角色名（默认取项目侧 cast.json 的 defaults.beast）")
     ap.add_argument("--n", type=int, default=12)
     ap.add_argument("--view", default="full", choices=["full", "center"])
     ap.add_argument("--pass-t", type=float, default=0.30,

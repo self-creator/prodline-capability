@@ -10,20 +10,20 @@ WorkBuddy 是三层记忆（官方口径 + 本次实测，2026-09-28 查证）�
 | 用户级记忆 | `~/.workbuddy/MEMORY.md` | ❌ **不会** | 我们写的全部全局规则（三模型复检、GPU 禁私自重启、素材联网查、git 权限清单…）都在这里 |
 | 工作区记忆 | `<项目>/.workbuddy/memory/` | ❌ 跟项目走 | 项目日志与项目约定；项目在 git 下会跟着仓库走 |
 
-**实测结论**：本机云端档案目前是**空的**（`memoryBlock: ""`），所以目前所有规则**只存在于本机 `<HOME>\.workbuddy\MEMORY.md`**。
+**实测结论**：本机云端档案目前是**空的**（`memoryBlock: ""`），所以目前所有规则**只存在于本机 `%USERPROFILE%\.workbuddy\MEMORY.md`**。
 手机端 / 另一台电脑登录同一账号，**看不到这些内容**。所以必须靠本方案手动备份迁移。
 
 > 来源：WorkBuddy 官方文档站 https://www.workbuddy.cn/docs/workbuddy/Overview （总览页未涉及记忆同步细节）；三层记忆与迁移清单参考公开教程（ima.qq.com 知识库《Workbuddy 入门到精通 06_记忆系统》、云巴巴《WorkBuddy 换电脑迁移》）。查证时间 2026-09-28。
 
 ## 二、本方案做什么
 
-目录：`<CODE>\workbuddy-migrate`
+目录：`<本工具目录>`
 
 - `backup.ps1` / `backup.bat` —— 一键备份（双击 bat 即可）
 - `restore.ps1` / `restore.bat` —— 一键恢复（新电脑上用）
 - 备份输出**双写**（两条命）：
-  1. `<CODE>\workbuddy-migrate\backup`（**本地 D 盘**）
-  2. `F:\WorkBuddy-Backup`（**U 盘**，就是你说的那块移动盘）
+  1. `<本工具目录>\backup`（**本地 D 盘**）
+  2. `<U盘>:\WorkBuddy-Backup`（**U 盘**，就是你说的那块移动盘）
 
 > 云端方案已放弃（2026-09-28 用户拍板：不用云盘，用 U 盘）。腾讯文档连接器虽然存在但需要额外授权，没必要。
 
@@ -37,7 +37,7 @@ WorkBuddy 是三层记忆（官方口径 + 本次实测，2026-09-28 查证）�
 | `mcp.json` / `mcp-tool-list.json` | MCP 服务器与连接器配置（本机暂无 mcp.json） |
 | `skills\` | 已装技能（**数量持续增长，不写死**；2026-09-30 实测 17 个 —— H3 链路 / 配音 / 口型 / 擦字 / 门禁 / UAT / 托管运维 / 能力仓库结构 / 装机 / 本地 LLM / 环境坑 …） |
 | `connectors\` | 连接器配置 |
-| `workspace-memory\` | 工作区记忆（默认 `D:\soft\.workbuddy\memory`） |
+| `workspace-memory\` | 工作区记忆（默认 `<软件根>\.workbuddy\memory`） |
 | `projects\<名>.bundle` | **项目 git 全量**（`-Projects` 指定时）：把有版本控制的项目打成单文件 bundle。2026-09-29 新增 —— 起因：短剧项目 1.4G 源码**既无 git 也无备份**，磁盘故障即不可逆。⚠ **体积取决于 git 历史**：`.gitignore` 只挡未来，历史里已提交的媒体照样进 bundle（本项目实测 `.git` 508MB → bundle 约 507MB，**不带 `-Projects` 时每份快照仅 ~560KB**）。恢复用 `git clone <bundle> <目录>` |
 
 ### 产出结构
@@ -66,17 +66,17 @@ WorkBuddy 是三层记忆（官方口径 + 本次实测，2026-09-28 查证）�
 ### 备份（本机，随时跑）
 
 ```
-双击 <CODE>\workbuddy-migrate\backup.bat
+双击 <本工具目录>\backup.bat
 ```
 
 脚本会自动找 U 盘（按"哪个盘符下有 `WorkBuddy-Backup`"认盘，不依赖盘符是 F 还是 G）。命令行可选：
 
 ```powershell
 .\backup.ps1                          # 本地 + 自动找 U 盘
-.\backup.ps1 -Removable "F:\"         # 显式指定 U 盘盘符
+.\backup.ps1 -Removable "<U盘>:\"         # 显式指定 U 盘盘符
 .\backup.ps1 -NoRemovable             # 只备份到本地
-.\backup.ps1 -Workspace "D:\soft" -Workspace2 "<PROJECTS>"   # 多备份几个工作区记忆
-.\backup.ps1 -Projects "<PROJECTS>\<PROJECT>"   # 项目 git 打成 bundle 一并备份（可逗号分隔多值）
+.\backup.ps1 -Workspace "<软件根>" -Workspace2 "<自研代码根>"   # 多备份几个工作区记忆
+.\backup.ps1 -Projects "<项目根>"   # 项目 git 打成 bundle 一并备份（可逗号分隔多值）
 ```
 
 ### 恢复（新电脑）
@@ -86,8 +86,8 @@ WorkBuddy 是三层记忆（官方口径 + 本次实测，2026-09-28 查证）�
 3. 双击 `restore.bat`，或：
 
 ```powershell
-.\restore.ps1 -Source "F:\WorkBuddy-Backup\latest" -DryRun    # 先只看不写
-.\restore.ps1 -Source "F:\WorkBuddy-Backup\latest"            # 真恢复
+.\restore.ps1 -Source "<U盘>:\WorkBuddy-Backup\latest" -DryRun    # 先只看不写
+.\restore.ps1 -Source "<U盘>:\WorkBuddy-Backup\latest"            # 真恢复
 ```
 
 4. 恢复后**重启 WorkBuddy**，让 `MEMORY.md` 与 `settings.json` 重新加载。
@@ -112,15 +112,15 @@ WorkBuddy 是三层记忆（官方口径 + 本次实测，2026-09-28 查证）�
 - 每加一批全局规则 / 装了新技能 / 改了权限规则 → 跑一次 `backup.bat`（约 10 秒）。
 - **换新电脑前必跑一次**，并确认屏幕上是"两个目标都校验通过"。
 - U 盘是会坏的：**本地 D 盘 + U 盘**这两份要同时在，不要只留 U 盘。
-- 可选：把 `<CODE>\workbuddy-migrate` 建成 git 仓库，规则修改就有版本历史可回溯。
+- 可选：把 `<本工具目录>` 建成 git 仓库，规则修改就有版本历史可回溯。
 
 ## 六·补、换新电脑时的「装软件」清单（⚠️ 不在本备份内）
 
-重装软件清单与一键安装脚本在 **`<HOME>\WorkBuddy\soft\`**：
+重装软件清单与一键安装脚本在 **`%USERPROFILE%\WorkBuddy\soft\`**：
 `新电脑软件清单.md` + `install-software.ps1`。
 
 ⚠️ **注意它在 C 盘，本备份脚本默认不包含 C 盘内容** → 换机前必须**单独拷走**这两份，
-否则会随旧机一起归还/清空。建议顺手复制一份到 `<CODE>\workbuddy-migrate\upload\`，
+否则会随旧机一起归还/清空。建议顺手复制一份到 `<本工具目录>\upload\`，
 让它跟着本备份一起走。
 
 ## 七、想在手机上看一眼怎么办（临时办法）
@@ -134,37 +134,37 @@ U 盘方案不适合手机。临时要手机看，就把 `backup\latest\MEMORY.m
 **2026-09-29 20:59 一次备份（当前状态）**：
 
 ```
-==> 备份到 <CODE>\workbuddy-migrate\backup  (本地盘)   校验通过
-==> 备份到 F:\WorkBuddy-Backup                       (U盘 F:\)  校验失败
+==> 备份到 <本工具目录>\backup  (本地盘)   校验通过
+==> 备份到 <U盘>:\WorkBuddy-Backup                       (U盘 <U盘>:\)  校验失败
 
 LOCAL OK   MEMORY.md (19.0 KB) / SOUL.md / IDENTITY.md / USER.md / BOOTSTRAP.md
 LOCAL OK   settings.json (39.7 KB) / mcp-tool-list.json (11.5 KB)
 LOCAL OK   skills\  /  connectors\   ·   SKIP experts\ / teams\ (本机不存在)
-LOCAL OK   D:\soft\.workbuddy\memory
+LOCAL OK   <软件根>\.workbuddy\memory
 USB FAIL -> MEMORY.md, SOUL.md, IDENTITY.md, USER.md, BOOTSTRAP.md, settings.json, mcp-tool-list.json
 ```
 
 ### ⚠️ U 盘 `F:` 已实质性损坏，当前不可作备份目标（2026-09-29 查明）
 
-- `F:\WorkBuddy-Backup` 呈**幽灵目录**：`mkdir` 报 `File exists`，但 `find`/`ls` **枚举不到任何条目**（目录项损坏）。
+- `<U盘>:\WorkBuddy-Backup` 呈**幽灵目录**：`mkdir` 报 `File exists`，但 `find`/`ls` **枚举不到任何条目**（目录项损坏）。
 - 盘上 09-28 那份备份经 `od` 查看**头部全是 `0xFF`**，连 gzip 魔数 `1f 8b` 都没有 → **数据已丢失**（闪存坏块/擦除态）。
 - 对照实验：往 **F 盘根目录**写小文件**成功** → 即"根目录能写、旧目录与旧文件全废"。
 - 与 `_bk_last.txt` 日志吻合：`对路径"…\latest\MEMORY.md"的访问被拒绝` + `Set-Content : 文件或目录损坏且无法读取`。
 - **结论**：与脚本、权限、盘符都无关，是**介质失效**。
-- **待办**：① 停止往该盘写；② 抢救盘上其它数据（`/f/project`、`ITHEIMA`）；③ **换一块盘补第二份**——目前**唯一可信副本是本地 `<CODE>\workbuddy-migrate\backup`**；④ 若还要用该盘先 `chkdsk F: /f` 或格式化，且只当临时盘、绝不存唯一副本。
+- **待办**：① 停止往该盘写；② 抢救盘上其它数据（`/f/project`、`ITHEIMA`）；③ **换一块盘补第二份**——目前**唯一可信副本是本地 `<本工具目录>\backup`**；④ 若还要用该盘先 `chkdsk F: /f` 或格式化，且只当临时盘、绝不存唯一副本。
 
 <details>
 <summary>历史：2026-09-28 19:02 那次（U 盘当时还正常）</summary>
 
 ```
-==> 备份到 <CODE>\workbuddy-migrate\backup  (本地盘)   校验通过
-==> 备份到 F:\WorkBuddy-Backup                       (U盘 F:\)  校验通过
+==> 备份到 <本工具目录>\backup  (本地盘)   校验通过
+==> 备份到 <U盘>:\WorkBuddy-Backup                       (U盘 <U盘>:\)  校验通过
 
 FILE  OK   MEMORY.md (16.3 KB) / SOUL.md / IDENTITY.md / USER.md / BOOTSTRAP.md
 FILE  OK   settings.json (39.7 KB) / mcp-tool-list.json (11.5 KB)
 FILE  SKIP mcp.json (本机不存在)
 DIR   OK   skills\  /  connectors\         SKIP experts\ / teams\ (本机不存在)
-WS    OK   D:\soft\.workbuddy\memory
+WS    OK   <软件根>\.workbuddy\memory
 ```
 
 </details>

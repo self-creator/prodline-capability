@@ -1,9 +1,10 @@
 # 能力仓库 · 边界台账（SCOPE）
 
-> 回答两个问题：**① 这套代码依赖《<PROJECT>》这个项目吗？**
+> 回答两个问题：**① 这套代码依赖使用方的某个具体短剧项目吗？**
 > **② 散落在仓库外面的脚本是什么，属于乱归档吗？**
 >
 > 建立于 2026-09-30。**只做事实登记，不粉饰**。凡"判不定"的一律标注，不写成结论。
+> 最后更新 2026-10-01（剧名/角色名/本机盘符清理 + A 类内容脚本迁出）。
 
 ---
 
@@ -11,7 +12,7 @@
 
 | 层 | 文件量 | 项目耦合 | 证据 |
 |---|---|---|---|
-| `kernel/` 内核 | ~700 行 | **零** | 全目录无 `douyin` / `<剧名>` 字眼 |
+| `kernel/` 内核 | ~700 行 | **零** | 全目录无任何目录名 / 项目名 / 角色名 / 剧集代号字眼 |
 | `services/` 共享服务 | 8 文件 | **零** | `paths.py` 仅在**注释里**提历史；实现是 env → `cordis.toml` → 推断 三级解析 |
 | `plugins/*/index.py` 装配入口 | 14 个 | **零** | 统一 `apply(ctx, config)`，只 inject `paths/logging/cli` |
 | `plugins/*/` 实现脚本 | ~150 个 | **有** | 见第二节 |
@@ -21,7 +22,7 @@
 
 ### 1.1 路径耦合（技术债，非"项目特有"）
 
-典型写法：`PROJ = Path(r"<PROJECTS>/<PROJECT>")` 写死在脚本头部。
+典型写法：`PROJ = Path(r"<项目根>")` 写死在脚本头部。
 
 | 插件 | 含项目路径的文件 / 总文件 |
 |---|---|
@@ -54,14 +55,15 @@
 | 文件 | 项目专有内容 | 性质 |
 |---|---|---|
 | `plugins/assemble/assemble_e1.py` | ~~60 处~~ → **0 处**（槽位表/台词/派生物/输出名已外置） | ✅ **2026-09-30 已外置** → `产线/_project_data/E1_assemble.json` |
-| `plugins/assemble/_build_e1_v3.py` | 31 处：E1 16 个镜头 prompt（年兽幼崽设定、剧情） | **项目内容**（就当搬走） |
-| `plugins/assemble/_build_subs.py` | 12 处：E1 字幕 | 本剧专用 |
-| `plugins/assemble/_chain_e1_finish.py` | E1 收尾链 | 本剧专用 |
-| `plugins/assemble/_patch_boards.py` | 硬编码 `分镜/黄金三集分镜脚本.md` | 本剧专用 |
-| `plugins/assemble/_test_style_*.py` `_test_derived_stale.py` | E1 自测 | 本剧专用 |
+| `plugins/assemble/_build_e1_v3.py` | 31 处：镜头 prompt（角色设定、剧情） | ✅ **2026-10-01 已迁出** → 项目侧 `产线/_project_scripts/` |
+| `plugins/assemble/_build_subs.py` | 12 处：台词字幕 | ✅ **2026-10-01 已迁出** → 同上 |
+| `plugins/assemble/_chain_e1_finish.py` | 队列接续链 | ✅ **2026-10-01 已迁出** → 同上 |
+| `plugins/assemble/_patch_boards.py` | 硬编码 `分镜/黄金三集分镜脚本.md` | ✅ **2026-10-01 已迁出** → 同上 |
+| `plugins/assemble/_test_style_*.py` `_test_derived_stale.py` | 回归测试（读项目侧数据包，**代码本身无内容字面量**） | ✅ 属能力（守卫随能力走） |
+| `plugins/assemble/_mk_manifest.py` | ~~角色名常量 `HUMAN`/`BEAST`~~ → 改**读项目侧数据包** | ✅ **2026-10-01 已外置** |
 | `plugins/audio-voice/cast_roles.py` | ~~AISHELL 说话人→角色映射~~ → **0 处** | ✅ **2026-09-30 已外置** → `产线/_project_data/voice_data.json` |
 | `plugins/audio-voice/audition_cast*.py` `audition_captain.py` | ~~本剧试听清单~~ → **0 处** | ✅ **2026-09-30 已外置** → 同上数据包 |
-| `plugins/qc-gate/gate_beast.py` | 注释举例团子/年糕；实现是**通用** DINOv2 拟人小兽判据 | ⚠ **通用能力，仅默认值带项目味** |
+| `plugins/qc-gate/gate_beast.py` | 注释举例；实现是**通用** DINOv2 拟人小兽判据 | ⚠ **通用能力，仅默认值带项目味** |
 
 **判据澄清**：`gate_beast.py` / `h3_shot.py` / `run_queue.py` / `qc_gate.py` 里的 `E1`、角色名多数是
 **默认值或示例**，可参数化 → 归 1.1 路径类；而 `assemble_e1.py`、`_build_e1_v3.py`、`cast_roles.py`
@@ -79,14 +81,15 @@
 - 守卫测试随能力走：`plugins/assemble/_test_content_decoupled.py`、`_test_lipsync_naming.py`；
   `plugins/audio-voice/_test_voice_decoupled.py`（用 **AST 扫字符串常量**判定"代码内无内容字面量"，
   文档字符串/注释里的历史说明不算）。
-- ⚠ **仍未做**：`_build_e1_v3.py` / `_build_subs.py` / `_chain_e1_finish.py` / `_patch_boards.py`
-  （A 类，可直接搬，无运行时引用）。
+- ⚠ **已做（2026-10-01）**：`_build_e1_v3.py` / `_build_subs.py` / `_chain_e1_finish.py` / `_patch_boards.py`
+  （A 类，无运行时引用）已迁到项目侧 `<项目根>/产线/_project_scripts/`；
+  `_mk_manifest.py` 的角色名常量已外置到项目侧数据包。
 
 ---
 
 ## 二、仓库外面还有什么（散落清单）
 
-### A. `<PROJECTS>\能力工作流\scripts\`（16 文件，9-28）— ⚠ **是乱归档**
+### A. `<CODE>/能力工作流/scripts/`（16 文件，9-28）— ⚠ **是乱归档**
 
 收拢前的**旧版产线脚本**，一股脑留在这里：
 
@@ -108,7 +111,7 @@
 
 | 目录 | 状态 |
 |---|---|
-| `prodline-backup/` | 已收进 `bootstrap/assets/host-tools/`；原处保留是**因每晚计划任务指向它** |
+| `repo-backup/` | 已收进 `bootstrap/assets/host-tools/repo-backup/`；**2026-10-01 两边统一**（本机原名**含项目名**，已就地改名去项目化 + 用存档覆盖为同一版）。原处保留是**因每晚计划任务指向它** |
 | `cross-check-hub/` | 已在 `assets/host-tools/`；原处仍在（40 文件，含运行日志） |
 | `h3-service-boot/` | launcher 单点；在 `infra-ops/boot_launcher_replica.py` 有字节级副本 |
 | `pc-inventory/` | 装机体检报告 3 份 → 属**调研产物**，非能力 |
@@ -129,10 +132,10 @@
 ### E. 真源头冲突与错位（值得单独处理）
 
 1. ⚠ **`voice_map.json` 两份**：`能力工作流/scripts/`（旧）vs `配音/voice_map.json`（真源）→ 拿错即用错音色。
-2. ⚠ **`角色库` 同名两处**：`douyin/角色库/`（**通用题材素材**：A2-重生复仇千金等，非本剧）
-   vs `<PROJECT>/角色库/`（本剧 6 角色）→ 同名异指，易拿错。
-3. ⚠ **本剧文档放在上级目录**：`红果短剧爆款规则.md`、`春节档萌娃剧本企划_*.md`、`题材/`、`角色卡模板.md`
-   在 `douyin/` 而非项目内 → `_接续入口.md` 把它们当"必读"，属**轻度错位**（非乱归档）。
+2. ⚠ **`角色库` 同名两处**：`<上级>/角色库/`（**通用题材素材**，非本剧）
+   vs `<项目根>/角色库/`（本剧角色）→ 同名异指，易拿错。
+3. ⚠ **本剧文档放在上级目录**：`红果短剧爆款规则.md`、剧本企划、`题材/`、`角色卡模板.md`
+   在 `<项目根>/../` 而非项目内 → `_接续入口.md` 把它们当"必读"，属**轻度错位**（非乱归档）。
 
 ---
 
@@ -257,7 +260,7 @@ V2（带修复说明的复核）结果：**三家仍判不通过**（GLM 结论�
 |---|---|
 | `kernel/` + `services/` + 14 个 `index.py` | ✅ **可移植**（`doctor` 正确推断新根，14 插件全挂载、0 失败） |
 | `bootstrap` 清单（22 项） | ✅ 换目录后**依然有效**（`remap()` 生效） |
-| **`plugins/*/` 实现脚本** | ❌ **42 个写死 `<PROJECTS>\...`** —— 换机后仍指向旧路径 |
+| **`plugins/*/` 实现脚本** | ❌ **42 个写死"本机项目盘"绝对路径** —— 换机后仍指向旧路径 |
 
 **结论升级**：路径耦合**不是**"技术债、不阻碍换机"，而是**装机能力的致命缺口** ——
 **「软件装回来了，队列却跑不动」**。`run_queue.py` / `ref_probe.py` / `assemble_e1.py`
@@ -265,7 +268,7 @@ V2（带修复说明的复核）结果：**三家仍判不通过**（GLM 结论�
 
 ### 6.2 本轮新增两处实测发现
 
-1. **`D:/soft/ffmpeg/ffprobe.exe` 是死项**：该文件**不存在**（`D:\soft\ffmpeg\` 实测只有
+1. **`<SOFT>/ffmpeg/ffprobe.exe` 是死项**：该文件**不存在**（`<SOFT>\ffmpeg\` 实测只有
    `ffmpeg.exe` 与一个 `bgm-mix.bat`），但 **4 个脚本**（`deliver` / `qc_gate` /
    `gate_delivery` / `gate_film`）把它当 ffprobe 候选 —— 靠后续候选兜住才没出事。
    **如实保留**（擅自"修正"会改变候选列表行为，那是另一个课题）。
@@ -317,4 +320,5 @@ V2（带修复说明的复核）结果：**三家仍判不通过**（GLM 结论�
 2. 🔴 **`voice-cast` 会静默回退音色决策**：`cast_roles.py` 会把已定案的**情绪种子参考音**
    覆盖回 AISHELL（`voice_map` 11 个角色全是种子）。已加 **fail-closed 顺序守卫**（要 `--force`）。
 
-**A 类仍待执行**（可直接搬，无运行时引用）：`_build_e1_v3 / _build_subs / _chain_e1_finish / _patch_boards`。
+**A 类：✅ 2026-10-01 已执行** —— `_build_e1_v3 / _build_subs / _chain_e1_finish / _patch_boards`
+已迁到 `<项目根>/产线/_project_scripts/`（改了一处：路径定位改为自包含，逻辑未动）。

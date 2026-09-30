@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
 """生成「段 → 预期角色 / 是否说话 / 角色类型」清单（QC 判据的基准表）。
 
-为什么需要它：1-3 段被身份门禁判 FAIL 其实是**正确**的（它是年糕幼崽的镜头，
-不是顾长守），但机器若不知道"本段该出现谁"，就会把它当误报。
+为什么需要它：某段被身份门禁判 FAIL 其实是**正确**的（它是另一只小兽的镜头，
+不是本段该出现的主角），但机器若不知道"本段该出现谁"，就会把它当误报。
 → 质检只对"该出现的角色"判，空镜/群像镜不判身份。
 
 预期角色的两个来源（优先级从高到低）：
-  1. 队列项 ref 字段里的角色目录：`角色库/年糕/参考图/...`（Ref2VA 锁的就是它）
+  1. 队列项 ref 字段里的角色目录：`角色库/<角色>/参考图/...`（Ref2VA 锁的就是它）
   2. prompt 文本里的 `[角色: X]` 标记（无 ref 的轻量段）
 两者都没有 → 视为空镜/群像镜（expected = null，只做段内一致性，不做跨角色比对）
 
-用法：python _mk_manifest.py [--queue e1_queue8_全量卡通重做.json] [--out shots_manifest.json]
+⚠ **角色名不在本文件里** —— 从项目侧 `产线/_project_data/cast.json` 读（换剧不改代码）。
+
+用法：python _mk_manifest.py [--queue <队列>.json] [--out shots_manifest.json]
 """
 from __future__ import annotations
 
@@ -37,13 +39,16 @@ def _proj_mod():
 # --- 注入结束 ---
 # ⚠ 2026-10-01 修：原来是 `PROJ = HERE.parents[2]` —— 一条**硬位置假设**
 #   （plugins/assemble/ 往上两级 = 仓库根 = 项目根）。能力仓库迁到
-#   <CODE>\prodline-capability\ 后，parents[2] 变成 <CODE>，
+#   <能力仓库根>\ 后，parents[2] 变成 <CODE>，
 #   **静默指错且不报错**。改用 proj.py（位置无关）。
-PROJ = Path(_proj_mod().PROJ.as_posix())
+_PJ = _proj_mod()
+PROJ = Path(_PJ.PROJ.as_posix())
 
 # 角色 → 类型。人类走 ArcFace 人脸嵌入；拟人小兽 ArcFace 无效，走 DINOv2 图像嵌入。
-HUMAN = {"顾长守", "钱总", "顾北", "顾小满"}
-BEAST = {"团子", "年糕"}
+# ⚠ **角色名是项目内容，不写在这里** —— 读 `<项目根>/产线/_project_data/cast.json`。
+#   写死角色名会让"通用产品"退化成"某部剧的私有脚本"（换剧就得改代码）。
+HUMAN = set(_PJ.cast_names("human"))
+BEAST = set(_PJ.cast_names("beast"))
 
 SPEAK_KEYS = ["说话", "开口", "台词", "对白", "说：", "镜头前说", "张口"]
 OBJ_KEYS = ["环境/群像镜", "不出现主要角色正脸特写"]
@@ -95,9 +100,17 @@ def build(queue_path: Path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--queue", default="e1_queue8_全量卡通重做.json")
+    # ⭐ 默认队列名**不写在这里** —— 它是项目内容，从
+    #    `<项目根>/产线/_project_data/pipeline.json` 的 `active_queue` 读。
+    #    取不到就报错要求显式给（不猜一个看着合理的名字）。
+    _aq = _PJ.project_data("pipeline").get("active_queue")
+    ap.add_argument("--queue", default=_aq,
+                    help="队列 JSON（默认取项目侧 pipeline.json 的 active_queue）")
     ap.add_argument("--out", default=str(PROJ / "产线" / "shots_manifest.json"))
     a = ap.parse_args()
+    if not a.queue:
+        ap.error("缺 --queue，且项目侧 pipeline.json 未配置 active_queue "
+                 "（生成 manifest 需要知道『在役的是哪个队列』）")
 
     qp = Path(a.queue)
     if not qp.is_absolute():

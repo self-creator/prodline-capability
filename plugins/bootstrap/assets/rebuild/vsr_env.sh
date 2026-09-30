@@ -6,9 +6,9 @@
 #      换来的是「不占 GPU」→ 可与 H3 出片队列并行运行
 #   3) 跳过 GUI 依赖（pyside6 / je-showinfilemanager），只用后端
 set -u
-UV="<HOME>/.workbuddy/binaries/python/envs/default/Scripts/uv.exe"
-PY311="D:/soft/python311/python.exe"
-VENV="D:/soft/vsr/.venv"
+UV="${PRODLINE_UV:-uv}"                       # 本机托管 uv；装到别处时用 which uv
+PY311="${PRODLINE_SOFT:-/d/soft}/python311/python.exe"
+VENV="${PRODLINE_SOFT:-/d/soft}/vsr/.venv"
 IDX="https://pypi.tuna.tsinghua.edu.cn/simple"
 ts(){ date +"%H:%M:%S"; }
 

@@ -18,7 +18,7 @@ PLUGIN_NAME = "queue-runner"
 PLUGIN_DIR = Path(__file__).resolve().parent
 
 COMMANDS = [
-    ("queue", "run_queue.py", [], "跑一个队列 JSON（例：run queue -- --queue e1_queue8_全量卡通重做.json）"),
+    ("queue", "run_queue.py", [], "跑一个队列 JSON（例：run queue -- --queue <队列>.json）"),
     ("queue-when-idle", "_start_queue_when_idle.py", [], "等 GPU 空闲后再投队列"),
 ]
 

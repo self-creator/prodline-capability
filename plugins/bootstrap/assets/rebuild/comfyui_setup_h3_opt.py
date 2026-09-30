@@ -5,13 +5,34 @@ H3 内存优化落地（等三模型下载完成后执行）：
   2) 在两个工作流尾部注入 🎈VRAM-Cleanup / 🎈RAM-Cleanup 节点
   3) 安装官方 Wan2.2-TI2V-5B 模板并适配竖屏 704x1280（快编引擎）
 """
+import os
+import sys
+from pathlib import Path
+
+
+def _soft_root() -> Path:
+    """软件安装根 —— 优先环境变量 PRODLINE_SOFT；其次借能力仓库的 `proj.py`
+    （本副本就住在它下面）；都没有才降级为占位符（装到别处请显式设 PRODLINE_SOFT）。"""
+    env = os.environ.get("PRODLINE_SOFT")
+    if env:
+        return Path(env)
+    for p in Path(__file__).resolve().parents:
+        if (p / "proj.py").exists():
+            sys.path.insert(0, str(p))
+            import proj
+            return Path(proj.SOFT)
+    return Path(r"<软件根>")
+
+
+SOFT = _soft_root()
+
 import json
 import shutil
 import sys
 import time
 from pathlib import Path
 
-WF_DIR = Path(r"D:/soft/ComfyUI/user/default/workflows")
+WF_DIR = SOFT / "ComfyUI" / "user" / "default" / "workflows"
 NVFP4 = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
 INT8 = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
 STAMP = time.strftime("%Y%m%d-%H%M%S")
@@ -154,7 +175,7 @@ def main():
 
     log("=" * 66)
     log("【3】安装 Wan2.2-TI2V-5B 快编引擎模板（竖屏）")
-    install_ti2v_template(Path(r"D:/安装包/_ti2v.json"))
+    install_ti2v_template(Path(os.environ.get("PRODLINE_PKGS", r"<安装包根>")) / "_ti2v.json")
     log("=" * 66)
     log("完成。")
 

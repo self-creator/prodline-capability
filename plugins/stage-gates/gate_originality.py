@@ -28,12 +28,12 @@ gate_originality.py —— 「原创性与来源台账」门禁（阶段 0 出�
 纯规则、纯 CPU、零 API、不占 GPU，<1 秒，可与出片队列并行。
 
 用法：
-    P="<HOME>/.workbuddy/binaries/python/versions/3.13.12/python.exe"
+    P="<python>"
     "$P" gate_originality.py                       # 用默认 provenance.json
     "$P" gate_originality.py --provenance <路径> --root <项目根>
 
 退出码：0 = 无 FAIL | 1 = 用法/文件错误 | 2 = 存在 FAIL
-产物：<_orig_gate>/<项目>_originality.json
+产物：<产线>/_orig_gate/originality.json
 """
 from __future__ import annotations
 
@@ -267,9 +267,15 @@ def main() -> int:
     if fails:
         print("→ 拒收：先补齐台账，**不要**带着说不清来源的素材进成片。")
 
-    out = Path(a.outdir) if a.outdir else (HERE / "_orig_gate")
+    # 输出**固定 ASCII 名**，且落在**项目侧**运行态目录。
+    # ⚠ 两处修正（2026-10-01，端到端实测暴露）：
+    #   ① 旧版用 `ledger["project"]`（= 剧名）当文件名 → **内容回流进能力仓库的输出**，
+    #      换剧就变名、且剧名进了能力侧的产物路径；
+    #   ② 旧版默认目录是 `HERE / "_orig_gate"`（**能力仓库内**）→ 运行态落在产品仓库里，
+    #      与"能力仓库不装运行态"的边界冲突。改到项目侧 `<产线>/_orig_gate/`。
+    out = Path(a.outdir) if a.outdir else (_proj_mod().WORKSPACE / "_orig_gate")
     out.mkdir(parents=True, exist_ok=True)
-    jf = out / f"{ledger.get('project', 'proj')}_originality.json"
+    jf = out / "originality.json"
     jf.write_text(json.dumps(
         {"provenance": str(pp), "root": str(root), "results": res,
          "summary": {"FAIL": len(fails), "WARN": len(warns)}}, ensure_ascii=False, indent=2),

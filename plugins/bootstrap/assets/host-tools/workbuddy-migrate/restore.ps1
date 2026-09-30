@@ -2,16 +2,16 @@
   WorkBuddy 配置 / 记忆 一键恢复（新电脑用）
   ------------------------------------------------------------
   用法（PowerShell 5.1 可直接运行，或双击 restore.bat）：
-    .\restore.ps1 -Source "F:\WorkBuddy-Backup\latest"
+    .\restore.ps1 -Source "<U盘>:\WorkBuddy-Backup\latest"
         # 从 U 盘备份恢复到本机 ~/.workbuddy
 
-    .\restore.ps1 -Source "<CODE>\workbuddy-migrate\backup\latest"
+    .\restore.ps1 -Source "<本工具目录>\backup\latest"
         # 从本地备份恢复
 
     .\restore.ps1 -Source "..." -DryRun
         # 只列出将要恢复的内容，不真写（推荐先跑一次）
 
-    .\restore.ps1 -Source "..." -Workspace "D:\soft"
+    .\restore.ps1 -Source "..." -Workspace "<软件根>"
         # 指定工作区记忆恢复到哪里
 
   行为约定：
@@ -20,8 +20,8 @@
     - 恢复完成后会自动做一轮 MD5 校验，报告恢复结果是否和备份一致。
 #>
 param(
-  [string]$Source    = "<CODE>\workbuddy-migrate\backup\latest",
-  [string]$Workspace = "D:\soft",
+  [string]$Source    = (Join-Path $PSScriptRoot "backup\latest"),
+  [string]$Workspace = $env:PRODLINE_SOFT,      # 未设则跳过"工作区记忆"备份
   [switch]$DryRun    = $false
 )
 
@@ -30,7 +30,7 @@ $src = Join-Path $HOME ".workbuddy"
 if (-not (Test-Path $Source)) {
   Write-Host "备份源不存在: $Source" -ForegroundColor Red
   Write-Host "请先插上 U 盘，或把备份目录拷到本机，再用 -Source 指过去。" -ForegroundColor Yellow
-  Write-Host "常见位置: F:\WorkBuddy-Backup\latest" -ForegroundColor Yellow
+  Write-Host "常见位置: <U盘>:\WorkBuddy-Backup\latest" -ForegroundColor Yellow
   exit 1
 }
 

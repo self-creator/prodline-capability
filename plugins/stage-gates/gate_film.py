@@ -24,7 +24,7 @@ gate_film.py —— 阶段 8「成片级质检」（**观众唯一看到的东�
   INFO —— 指标记录
 
 用法：
-    P="<HOME>/.workbuddy/binaries/python/versions/3.13.12/python.exe"
+    P="<python>"
     "$P" gate_film.py --film 成片/E1/E1_粗剪.mp4 \\
         --subs 成片/E1/_subs/E1_dialogue.ass \\
         --dialogue 配音/E1_gptsovits/dialogue_manifest.json --expect-dur 86 --ep 1
@@ -547,7 +547,7 @@ def main() -> int:
     if fails:
         print("→ 拒收：成片级问题改装配/字幕/标识，**不要**回去重出镜头。")
 
-    out = Path(a.outdir) if a.outdir else (HERE / "_film_gate")
+    out = Path(a.outdir) if a.outdir else (_proj_mod().WORKSPACE / "_film_gate")
     out.mkdir(parents=True, exist_ok=True)
     jf = out / f"{fp.stem}_film.json"
     jf.write_text(json.dumps({"film": str(fp), "subs": str(subs) if subs else None,

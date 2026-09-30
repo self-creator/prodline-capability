@@ -57,8 +57,34 @@ SPEC_SUFFIX = "_红果规格"
 #    一律外置到 `产线/_project_data/<集>_assemble.json`，能力仓库只留通用装配逻辑。
 #    缘由见 `产线能力/SCOPE.md` §6.4：内容耦合会让"能力仓库"退化成"某部剧的私有脚本"，
 #    换剧、换机、给别人复用都要改代码。用 `PRODLINE_EP_DATA=<json>` 可指向别的数据包。
-EP_DATA = Path(os.environ.get(
-    "PRODLINE_EP_DATA", str(ROOT / "产线" / "_project_data" / "E1_assemble.json")))
+def _data_pack_path() -> Path:
+    """装配数据包位置 —— **一律在项目侧**（`产线/_project_data/`）。
+
+    优先级：环境变量 `PRODLINE_EP_DATA`
+            → 项目侧 `pipeline.json` 的 `active_assemble_data`
+            → `_project_data/` 下**唯一**的 `*_assemble.json`
+            → 报错
+
+    ⚠ 不在这里写死某一集的包名 —— 那是**内容**（换剧 / 换集都要改代码）。
+    """
+    env = os.environ.get("PRODLINE_EP_DATA")
+    if env:
+        return Path(env)
+    d = _proj_mod().PROJECT_DATA
+    named = _proj_mod().project_data("pipeline").get("active_assemble_data")
+    if named:
+        return d / named
+    cands = sorted(d.glob("*_assemble.json")) if d.is_dir() else []
+    if len(cands) == 1:
+        return cands[0]
+    raise SystemExit(
+        f"✗ 无法确定装配数据包：{d} 下有 {len(cands)} 个 `*_assemble.json`\n"
+        f"  （0 个 = 还没准备；≥2 个 = 歧义）\n"
+        f"  任选其一：设 PRODLINE_EP_DATA=<json>，"
+        f"或在 {d / 'pipeline.json'} 里配 active_assemble_data")
+
+
+EP_DATA = _data_pack_path()
 if not EP_DATA.exists():
     raise SystemExit(
         f"缺装配数据包：{EP_DATA}\n"
@@ -72,6 +98,19 @@ SLOTS = OUT / "slots"
 BGM = ROOT / _D["bgm"]
 DIALOGUE = ROOT / _D["dialogue_wav"]
 OUT_NAMES = _D["outputs"]
+
+
+def _out_path(key: str) -> Path:
+    """输出文件名**一律来自数据包** `outputs`；缺键即报错。
+
+    ⚠ 不写"看着合理"的默认名（如 `E1_交付版.mp4`）—— 那正是**内容回流进代码**的入口，
+      本插件的解耦守卫正是抓到 4 处这种兜底默认值才补的这一条。
+    """
+    name = OUT_NAMES.get(key)
+    if not name:
+        raise SystemExit(f"✗ 装配数据包缺 `outputs.{key}`：{EP_DATA}")
+    return OUT / name
+
 LABEL = _D.get("label", "")                       # 集标签，仅用于文档标题
 DESIGN_DUR = _D.get("design_duration_s")          # 分镜原设计时长（s），可缺省
 
@@ -409,11 +448,11 @@ def finalize(vp, ap, total, delivery: bool = False):
     # 旧版 `-crf 18` 实测只有 4915kbps < 红果 5500 底线 —— 这是**不合规**，
     # 不是"画质偏好"，所以交付版直接改成码率模式，不再用 crf。
     if delivery:
-        a_out = OUT / OUT_NAMES.get("delivery", "E1_交付版.mp4")
+        a_out = _out_path("delivery")
         venc = ["-b:v", "8000k", "-maxrate", "12000k", "-bufsize", "16000k",
                 "-preset", "medium"]
     else:
-        a_out = OUT / OUT_NAMES.get("preview", "E1_粗剪_节奏预览.mp4")
+        a_out = _out_path("preview")
         venc = ["-crf", "18", "-preset", "veryfast"]
     run([FF, "-y", "-hide_banner", "-loglevel", "error", "-i", str(vp), "-i", str(ap),
          "-filter_complex", "[0:v]subtitles=subs.ass:fontsdir=.,format=yuv420p[v]",
@@ -423,7 +462,7 @@ def finalize(vp, ap, total, delivery: bool = False):
          "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
          "-movflags", "+faststart", str(a_out)], cwd=str(OUT))
 
-    b_out = OUT / OUT_NAMES.get("clean", "E1_粗剪_纯净版.mp4")
+    b_out = _out_path("clean")
     run([FF, "-y", "-hide_banner", "-loglevel", "error", "-i", str(vp), "-i", str(ap),
          "-map", "0:v", "-map", "1:a", "-c:v", "copy",
          "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
@@ -474,7 +513,7 @@ def write_table(manifest):
         L += ["", "**素材时长不足、靠冻结撑住的槽**（需重出更长的段）：", ""]
         L += [f'- {m["name"]}：槽 {m["dur"]}s，源仅 {m.get("src_dur", 0):.2f}s，冻结 {m.get("fill", 0):.2f}s'
               for m in manifest if (m.get("fill") or 0) > 0.02]
-    (OUT / OUT_NAMES.get("table", "槽位表.md")).write_text("\n".join(L) + "\n", encoding="utf-8")
+    _out_path("table").write_text("\n".join(L) + "\n", encoding="utf-8")
     print(f"  槽位表写入：真实运动 {motion:.2f}s ｜ 冻结 {freeze:.1f}s ｜ 静帧 {still:.1f}s ｜ 待补 {pend:.1f}s")
 
 
@@ -568,7 +607,7 @@ def export_slots(ep: int = 1) -> Path:
 def precheck_style(ep: int = 1) -> tuple[bool, str]:
     """装配前**画风门禁**（2026-09-29 新增；2026-09-30 改为 fail-closed + 真源比对）。
 
-    由来：E1 的 `1-9b` 是旧**写实版** —— 顾长守旧参考图是写实渲染，而 H3 的 Ref2VA 下
+    由来：E1 的 `1-9b` 是旧**写实版** —— 主角旧参考图是写实渲染，而 H3 的 Ref2VA 下
     「**参考图画风权重 > prompt 文字描述**」，所以出片必然半写实；其余段是 3D 卡通。
     两者混进同一支成片 → 画风断裂，比单点缺陷更刺眼。
     而 `gate_film`（成片质检）与 `qc_gate`（出片质检）**都检不出「画风不符」** ——
@@ -828,3 +867,19 @@ if __name__ == "__main__":
     print("=" * 70)
     write_table(man)
     print("\n完成。")
+
+    # ---- 完成即验证（2026-10-01）----
+    # ⭐ 这是「复检落到实处」的落点：装配**一完成**就通知工作流引擎，
+    #    立即跑阶段 7（整片质检 + 发布物料门禁）。缺陷不再等到"交给人确认"才被发现。
+    # ⚠ 通知失败**绝不影响装配结果**（flowhook 内部兜住一切异常，退出码不变）。
+    try:
+        import sys as _sys
+        _root = next((q for q in Path(__file__).resolve().parents if (q / "proj.py").exists()), None)
+        if _root is not None and str(_root) not in _sys.path:
+            _sys.path.insert(0, str(_root))
+        from services import flowhook
+        flowhook.notify("7", int(_D.get("episode") or 1),
+                        target=EP.name,
+                        note=f"装配完成（{'交付版' if delivery else '评审版'}）")
+    except Exception as _e:                    # noqa: BLE001
+        print(f"  ⚠ 工作流通知不可用（不影响装配）：{type(_e).__name__}: {_e}")

@@ -69,7 +69,7 @@ SIZE = 224  # SyncNet 输入尺寸（LatentSync 版；96 会在末层 Conv3d 维
 
 
 def _ffmpeg_ok(exe):
-    """本机坑：D:/soft/ffmpeg8-shared 版启动即**静默退出**（无输出、exit 0），
+    """本机坑：<SOFT>/ffmpeg8-shared 版启动即**静默退出**（无输出、exit 0），
     必须实测 `-version` 才能确认可用。"""
     try:
         p = subprocess.run([exe, "-version"], capture_output=True, text=True, timeout=20)

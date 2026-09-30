@@ -4,13 +4,13 @@
 而种子音频生成总共只要几分钟 —— 插空跑最划算，不必等人来手动开。
 
 前置条件（会自动等待，不满足就继续等）：
-  1) Qwen3-TTS 模型已下完（D:\\soft\\Qwen3-TTS-models\\...）
-  2) qwen-tts 环境已装好（D:\\soft\\qwen-tts-venv）
+  1) Qwen3-TTS 模型已下完（<SOFT>\\Qwen3-TTS-models\\...）
+  2) qwen-tts 环境已装好（<SOFT>\\qwen-tts-venv）
 
 判定 GPU 空闲：连续 3 次（每次间隔 30s）H3 的 /api/jobs 里没有 running/queued 任务。
 
 用法：
-  python seed_voice_guard.py [--who 年糕 团子] [--interval 30] [--idle-hits 3]
+  python seed_voice_guard.py [--who 小兽主角 小兽配角] [--interval 30] [--idle-hits 3]
 """
 from __future__ import annotations
 

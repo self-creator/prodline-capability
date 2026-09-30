@@ -16,7 +16,7 @@
 硬门槛：**SIT 未过不进 UAT**（见 --sit-gate）。
 
 用法：
-    P="<HOME>/.workbuddy/binaries/python/versions/3.13.12/python.exe"
+    P="<python>"
     "$P" uat_review.py --stage script --target <剧本.md>
     "$P" uat_review.py --stage film   --sit-gate --target <分镜表.md>
     "$P" uat_review.py --stage script --roles 平台合规 --target <剧本.md>     # 最省，3 次调用
@@ -57,7 +57,7 @@ E1 = PROJ / "成片" / "E1"
 
 HUB = Path(_proj_mod().CODE_ROOT.as_posix() + r"/cross-check-hub")
 EXECUTOR = HUB / "drama-review.mjs"
-DEFAULT_OUTDIR = HERE / "_uat"
+DEFAULT_OUTDIR = _proj_mod().WORKSPACE / "_uat"
 
 MAX_PAYLOAD_BYTES = 64 * 1024          # 与 review-lib.MAX_INPUT_BYTES 一致（每个角色 ×3 家，费用按角色数放大）
 ALL_ROLES = ["受众", "创作者", "平台合规"]

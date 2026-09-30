@@ -1,6 +1,6 @@
 # 行尾纪律：换机检出时不要让 Windows 脚本变成 LF
 #
-# 起因：assets/rebuild/*.bat 与 assets/host-tools/prodline-backup/*.cmd 是
+# 起因：assets/rebuild/*.bat 与 assets/host-tools/repo-backup/*.cmd 是
 # 从本机原样收拢的**可执行安装脚本**。它们被计划任务 / 双击调用，
 # 若检出成 LF 行尾，在某些 Windows 环境下会诡异地失败（且报错信息毫无指向性）。
 # 显式钉死，不依赖各台机器上的 core.autocrlf 设置。

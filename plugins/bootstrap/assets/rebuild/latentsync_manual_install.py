@@ -8,6 +8,27 @@
 做法：从清华镜像拿 sdist → 解压 → 把包目录复制进 venv 的 site-packages
       → 补一个最小 .dist-info（让 importlib.metadata 能查到版本）
 """
+import os
+import sys
+from pathlib import Path
+
+
+def _soft_root() -> Path:
+    """软件安装根 —— 优先环境变量 PRODLINE_SOFT；其次借能力仓库的 `proj.py`
+    （本副本就住在它下面）；都没有才降级为占位符（装到别处请显式设 PRODLINE_SOFT）。"""
+    env = os.environ.get("PRODLINE_SOFT")
+    if env:
+        return Path(env)
+    for p in Path(__file__).resolve().parents:
+        if (p / "proj.py").exists():
+            sys.path.insert(0, str(p))
+            import proj
+            return Path(proj.SOFT)
+    return Path(r"<软件根>")
+
+
+SOFT = _soft_root()
+
 import io
 import json
 import shutil
@@ -20,8 +41,8 @@ MIRROR_JSON = "https://pypi.tuna.tsinghua.edu.cn/pypi/{name}/json"
 URL_REWRITE_FROM = "https://files.pythonhosted.org/packages/"
 URL_REWRITE_TO = "https://pypi.tuna.tsinghua.edu.cn/packages/"
 
-SP = Path(r"D:\soft\LatentSync\.venv\Lib\site-packages")
-MANUAL = Path(r"D:\soft\LatentSync\_manual")
+SP = SOFT / "LatentSync" / ".venv" / "Lib" / "site-packages"
+MANUAL = SOFT / "LatentSync" / "_manual"
 MANUAL.mkdir(parents=True, exist_ok=True)
 
 # (PyPI 名, 版本, sdist 内要安装的包目录)

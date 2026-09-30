@@ -208,7 +208,7 @@ plugins/<name>/
 - 数十 GB 模型权重（且**各许可不同**：Apache-2.0 / MIT / GPL-3.0 / MiniMax 社区许可）
 - 系统级装配（计划任务、Deploy Key、显卡驱动）
 - **重建脚本本身**（`install.bat` / `_manual_install.py` / `_patch_insightface.py`…）
-  —— 它们原本散在 `D:\soft\*`，**一个都不在任何 git 仓库**
+  —— 它们原本散在 `<SOFT>\*`，**一个都不在任何 git 仓库**
 
 最后一条最阴：D 盘是**租赁机的数据盘，到期清空**。也就是说"怎么装"这件事
 曾经只存在于**一台会消失的机器**的磁盘上。

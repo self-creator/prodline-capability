@@ -19,8 +19,8 @@
    — 服务类（H3 7860 / SoVITS 9880）没起 → SERVICE_DOWN。依赖装了但没启动，
      与"依赖没装"是两回事，混在一起会误导。
 
-2. **路径换盘自适应**：manifest 里的路径按本机默认盘符写死（D:/soft、<PROJECTS>/...），
-   换机若换盘符不该全表作废 → 这里做前缀重映射（可用环境变量覆盖）。
+2. **路径换盘自适应**：manifest 里的路径用**占位符**（`{SOFT}` / `{PROJECT}` …）而非某个
+   本机盘符；换机若换了盘，只改 `host.toml` 的映射，清单本身不动。
 
 3. **不猜版本**：`--collect` 从实际安装里读 commit / python 版本，
    与 manifest 的 `pin` 对比。读不到就报 UNVERIFIED，绝不按"应该是"填。
@@ -51,20 +51,45 @@ MANIFEST = HERE / "manifest.toml"
 
 CAP_ROOT = HERE.parents[1]        # 能力仓库根
 
-# 项目根：能力仓库是**通用产品**，项目根由使用方给定（环境变量 PRODLINE_PROJECT / 仓库根 project.txt）。
-# ⚠ 这里**刻意容错、不 fail-closed** —— 与 `proj.py` 的严格行为不同，理由是场景不同：
-#   bootstrap 的定位恰恰是"**换机时项目内容可能还没到位**"。若此处直接崩，
-#   装机检查在最需要它的时候反而跑不起来。
-#   取不到 → PROJ_ROOT = None（**不用"看着像"的错路径兜底**），由 remap() 跳过该条映射。
-try:
-    if str(CAP_ROOT) not in sys.path:
-        sys.path.insert(0, str(CAP_ROOT))
-    import proj as _projroot
-    PROJ_ROOT = Path(_projroot.PROJ.as_posix())
-    PROJ_ROOT_ERR = None
-except Exception as _e:                # noqa: BLE001
-    PROJ_ROOT = None
-    PROJ_ROOT_ERR = f"{type(_e).__name__}: {_e}"
+# ---- 使用方路径：**容错读取**（与 proj.py 的 fail-closed 刻意不同）----
+# 为什么态度不同：bootstrap 的定位恰恰是「**换机时项目内容可能还没到位**」。
+#   若此处也 fail-closed，装机检查会在最需要它的时候先崩掉 —— 反而失去诊断能力。
+#   所以这里只读「拿没拿到」；拿不到就把占位符**原样留着**，不拿错路径兜底。
+if str(CAP_ROOT) not in sys.path:
+    sys.path.insert(0, str(CAP_ROOT))
+import hostcfg as _cfg                            # noqa: E402
+
+# manifest 里统一用这些占位符书写外部路径（**正斜杠**）
+PLACEHOLDER_KEYS = {
+    "PROJECT": "project",   # 项目根
+    "SOFT": "soft",         # 外部软件安装根
+    "CODE": "code",         # 自研代码 / 工具仓根
+    "TOOLS": "tools",       # 外部素材根
+}
+
+_ROOTS: dict | None = None
+
+
+def roots() -> dict:
+    """占位符 → 本机实际路径。**取不到的键不进表** → 于是它在输出里原样保留。"""
+    global _ROOTS
+    if _ROOTS is None:
+        # 能力仓库自身：位置已知，**不需要使用方配置**
+        _ROOTS = {"CAPABILITY": _cfg.CAPABILITY_ROOT}
+        for ph, key in PLACEHOLDER_KEYS.items():
+            node = _cfg.resolve(key)
+            if node is not None:
+                _ROOTS[ph] = node
+    return _ROOTS
+
+
+def project_desc() -> str:
+    """报告用的项目根描述（取不到时**说清为什么**，而不是显示一个错的路径）。"""
+    p = _cfg.resolve("project")
+    if p:
+        return str(p)
+    return (f"⚠ 未定 —— 本仓库是通用产品，不知道自己服务于哪个项目；请设 "
+            f"{_cfg.PROJECT_ENV} / {_cfg.HOST_CFG.name} / {_cfg.PROJECT_TXT.name}")
 
 # ---- 状态 ----
 OK, MISSING, UNVERIFIED, SVC_DOWN, SKIP = "OK", "MISSING", "UNVERIFIED", "SERVICE_DOWN", "SKIP"
@@ -81,27 +106,40 @@ def log(msg: str) -> None:
 # --------------------------------------------------------------------------- #
 # 路径重映射：换盘符不至于让整张表作废
 # --------------------------------------------------------------------------- #
-def install_root() -> Path:
-    return Path(os.environ.get("PRODLINE_SOFT", r"D:\soft"))
+def install_root() -> Path | None:
+    """外部软件安装根（**换机早期可能还没配** → None）。"""
+    return _cfg.resolve("soft")
+
+
+def remap_str(s) -> str:
+    """把字符串里的**占位符**换成使用方实际路径（**不转 Path**，供命令串使用）。
+
+    ⚠ 命令类判据（`cmd:` / `cmd_has:` / `collect`）里也会带路径，那些**不能**转成 Path
+      （会把整条命令当成一个路径），必须走这个函数。
+      —— 2026-10-01 实测踩到：起初只给 `path:` 加了占位符解析，结果
+      `cmd:{SOFT}/ffmpeg/ffmpeg.exe -version` 把 `{SOFT}` 当命令名去执行，报
+      "命令不存在"，看上去像"依赖没装"，实为解析漏了一处。
+
+        {PROJECT} 项目根     {SOFT} 软件安装根
+        {CODE}    自研代码根  {TOOLS} 外部素材根   {CAPABILITY} 能力仓库自身
+
+    ⚠ 取不到的占位符**原样保留**：上层拿到含 `{...}` 的路径会因"文件不存在"报 MISSING，
+      而不是拿到一个"看着合理"的错路径 —— **宁可不猜**。
+    """
+    out = str(s)
+    for ph, node in roots().items():
+        out = out.replace("{" + ph + "}", node.as_posix())
+    return out
 
 
 def remap(raw) -> Path:
-    """把 manifest 里写的路径映射到本机实际位置。接受 str 或 Path（调用方会传错，故做守卫）。"""
-    p = str(raw).strip()
-    p = os.path.expanduser(p)                      # ~ → 用户目录
-    remaps = [
-        ("<PROJECTS>/<PROJECT>", PROJ_ROOT),
-        ("<PROJECTS>\\<PROJECT>", PROJ_ROOT),
-        ("<TOOLS>", Path(os.environ.get("PRODLINE_TOOLS", r"<TOOLS>"))),
-        ("D:/soft", install_root()),
-    ]
-    # 项目根未定时（换机早期）跳过那两条映射 —— **不拿错的路径去凑**
-    remaps = [(old, new) for old, new in remaps if new is not None]
-    for old, new in remaps:
-        if p.lower().startswith(old.lower()):
-            rest = p[len(old):].lstrip("/\\")
-            return Path(new) / rest if rest else Path(new)
-    return Path(p)
+    """路径版：占位符 → 实际路径，并展开 `~`（用户目录）。
+
+    ⚠ 2026-10-01 改：此前是拿一串**写死的本机路径**做前缀匹配（旧盘符 → 本机盘符），
+      那等于把某台机器的盘符固化进了通用产品。现在改为占位符：
+      **换机 / 换盘只需要改 host.toml**，清单本身不动。
+    """
+    return Path(os.path.expanduser(remap_str(raw).strip()))
 
 
 # --------------------------------------------------------------------------- #
@@ -172,10 +210,11 @@ def eval_one(spec: str) -> tuple[str, str]:
         return MISSING, f"不存在: {p}"
 
     if kind == "cmd":
-        ok, why = _run_cmd(val)
+        cmd = remap_str(val)                        # 命令串里也可能带占位符
+        ok, why = _run_cmd(cmd)
         if not ok and ("判不定" in why):
-            return UNVERIFIED, f"{val} → {why}"
-        return (OK if ok else MISSING), f"{val} → {why}"
+            return UNVERIFIED, f"{cmd} → {why}"
+        return (OK if ok else MISSING), f"{cmd} → {why}"
 
     if kind == "cmd_has":
         # ⚠ 有些命令**成功时也返回非 0**，最典型就是 GitHub 的 `ssh -T git@github.com`：
@@ -183,7 +222,7 @@ def eval_one(spec: str) -> tuple[str, str]:
         #    这类判据用 `cmd:` 会永久假红（红灯挂久了就被当噪音忽略，等于没有检查），
         #    故改为以**输出内容**为准。
         sub, sep, needle = val.partition("=>")
-        sub, needle = sub.strip(), needle.strip()
+        sub, needle = remap_str(sub.strip()), needle.strip()
         if not sep or not needle:
             return UNVERIFIED, f"判据格式错误（应写作 `cmd_has:<命令> => <期望子串>`）: {spec}"
         cat, rc, out = _run_cmd_full(sub)
@@ -282,7 +321,7 @@ def cmd_probe(rows: list[dict], as_json: bool, verbose: bool) -> int:
 
     log("=" * 78)
     log("产线基础设施体检（bootstrap --probe）")
-    proj_desc = str(PROJ_ROOT) if PROJ_ROOT else f"⚠ 未定（{PROJ_ROOT_ERR}）"
+    proj_desc = project_desc()
     log(f"清单: {MANIFEST.name}  |  条目: {len(rows)}  |  项目根: {proj_desc}")
     log("=" * 78)
 
@@ -463,7 +502,7 @@ def collect_truth(item: dict) -> dict[str, str]:
     # 声明式：条目可写 collect = "cmd:<命令>"，取其首行输出作为版本
     cc = (item.get("collect") or "").strip()
     if cc.startswith("cmd:"):
-        exe = [e.strip('"') for e in shlex.split(cc[4:], posix=False)]
+        exe = [e.strip('"') for e in shlex.split(remap_str(cc[4:]), posix=False)]
         target = exe[0] if exe else ""
         if target and (Path(target).exists() or shutil.which(target)):
             try:

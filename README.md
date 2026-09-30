@@ -102,7 +102,7 @@ python capability.py run bootstrap-collect  # ④ 反向采集本机真值，查
 - `plugins/bootstrap/PATCHES.md` —— **我们对第三方软件做过的改动**。分清两类：
   **改了上游代码**的（LatentSync 的 4 处）**重装后必须重打，漏一处就崩或联网挂**；
   只是**用法/配置**的（VSR 的 import 顺序与 mkldnn 开关、ComfyUI 的量化 checkpoint）按文档用即可。
-- `plugins/bootstrap/assets/` —— 从 `D:\soft\*` 与 `<CODE>\*` **收拢回来的重建脚本**
+- `plugins/bootstrap/assets/` —— 从 `<SOFT>\*` 与 `<CODE>\*` **收拢回来的重建脚本**
   （`install.bat` / `_manual_install.py` / `_patch_insightface.py` / `push.py` / 交叉复检工具…）。
   它们原本**一个都不在任何 git 仓库**，而 D 盘是租赁机数据盘、到期清空。
 
@@ -143,7 +143,7 @@ prodline-capability/
 │   │     manifest.toml         22 条外部依赖的唯一真源
 │   │     PATCHES.md            对第三方软件的改动台账
 │   │     probe.py              probe / plan / verify / collect
-│   │     assets/rebuild/       从 D:\soft\* 收拢的 11 个重建脚本
+│   │     assets/rebuild/       从 <SOFT>\* 收拢的 11 个重建脚本
 │   │     assets/host-tools/    不在任何 git 仓库的基建件（备份工具、交叉复检）
 │   └── <name>/
 │       ├── plugin.json       元数据与依赖声明（加载器读的唯一契约）
@@ -173,7 +173,7 @@ prodline-capability/
 ## 与项目的关系
 
 - 本仓库是**通用产品**，与项目解耦 —— 2026-10-01 从 `<项目根>/产线能力/` 迁到
-  `<CODE>/prodline-capability/`（理由：通用能力不该住在某个项目里，也不该叫项目名）。
+  `<能力仓库根>/`（理由：通用能力不该住在某个项目里，也不该叫项目名）。
 - **项目根由使用方显式给定**，三条路（优先级从高到低）：环境变量 `PRODLINE_PROJECT`、
   `cordis.toml` 的 `[paths] project_root`、仓库根的 `project.txt`（一行路径，不进 git）。
   **都没有时 `proj.py` 当场报错** —— 不猜。因为"按上级目录推断"在迁出后必然算错，

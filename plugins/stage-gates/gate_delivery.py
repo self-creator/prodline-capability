@@ -22,7 +22,7 @@ gate_delivery.py —— 阶段 8·交付门禁（**校验器**）：交付包能
   INFO —— 记录
 
 用法：
-    P="<HOME>/.workbuddy/binaries/python/versions/3.13.12/python.exe"
+    P="<python>"
     "$P" gate_delivery.py --pack 成片/E1/交付包 --ep 1 [--json]
 
 退出码：0 = 无 FAIL（可发）| 1 = 用法错误 | 2 = 存在 FAIL（不可发）
@@ -109,7 +109,7 @@ def cjk_len(s: str) -> int:
 def resolve(p: str | Path) -> Path:
     """路径基准兼容：**cwd 优先，项目根兜底**。
     因为本脚本既可能从项目根跑（`成片/E1/交付包`），也可能从 产线/ 跑（`../成片/E1/交付包`）
-    —— 不兼容就会出现 `douyin/成片/...` 这种拼错（实测踩过）。"""
+    —— 不兼容就会出现 `<上级目录>/成片/...` 这种拼错（实测踩过）。"""
     q = Path(p)
     if q.is_absolute():
         return q

@@ -4,7 +4,7 @@
 
 背景（2026-09-30 实测）
 ----------------------
-`plugins/` 下 **42 个脚本**把 `<PROJECTS>\\<PROJECT>` 写死在文件头。
+`plugins/` 下 **42 个脚本**把**项目根**的绝对路径写死在文件头。
 后果是**装机能力被架空**：`bootstrap` 能把 22 项外部依赖装回来，但换一台机器后
 这些脚本仍指向旧路径 —— **软件装回来了，队列却跑不动**。
 
@@ -80,26 +80,45 @@ def check_value(expr: str, original: str) -> tuple[bool, str]:
         pass
     return False, "Path 不等值"
 
-# 前缀规则：**长的在前**（先匹配更具体的根，再落到 SOFT/ PROJECT 兜底）
-RULES: list[tuple[str, str]] = [
-    (r"<PROJECTS>\<PROJECT>", "_proj_mod().PROJ"),
-    (r"<PROJECTS>/<PROJECT>", "_proj_mod().PROJ"),
-    (r"D:\soft\MinimaxH3-ONNX", "_proj_mod().H3_ROOT"),
-    (r"D:/soft/MinimaxH3-ONNX", "_proj_mod().H3_ROOT"),
-    (r"D:\soft\LatentSync", "_proj_mod().LATENTSYNC_ROOT"),
-    (r"D:/soft/LatentSync", "_proj_mod().LATENTSYNC_ROOT"),
-    (r"D:\soft\vsr", "_proj_mod().VSR_ROOT"),
-    (r"D:/soft/vsr", "_proj_mod().VSR_ROOT"),
-    (r"D:\soft", "_proj_mod().SOFT"),
-    (r"D:/soft", "_proj_mod().SOFT"),
-    (r"<CODE>", "_proj_mod().CODE_ROOT"),
-    (r"<CODE>", "_proj_mod().CODE_ROOT"),
-    (r"<TOOLS>", "_proj_mod().TOOLS_ROOT"),
-    (r"<TOOLS>", "_proj_mod().TOOLS_ROOT"),
-]
+# 前缀规则：**长的在前**（先匹配更具体的根，再落到 SOFT / 代码根兜底）。
+# ⭐ **不在这里写任何本机绝对路径**：规则一律**从路径真相源 proj.py 推导**。
+#
+#   ⚠ 2026-10-01 修一处**我上一轮自己改出来的静默故障**：为了去项目化，这两条
+#     项目根规则曾被替换成占位符 `<项目根>`；而 `build_expr` 是按
+#     `path.startswith(prefix)` 匹配的 —— 占位符**永远匹配不上任何真实路径**，
+#     于是项目根本下的字面量会落到 `return None, "无匹配规则"`，
+#     被当作"需人工"**静默跳过**。那正好是本工具要防的那个故障：
+#     **迁移跑完了，项目路径却还硬编码着 → 换机后"软件装回来了、队列跑不动"。**
+#     教训：**"抹掉字符串" ≠ "抹掉耦合"** —— 把判据的输入换成永不匹配的值，
+#     判据会从"报错"退化成"永远通过"，比不改更危险。
+def _rules() -> list[tuple[str, str]]:
+    """从真相源推导"字面量 → 替换表达式"规则（故仓库里不含任何本机路径）。"""
+    P = proj
+    pairs = [
+        (P.PROJ, "_proj_mod().PROJ"),
+        (P.H3_ROOT, "_proj_mod().H3_ROOT"),
+        (P.LATENTSYNC_ROOT, "_proj_mod().LATENTSYNC_ROOT"),
+        (P.VSR_ROOT, "_proj_mod().VSR_ROOT"),
+        (P.SOFT, "_proj_mod().SOFT"),
+        (P.CODE_ROOT, "_proj_mod().CODE_ROOT"),
+        (P.TOOLS_ROOT, "_proj_mod().TOOLS_ROOT"),
+    ]
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for p, expr in pairs:
+        for s in (str(p), str(p).replace("\\", "/")):
+            if s not in seen:
+                seen.add(s)
+                out.append((s, expr))
+    # 长的在前：更具体的根必须先匹配（否则 SOFT 会把 SOFT\\LatentSync 抢走）
+    out.sort(key=lambda t: len(t[0]), reverse=True)
+    return out
 
-# 只认 D: 开头的字面量（本项目所有硬编码都是 D 盘）
-LIT_RE = re.compile(r'(?P<pre>[rRbB]{0,2})(?P<q>["\'])(?P<path>D:[^"\'\n]*)(?P=q)')
+
+RULES: list[tuple[str, str]] = _rules()
+
+# 认**任意盘符**的绝对路径字面量（原写死 `D:` —— 换机/换盘符后会整片漏扫）
+LIT_RE = re.compile(r'(?P<pre>[rRbB]{0,2})(?P<q>["\'])(?P<path>[A-Za-z]:[\\/][^"\'\n]*)(?P=q)')
 
 INJECT_CODE = '''
 

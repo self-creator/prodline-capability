@@ -27,7 +27,7 @@ gate_ai_flavor.py —— 「观感参考尺」（文本层 + 剪辑层 + 配音�
 纯规则、纯 CPU、零 API、不占 GPU，<1 秒，可与出片队列并行。
 
 用法：
-    P="<HOME>/.workbuddy/binaries/python/versions/3.13.12/python.exe"
+    P="<python>"
     "$P" gate_ai_flavor.py --script 编剧/分集剧本/第01集_xxx.md \
         --boards 分镜/黄金三集分镜脚本.md --dialogue 配音/E1_gptsovits/dialogue_manifest.json --ep 1
 
@@ -258,7 +258,7 @@ def main() -> int:
         else:
             print("→ 参考尺不阻断：以上只是指标。真要整改，改文本/节奏，**不要**去动 AI 标识。")
 
-    out = Path(a.outdir) if a.outdir else (HERE / "_flavor_gate")
+    out = Path(a.outdir) if a.outdir else (_proj_mod().WORKSPACE / "_flavor_gate")
     out.mkdir(parents=True, exist_ok=True)
     jf = out / f"{sp.stem}_flavor.json"
     jf.write_text(json.dumps(

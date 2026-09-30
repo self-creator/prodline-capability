@@ -1,0 +1,190 @@
+# -*- coding: utf-8 -*-
+"""回归测试：**路径规则有效性** + **仓库不得携带本机/项目特征**。
+
+锁死 2026-10-01 实测发现、且**确认为真**的两类缺陷：
+
+  T1 **判据输入被抹成"永不匹配"**（我上一轮自己改出来的静默故障）
+     `tools/decouple_paths.py` 的 RULES 为了去项目化，把两条项目根规则换成了
+     占位符 `<项目根>`；而匹配是 `path.startswith(prefix)` → 占位符**永不匹配**，
+     项目根字面量于是落到 "无匹配规则" 被**静默跳过**。
+     ⇒ 迁移跑完，项目路径仍硬编码 → 换机后"软件装回来了、队列跑不动"。
+     **"抹掉字符串" ≠ "抹掉耦合"**：把判据输入换成永不匹配的值，判据会从
+     "报错"退化成"永远通过"，比不改更危险。
+     本条即反向自检：**规则必须能匹配它声称支持的那些根**。
+
+  T2 **仓库携带本机/项目特征**（一次 `git add -A` 就会上公开仓库）
+     剧名、本机盘符 + 项目路径、旧仓库拼音名、个人目录名。
+
+运行：python tools/_test_decouple_paths.py      （纯 CPU、秒级、只读）
+"""
+from __future__ import annotations
+
+import importlib.util
+import re
+import sys
+from pathlib import Path
+
+CAP = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(CAP))
+
+_ok = _bad = 0
+
+
+def ck(name: str, cond: bool, extra: str = "") -> None:
+    global _ok, _bad
+    if cond:
+        _ok += 1
+        print(f"  ✓ {name}")
+    else:
+        _bad += 1
+        print(f"  ✗ {name}　{extra}")
+
+
+def _load_dp():
+    spec = importlib.util.spec_from_file_location(
+        "_dp_under_test", CAP / "tools" / "decouple_paths.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# --------------------------------------------------------------------------
+# T1 路径规则有效性
+# --------------------------------------------------------------------------
+def t1_rules(dp) -> None:
+    print("T1 路径规则必须真的能匹配（不是占位符、不是死规则）")
+    roots = {
+        "PROJ": dp.proj.PROJ,
+        "SOFT": dp.proj.SOFT,
+        "CODE_ROOT": dp.proj.CODE_ROOT,
+        "TOOLS_ROOT": dp.proj.TOOLS_ROOT,
+        "H3_ROOT": dp.proj.H3_ROOT,
+        "LATENTSYNC_ROOT": dp.proj.LATENTSYNC_ROOT,
+        "VSR_ROOT": dp.proj.VSR_ROOT,
+    }
+    prefixes = [p for p, _ in dp.RULES]
+
+    ck("规则非空", bool(prefixes), str(prefixes))
+    # 每条规则的前缀必须是**真实存在的绝对路径**——这直接排除占位符/手写死串
+    bogus = [p for p in prefixes if not Path(p).is_absolute()]
+    ck("每条前缀都是绝对路径（占位符在这里会被抓出）", not bogus, str(bogus))
+
+    # ⭐ 反向自检：每个"根"下的字面量都必须**能**得到替换表达式
+    missed: list[str] = []
+    for name, root in roots.items():
+        for sep in ("\\", "/"):
+            sample = str(root).replace("\\", "/") if sep == "/" else str(root)
+            sample = sample + sep + "子目录" + sep + "文件.py"
+            expr, why = dp.build_expr(sample)
+            if expr is None:
+                missed.append(f"{name}:{sep} {sample} （{why}）")
+            elif dp.value_of(expr) != sample:
+                missed.append(f"{name}:{sep} 取值不等价 {sample}")
+    ck("七个根 × 两种分隔符，全部可替换且取值等价", not missed, "\n      ".join(missed))
+
+    # 长的在前：SOFT 不得抢走 H3_ROOT / LATENTSYNC_ROOT / VSR_ROOT
+    order_ok = True
+    for sub in ("H3_ROOT", "LATENTSYNC_ROOT", "VSR_ROOT"):
+        child = str(roots[sub])
+        idx = [i for i, (p, _) in enumerate(dp.RULES) if p == child or p == child.replace("\\", "/")]
+        idx_soft = [i for i, (p, _) in enumerate(dp.RULES) if p == str(roots["SOFT"])]
+        if idx and idx_soft and min(idx) > min(idx_soft):
+            order_ok = False
+    ck("更具体的根排在 SOFT 之前（否则会被父根抢走）", order_ok)
+
+    # 盘符不可写死：换盘符后必须仍能扫到
+    ck("字面量正则认任意盘符（不是只认某个盘符）",
+       dp.LIT_RE.search('x = r"C:/whatever/y.py"') is not None, dp.LIT_RE.pattern)
+
+
+# --------------------------------------------------------------------------
+# T2 仓库不得携带本机/项目特征
+# --------------------------------------------------------------------------
+# ⚠ 特征串**用拼接构造**：否则本文件自身会命中，就只能靠"排除自己"来消音 ——
+#   而"排除自己"正是一个盲区（守卫看不见自己，正是它最该看的地方）。
+_DRAMA = "捡个" + "年兽"
+_OLDREPO = "nian" + "shou"
+_PATTERNS = [
+    ("本机盘符 + 项目路径", re.compile("[A-Za-z]:[\\\\/]{1,2}" + "pro" + "ject")),
+    ("剧名", re.compile(_DRAMA)),
+    ("旧仓库拼音名", re.compile(_OLDREPO, re.I)),
+    ("个人目录名", re.compile("Administrator" + "[\\\\/]\\." + "workbuddy", re.I)),
+]
+_BIN_EXT = {".png", ".jpg", ".jpeg", ".mp4", ".wav", ".mp3", ".pyc", ".zip",
+            ".7z", ".ico", ".woff", ".woff2", ".ttf", ".ttc", ".pyo"}
+
+# 已知并**刻意保留**的命中：必须写明理由，且**照样打印出来**（不允许静默豁免）。
+_ALLOW: dict[str, str] = {
+    "plugins/infra-ops/boot_launcher_replica.py":
+        "launcher 单点的**字节级副本**（唯一异地恢复凭据）—— 必须与真身逐字节相同才有"
+        "恢复价值，而真身刻意把中文路径固化在内（任务计划 /TR 只吃 ASCII）。"
+        "真身自身的去耦属**独立课题、待用户拍板**，见 STOPLINE.md。",
+}
+
+
+def _repo_files() -> list[Path]:
+    """仓库**真正会包含**的文件：已跟踪 + 未跟踪但**未被忽略**的。
+
+    ⚠ 不能用"`git add -A` 会变的文件"——那只覆盖**改动过的**文件，
+      已跟踪但本次未改的文件会整片漏扫（2026-10-01 实测踩到：
+      `.gitattributes` 里的旧目录名就是这样漏掉的）。
+    """
+    import subprocess
+    r = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+        cwd=str(CAP), capture_output=True, text=True, encoding="utf-8",
+    )
+    return [CAP / ln for ln in (r.stdout or "").splitlines() if ln.strip()]
+
+
+def t2_hygiene() -> None:
+    print("\nT2 仓库不得携带本机/项目特征（覆盖**全部**入库文件，含未跟踪）")
+    files = _repo_files()
+    hits: list[str] = []
+    allowed: list[str] = []
+    for p in files:
+        if not p.is_file() or p.suffix.lower() in _BIN_EXT:
+            continue
+        try:
+            text = p.read_text(encoding="utf-8")
+        except Exception:  # noqa: BLE001  （二进制/非 UTF-8 → 跳过）
+            continue
+        rel = p.relative_to(CAP).as_posix()
+        for label, pat in _PATTERNS:
+            m = pat.search(text)
+            if m:
+                ln = text[: m.start()].count("\n") + 1
+                frag = text.splitlines()[ln - 1].strip()[:100]
+                row = f"{rel}:{ln} [{label}] {frag}"
+                (allowed if rel in _ALLOW else hits).append(row)
+
+    ck(f"入库的 {len(files)} 个文件里没有本机/项目特征", not hits,
+       "\n      ".join(hits[:12]))
+
+    # 豁免项**必须可见**，并且必须仍然存在（防止豁免悄悄过期变成"永久免检"）
+    if _ALLOW:
+        print(f"  · 已豁免 {len(_ALLOW)} 项（可见、非静默）：")
+        for rel, why in _ALLOW.items():
+            print(f"      {rel} —— {why}")
+        if allowed:
+            for row in allowed:
+                print(f"      命中：{row}")
+        gone = [rel for rel in _ALLOW if not (CAP / rel).exists()]
+        ck("豁免清单没有过期项（文件仍存在）", not gone, str(gone))
+
+
+def main() -> int:
+    print("=" * 72)
+    print("路径规则有效性 + 仓库耦合守卫")
+    print("=" * 72)
+    dp = _load_dp()
+    t1_rules(dp)
+    t2_hygiene()
+    print("\n" + "─" * 72)
+    print(f"通过 {_ok} ／ 失败 {_bad}")
+    return 1 if _bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

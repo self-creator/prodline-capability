@@ -33,13 +33,20 @@ D 盘为数据盘；租赁到期会清空 → 重要产出一律走外接盘或 
 **空间预算（本机实测）**：未解包依赖合计约 380 GB
   ComfyUI 230G · H3-ONNX 88G · LatentSync 14G · GPT-SoVITS 14G · Qwen3-TTS 9.1G
   VSR 3.4G · llama.cpp 0.7G · ffmpeg 0.08G · python311 0.05G
-若含 AISHELL-3（26G）与安装包（D:/安装包 约 28G，含 8.19G 的 SoVITS 7z 与 19G 数据集 tgz），
+若含 AISHELL-3（26G）与安装包（<安装包> 约 28G，含 8.19G 的 SoVITS 7z 与 19G 数据集 tgz），
 总计约 430 GB。**目标盘至少留 500 GB。**另需为成片/参考图留出成片产出空间。
 """
-project_root_default = "<PROJECTS>/<PROJECT>"
-install_root_default = "D:/soft"
+# ---- 路径占位符（2026-10-01 起）------------------------------------------
+# 本清单是**通用产品**的一部分，不写死任何本机盘符。所有路径统一用占位符书写：
+#   {PROJECT}     项目根              {SOFT}        外部软件安装根
+#   {CODE}        自研代码 / 工具仓根  {TOOLS}       外部素材根
+#   {CAPABILITY}  能力仓库自身（自动得出，无需配置）
+# 实际值由使用方在 host.toml / 环境变量里给定（见仓库根 host.toml.example）。
+# ⚠ **取不到的占位符原样保留** → 判据会报"文件不存在"的 MISSING，
+#   而不是报一个"看着合理"的错路径（换机早期项目还没配好时尤其重要）。
+# 另：`<安装包>` 是**纯说明性**占位（安装包不属于任何一个根），不参与解析。
 content_note = """
-⚠ 本清单只覆盖**能力仓库**（`prodline-capability`，2026-10-01 已迁出项目到 `<CODE>/`）。项目内容（成片/ 角色库/ 场景库/ 配音/ 编剧/ 分镜/）
+⚠ 本清单只覆盖**能力仓库**（`prodline-capability`，2026-10-01 已迁出项目到 `{CODE}/`）。项目内容（成片/ 角色库/ 场景库/ 配音/ 编剧/ 分镜/）
   是**产物不是能力**，不进本仓库、也不由本清单安装 —— 换机需自行携带
   （外接盘 / 另建私有库）。产线装好后没有内容，等于空转。
 """
@@ -72,9 +79,9 @@ kind = "runtime"
 layer = "scriptable"
 priority = "required"
 source = "https://www.python.org/downloads/release/python-3119/"
-source_alt = "D:/安装包/python-3.11.9-amd64.exe（本机已留）"
-pin = "3.11.9（D:/soft/python311）"
-path = "D:/soft/python311"
+source_alt = "<安装包>/python-3.11.9-amd64.exe（本机已留）"
+pin = "3.11.9（{SOFT}/python311）"
+path = "{SOFT}/python311"
 size = "54 MB"
 license = "PSF"
 why = """
@@ -84,8 +91,8 @@ why = """
   3.13.14 ComfyUI venv / qwen-tts-venv（新版 torch 轮子）
   3.13.12 能力仓库自身（Cordis 内核在此跑；tomllib 需 ≥3.11）
 """
-install = "装 python.org 官方 3.11.9 到 D:/soft/python311（其余版本由 uv 按需拉）"
-verify = ["path:D:/soft/python311/python.exe"]
+install = "装 python.org 官方 3.11.9 到 {SOFT}/python311（其余版本由 uv 按需拉）"
+verify = ["path:{SOFT}/python311/python.exe"]
 notes = "uv 会自动下载它需要的解释器版本，不必手工装全部。"
 
 [[item]]
@@ -115,7 +122,7 @@ priority = "required"
 source = "https://git-scm.com/download/win"
 pin = "2.55.0.windows.3"
 collect = "cmd:git --version"
-path = "D:/soft/Git"
+path = "{SOFT}/Git"
 license = "GPL-2.0"
 why = "能力仓库本身靠它；ComfyUI / LatentSync / VSR 都是 git clone 来的"
 verify = ["cmd:git --version"]
@@ -127,27 +134,27 @@ kind = "tool"
 layer = "scriptable"
 priority = "required"
 source = "https://www.gyan.dev/ffmpeg/builds/（essentials 构建）"
-source_alt = "D:/安装包/ffmpeg-shared-8.7z、ffmpeg81-conda.conda（conda-forge 8.1.2 LGPL，本机已留）"
-pin = "6.1.1-essentials（D:/soft/ffmpeg/ffmpeg.exe，实测）；H3 自带一份；8.1.2-lgpl 共享版"
-collect = "cmd:D:/soft/ffmpeg/ffmpeg.exe -version"
-path = "D:/soft/MinimaxH3-ONNX/.h3-workbench/bin ＋ D:/soft/ffmpeg ＋ D:/soft/ffmpeg8-shared"
-size = "D:/soft/ffmpeg 79 MB ＋ H3 自带约 160 MB ＋ ffmpeg8-shared 约 60 MB"
+source_alt = "<安装包>/ffmpeg-shared-8.7z、ffmpeg81-conda.conda（conda-forge 8.1.2 LGPL，本机已留）"
+pin = "6.1.1-essentials（{SOFT}/ffmpeg/ffmpeg.exe，实测）；H3 自带一份；8.1.2-lgpl 共享版"
+collect = "cmd:{SOFT}/ffmpeg/ffmpeg.exe -version"
+path = "{SOFT}/MinimaxH3-ONNX/.h3-workbench/bin ＋ {SOFT}/ffmpeg ＋ {SOFT}/ffmpeg8-shared"
+size = "{SOFT}/ffmpeg 79 MB ＋ H3 自带约 160 MB ＋ ffmpeg8-shared 约 60 MB"
 license = "essentials 为 GPL-2.0；conda 的 8.1.2 为 LGPL-2.1（**商用合规优先选 LGPL 那份**）"
 why = """
 剪辑/裁切/混音/字幕全走它。⚠ **本机实有三份，别用错**（由 --probe 实测发现，此前
-按目录名误记为"8.x、ffprobe 在 D:/soft/ffmpeg"）：
-  · D:/soft/MinimaxH3-ONNX/.h3-workbench/bin/   ← **产线实际使用的一份**
+按目录名误记为"8.x、ffprobe 在 {SOFT}/ffmpeg"）：
+  · {SOFT}/MinimaxH3-ONNX/.h3-workbench/bin/   ← **产线实际使用的一份**
       paths.py 的 ffmpeg/ffprobe 默认值就指向这里；
-      它也是**全机唯一有 ffprobe.exe 的地方**（D:/soft/ffmpeg 里只有 ffmpeg.exe）
-  · D:/soft/ffmpeg/ffmpeg.exe (6.1.1-essentials) ← 备用；同目录有本项目自建的 bgm-mix.bat
-  · D:/soft/ffmpeg8-shared/ (8.1.2 LGPL 共享版)  ← DLL 版（avcodec-62 等），授权更宽松
-⚠ D:/soft/ffmpeg 的 exe 放在**目录根下**（不在 bin/）—— LatentSync 会 shell 调它，
+      它也是**全机唯一有 ffprobe.exe 的地方**（{SOFT}/ffmpeg 里只有 ffmpeg.exe）
+  · {SOFT}/ffmpeg/ffmpeg.exe (6.1.1-essentials) ← 备用；同目录有本项目自建的 bgm-mix.bat
+  · {SOFT}/ffmpeg8-shared/ (8.1.2 LGPL 共享版)  ← DLL 版（avcodec-62 等），授权更宽松
+⚠ {SOFT}/ffmpeg 的 exe 放在**目录根下**（不在 bin/）—— LatentSync 会 shell 调它，
    故该目录需进 PATH（见 PATCHES.md 的 latentsync 段）。
 """
-verify = ["path:D:/soft/MinimaxH3-ONNX/.h3-workbench/bin/ffmpeg.exe",
-          "path:D:/soft/MinimaxH3-ONNX/.h3-workbench/bin/ffprobe.exe",
-          "path:D:/soft/ffmpeg/ffmpeg.exe",
-          "cmd:D:/soft/ffmpeg/ffmpeg.exe -version"]
+verify = ["path:{SOFT}/MinimaxH3-ONNX/.h3-workbench/bin/ffmpeg.exe",
+          "path:{SOFT}/MinimaxH3-ONNX/.h3-workbench/bin/ffprobe.exe",
+          "path:{SOFT}/ffmpeg/ffmpeg.exe",
+          "cmd:{SOFT}/ffmpeg/ffmpeg.exe -version"]
 
 [[item]]
 id = "fonts-subtitle"
@@ -171,7 +178,7 @@ layer = "scriptable"
 priority = "optional"
 source = "https://github.com/comfyanonymous/ComfyUI.git"
 pin = "a73d24b"
-path = "D:/soft/ComfyUI"
+path = "{SOFT}/ComfyUI"
 size = "230 GB（其中 models/ 占 224 GB）"
 license = "GPL-3.0"
 why = """
@@ -185,7 +192,7 @@ install = """
 git clone → 18 个 custom_nodes（见本文件 custom-nodes 条目）→ 下载 models。
 模型清单脚本：assets/comfyui_download_v41_ms.sh（ModelScope 源，9 模型 66GB）
 """
-verify = ["path:D:/soft/ComfyUI/venv/Scripts/python.exe", "path:D:/soft/ComfyUI/main.py"]
+verify = ["path:{SOFT}/ComfyUI/venv/Scripts/python.exe", "path:{SOFT}/ComfyUI/main.py"]
 patches = ["comfyui-h3-quant"]
 notes = "venv 是 Python 3.13；llama-cpp-python 在此为 **CPU-only 构建**（已知，见 skill local-qwen-novel）"
 
@@ -195,7 +202,7 @@ title = "ComfyUI 自定义节点（18 个）"
 kind = "git-set"
 layer = "scriptable"
 priority = "optional"
-path = "D:/soft/ComfyUI/custom_nodes"
+path = "{SOFT}/ComfyUI/custom_nodes"
 size = "（计入 ComfyUI）"
 why = "少一个节点，对应工作流就加载不了（报红框）"
 nodes = [
@@ -223,7 +230,7 @@ install = """
 ⚠ Comfyui-Memory_Cleanup 本机走镜像装的（直连 github 不通）：
   gh-proxy.com/https://github.com/LAOGOU-666/Comfyui-Memory_Cleanup/archive/refs/heads/main.zip
 """
-verify = ["dir:D:/soft/ComfyUI/custom_nodes"]
+verify = ["dir:{SOFT}/ComfyUI/custom_nodes"]
 notes = "RHHiddenNodes_shim 是本机自建的垫片目录，非上游产物。"
 
 [[item]]
@@ -235,20 +242,20 @@ priority = "required"
 source = "https://github.com/MARK42IRPC/MinimaxH3-ONNX"
 source_alt = "gh-proxy.com/https://github.com/MARK42IRPC/MinimaxH3-ONNX/archive/refs/heads/main.zip（本机 22 端口不通时走 443 镜像）"
 pin = "main（本机未记录 commit；zip 解压，非 git clone）"
-path = "D:/soft/MinimaxH3-ONNX"
+path = "{SOFT}/MinimaxH3-ONNX"
 size = "88 GB（含 .venv 与 onnx_models）"
 license = "仓库含 GPL-3.0 血缘代码（VAE 取自 Comfy-Org/ComfyUI）；**权重另受 MiniMax H3 Community License 约束**（排除欧盟/英国/韩国/美国，年收入 >2000 万美元需另行授权）"
 why = "**在役主力出片链路**：Ref2VA native 单镜 7000–9000s，30 分钟 – 1.5 小时/段"
 install = """
-1) 解压到 D:/soft/MinimaxH3-ONNX（内层目录 MinimaxH3-ONNX-main）
+1) 解压到 {SOFT}/MinimaxH3-ONNX（内层目录 MinimaxH3-ONNX-main）
 2) 跑 assets/h3_install.bat（uv sync --locked，建 Python 3.11 环境，
    检测到 NVIDIA 卡会自动加 gpu extra：cuda-python / CuPy / CUTLASS）
 3) 模型权重见 h3-models 条目（WebUI「切片」页可复现验证包）
 ⚠ 运行必须带两个环境变量（绕开 persistent-weights 零拷贝路径的段错误）：
    见 skill minimax-h3-redfruit-short §一
 """
-verify = ["path:D:/soft/MinimaxH3-ONNX/.venv/Scripts/python.exe",
-          "path:D:/soft/MinimaxH3-ONNX/MinimaxH3-ONNX-main/pyproject.toml",
+verify = ["path:{SOFT}/MinimaxH3-ONNX/.venv/Scripts/python.exe",
+          "path:{SOFT}/MinimaxH3-ONNX/MinimaxH3-ONNX-main/pyproject.toml",
           "http:http://127.0.0.1:7860"]
 notes = """
 服务端口 7860（WebUI）；队列经 /api/jobs/inference 与 /api/jobs/super-resolution 提任务。
@@ -263,17 +270,17 @@ layer = "scriptable"
 priority = "required"
 source = "ModelScope: Mark42IRPC/Minimax-H3-int8-fl2va-onnx-50CLIPS（配套小件）"
 source_alt = "ModelScope: Comfy-Org/MiniMax-H3（单文件 ckpt 与 Ref2VA 4 步加速 LoRA）"
-path = "D:/soft/MinimaxH3-ONNX/onnx_models"
+path = "{SOFT}/MinimaxH3-ONNX/onnx_models"
 size = "约 8.8 GB（本机 onnx_models/）+ 源 ckpt 数十 GB"
 license = "MiniMax H3 Community License（**非** Apache/MIT；商用前必读）"
 why = "没有权重，工作台只是个空壳"
 install = """
 走 ModelScope CLI 下载（**不要**用 resolve 直链 —— 会得到 145 字节坏文件，
 解法见 skill win-env-pitfalls）。
-本机加速下载器：D:/soft/MinimaxH3-ONNX/fast_download.py（多连接分块 + 断点续传，
+本机加速下载器：{SOFT}/MinimaxH3-ONNX/fast_download.py（多连接分块 + 断点续传，
 下载后按精确字节数改名成 h3-workbench 期望的路径，可跳过它自己的下载步骤）。
 """
-verify = ["dir:D:/soft/MinimaxH3-ONNX/onnx_models"]
+verify = ["dir:{SOFT}/MinimaxH3-ONNX/onnx_models"]
 notes = "主仓库刻意不含数百 GB 权重（作者原话），必须另行下载。"
 
 # ---------------------------------------------------------------------------
@@ -288,7 +295,7 @@ layer = "scriptable"
 priority = "required"
 source = "https://github.com/bytedance/LatentSync.git"
 pin = "a229c39（引擎 LatentSync 1.6，stage2_512.yaml）"
-path = "D:/soft/LatentSync"
+path = "{SOFT}/LatentSync"
 size = "14 GB"
 license = "Apache-2.0（可商用）⚠ 但其 insightface buffalo_l 人脸模型是**非商用研究**许可 → 商用上线前须评估或替换检测器"
 why = "对白镜头上口型（L4 质检项）"
@@ -301,10 +308,10 @@ install = """
 5) **打 3 处源码补丁 + 1 处自检补丁** —— 见 PATCHES.md『latentsync』段，漏一处就联网/崩
 6) 跑 assets/latentsync_check_env.py 应报「全部就绪 ✅」
 """
-verify = ["path:D:/soft/LatentSync/.venv/Scripts/python.exe",
-          "path:D:/soft/LatentSync/checkpoints/latentsync_unet.pt",
-          "path:D:/soft/LatentSync/checkpoints/sd-vae-ft-mse",
-          "path:D:/soft/LatentSync/checkpoints/auxiliary/models/buffalo_l/det_10g.onnx"]
+verify = ["path:{SOFT}/LatentSync/.venv/Scripts/python.exe",
+          "path:{SOFT}/LatentSync/checkpoints/latentsync_unet.pt",
+          "path:{SOFT}/LatentSync/checkpoints/sd-vae-ft-mse",
+          "path:{SOFT}/LatentSync/checkpoints/auxiliary/models/buffalo_l/det_10g.onnx"]
 patches = ["latentsync-vae-offline", "latentsync-rmtree", "latentsync-insightface-optional", "latentsync-checkenv-cuda"]
 
 [[item]]
@@ -315,7 +322,7 @@ layer = "scriptable"
 priority = "required"
 source = "HuggingFace: ByteDance/LatentSync-1.6"
 source_alt = "hf-mirror.com（国内镜像）"
-path = "D:/soft/LatentSync/checkpoints"
+path = "{SOFT}/LatentSync/checkpoints"
 size = "约 5.3 GB"
 license = "Apache-2.0（模型卡为准）"
 why = "不打补丁时原代码会联网拉 VAE；离线/被墙直接挂"
@@ -326,8 +333,8 @@ checkpoints/sd-vae-ft-mse/               319 MB   VAE（**原代码联网拉，�
 checkpoints/auxiliary/models/buffalo_l/det_10g.onnx    16 MB  insightface 检测
 checkpoints/auxiliary/models/buffalo_l/2d106det.onnx   4.8 MB 106 点关键点
 """
-verify = ["path:D:/soft/LatentSync/checkpoints/latentsync_unet.pt",
-          "path:D:/soft/LatentSync/checkpoints/whisper/tiny.pt"]
+verify = ["path:{SOFT}/LatentSync/checkpoints/latentsync_unet.pt",
+          "path:{SOFT}/LatentSync/checkpoints/whisper/tiny.pt"]
 
 [[item]]
 id = "vsr"
@@ -337,7 +344,7 @@ layer = "scriptable"
 priority = "required"
 source = "https://github.com/YaoFANGUK/video-subtitle-remover.git"
 pin = "e109b9d"
-path = "D:/soft/video-subtitle-remover"
+path = "{SOFT}/video-subtitle-remover"
 size = "1.9 GB"
 license = "见仓库 LICENSE（商用前核对）"
 why = "擦掉 AI 画面里的幻觉伪字/乱码文字（**纯 CPU，不占 GPU**）"
@@ -348,8 +355,8 @@ install = """
 3) 权重：**仓库自带，无需下载** —— backend/models/V5/ch_det（87MB）、
    big-lama/big-lama_{1..5}.pt（5 片，用时自动合并）
 """
-verify = ["path:D:/soft/vsr/.venv/Scripts/python.exe",
-          "path:D:/soft/video-subtitle-remover/backend/models/V5/ch_det"]
+verify = ["path:{SOFT}/vsr/.venv/Scripts/python.exe",
+          "path:{SOFT}/video-subtitle-remover/backend/models/V5/ch_det"]
 patches = ["vsr-mkldnn-flag", "vsr-import-order"]
 notes = """
 ⚠ 必须与 ComfyUI 环境**完全隔离**（绝不同一个 venv）。
@@ -368,21 +375,21 @@ kind = "archive"
 layer = "manual"
 priority = "required"
 source = "官方整合包（B站/夸克等发布渠道；含 runtime 与预置权重）"
-source_alt = "D:/安装包/GPT-SoVITS-v2pro-20250604.7z（本机已留，8.19 GB）"
+source_alt = "<安装包>/GPT-SoVITS-v2pro-20250604.7z（本机已留，8.19 GB）"
 pin = "v2pro-20250604"
-path = "D:/soft/GPT-SoVITS-v2pro-20250604"
+path = "{SOFT}/GPT-SoVITS-v2pro-20250604"
 size = "14 GB（压缩包 8.19 GB）"
 license = "MIT（RVC-Boss，已核 LICENSE 文件）"
 why = "全部角色对白都经它合成；API 服务端口 9880（与 H3 队列有显存避让约定）"
 install = """
-人工下载 7z → 解压到 D:/soft/（**别解压进 ComfyUI env**）。
-启动：assets/../ 即 D:/soft/GPT-SoVITS-v2pro-20250604/start-api-v2.bat
+人工下载 7z → 解压到 {SOFT}/（**别解压进 ComfyUI env**）。
+启动：assets/../ 即 {SOFT}/GPT-SoVITS-v2pro-20250604/start-api-v2.bat
 ⚠ 必须用**持久后台任务**启动：nohup/裸 Popen 起的服务在命令会话结束后会被杀。
 ⚠ 其 runtime 是 Python 3.9 + 老 torch → **装不了新一代 TTS 库**，故 Qwen3-TTS 单独建 venv。
 """
-verify = ["path:D:/soft/GPT-SoVITS-v2pro-20250604/runtime/python.exe",
+verify = ["path:{SOFT}/GPT-SoVITS-v2pro-20250604/runtime/python.exe",
           "http:http://127.0.0.1:9880"]
-notes = "本机另留了 8.19GB 压缩包在 D:/安装包/ —— 换机时这是最快的还原路径。"
+notes = "本机另留了 8.19GB 压缩包在 <安装包>/ —— 换机时这是最快的还原路径。"
 
 [[item]]
 id = "qwen3-tts"
@@ -391,7 +398,7 @@ kind = "model"
 layer = "scriptable"
 priority = "required"
 source = "ModelScope（Qwen 官方）"
-path = "D:/soft/Qwen3-TTS-models"
+path = "{SOFT}/Qwen3-TTS-models"
 size = "9.1 GB"
 license = "Apache-2.0（可商用）"
 why = """
@@ -403,9 +410,9 @@ install = """
   Qwen3-TTS-12Hz-1.7B-VoiceDesign   （主力：文字造音色）
   Qwen3-TTS-12Hz-...-CustomVoice    （9 个预置音色）
   Qwen3-TTS-Tokenizer-12Hz          （依赖）
-环境：D:/soft/qwen-tts-venv（Python 3.13.14）
+环境：{SOFT}/qwen-tts-venv（Python 3.13.14）
 """
-verify = ["dir:D:/soft/Qwen3-TTS-models", "path:D:/soft/qwen-tts-venv/Scripts/python.exe"]
+verify = ["dir:{SOFT}/Qwen3-TTS-models", "path:{SOFT}/qwen-tts-venv/Scripts/python.exe"]
 
 [[item]]
 id = "aishell3"
@@ -414,22 +421,22 @@ kind = "dataset"
 layer = "manual"
 priority = "optional"
 source = "ModelScope: OmniData/AISHELL-3 → raw/data_aishell3.tgz"
-source_alt = "D:/安装包/data_aishell3.tgz（19,057,141,777 字节，本机已留）"
+source_alt = "<安装包>/data_aishell3.tgz（19,057,141,777 字节，本机已留）"
 pin = "全量包"
-path = "<TOOLS>/aishell3-dataset"
+path = "{TOOLS}/aishell3-dataset"
 size = "26 GB 解压后（整包 19 GB）"
 license = "Apache-2.0（**可商用**）"
 why = "218 说话人 / 88035 条 / 85.6 小时；情绪种子走不通时的真人音色来源"
 install = """
 ⚠ **取数铁律**：走整包 tar.gz（单流、可续传、约 14MB/s），
   **不要**逐文件拉 —— 8.8 万次请求会被镜像限流/代理拦（见 skill win-env-pitfalls）。
-索引重建：python <TOOLS>/aishell3-dataset/build_index.py（扫 8.8 万条，约 7 分钟）
+索引重建：python {TOOLS}/aishell3-dataset/build_index.py（扫 8.8 万条，约 7 分钟）
 """
-verify = ["dir:<TOOLS>/aishell3-dataset", "path:<TOOLS>/aishell3-dataset/index/speakers.json"]
+verify = ["dir:{TOOLS}/aishell3-dataset", "path:{TOOLS}/aishell3-dataset/index/speakers.json"]
 notes = """
 ⚠ 26GB / 8.8 万文件的大目录 —— 本机沙箱备份机制会被压垮，
   不要对它做批量删除或反复触发修改。
-派生物（29 MB，8 说话人 × 6 条 + manifest）：<TOOLS>/aishell3-refs
+派生物（29 MB，8 说话人 × 6 条 + manifest）：{TOOLS}/aishell3-refs
 """
 
 # ---------------------------------------------------------------------------
@@ -445,7 +452,7 @@ priority = "required"
 source = "https://github.com/ggml-org/llama.cpp/releases"
 source_alt = "gh-proxy.com 代理（本机直连 github 不通）"
 pin = "b11256（+ cudart CUDA 运行库）"
-path = "D:/soft/llama.cpp"
+path = "{SOFT}/llama.cpp"
 size = "712 MB"
 license = "MIT"
 why = """
@@ -458,7 +465,7 @@ install = """
 启动：llama-server.exe -m <模型> -ngl 22 -c 8192 -t 12 --no-reasoning-preserve
 ⚠ --no-reasoning-preserve 必带：模型默认开 xhigh 深度思考，正文会被 max_tokens 截断。
 """
-verify = ["path:D:/soft/llama.cpp", "cmd:D:/soft/llama.cpp/llama-server.exe --version"]
+verify = ["path:{SOFT}/llama.cpp", "cmd:{SOFT}/llama.cpp/llama-server.exe --version"]
 
 [[item]]
 id = "qwen-gguf"
@@ -466,12 +473,12 @@ title = "Qwen3.8-27B-ZeroRefusal GGUF（去审查）"
 kind = "model"
 layer = "manual"
 priority = "optional"
-path = "D:/soft/ComfyUI/models/LLM/QQZ2026/Qwen3.8-27B-ZeroRefusal-UD-IQ4_XS-MTP-GGUF/"
+path = "{SOFT}/ComfyUI/models/LLM/QQZ2026/Qwen3.8-27B-ZeroRefusal-UD-IQ4_XS-MTP-GGUF/"
 size = "约 16 GB（IQ4_XS）"
 license = "见模型卡（社区微调版，商用需自核）"
 why = "本地写小说/长文本；27B 在 12GB 显存上注定是分钟级（显存只够卸载部分层）"
 install = "人工从 HF/ModelScope 取 GGUF，放到上面路径"
-verify = ["dir:D:/soft/ComfyUI/models/LLM/QQZ2026"]
+verify = ["dir:{SOFT}/ComfyUI/models/LLM/QQZ2026"]
 
 # ---------------------------------------------------------------------------
 # 6. 托管与凭据（最容易被漏、漏了最致命）
@@ -483,7 +490,7 @@ title = "出片服务 launcher（计划任务入口）"
 kind = "script"
 layer = "bundled"
 priority = "required"
-path = "<CODE>/h3-service-boot/boot.py"
+path = "{CODE}/h3-service-boot/boot.py"
 size = "4.7 KB"
 license = "本项目自有"
 why = """
@@ -492,11 +499,11 @@ why = """
 ⚠ 必须放在**纯 ASCII 路径**下：schtasks /TR 按 GBK 解析 argv，中文路径必乱码。
 """
 install = """
-把 plugins/infra-ops/boot_launcher_replica.py 复制到 <CODE>/h3-service-boot/boot.py。
+把 plugins/infra-ops/boot_launcher_replica.py 复制到 {CODE}/h3-service-boot/boot.py。
 改完真身必须同步副本（cp 覆盖），否则 infra-status 体检会报漂移。
 """
-verify = ["path:<CODE>/h3-service-boot/boot.py",
-          "path:<CODE>/prodline-capability/plugins/infra-ops/boot_launcher_replica.py"]
+verify = ["path:{CODE}/h3-service-boot/boot.py",
+          "path:{CAPABILITY}/plugins/infra-ops/boot_launcher_replica.py"]
 patches = ["boot-launcher-replica"]
 
 [[item]]
@@ -521,13 +528,24 @@ install = """
   1) H3_Drama_Boot / H3_Drama_Keeper：由 boot.py 自装的安装流程创建
      （配置要点：UserId=当前用户 / LogonType=Interactive / RunLevel=Limited /
       ExecutionTimeLimit=PT72H / MultipleInstances=IgnoreNew）
-  2) Prodline_GitBackup：**双击 <CODE>/prodline-backup/install_task.cmd**
-     （CRLF 行尾；/TR 路径必须纯 ASCII）
+  2) Prodline_GitBackup：**双击** `{CODE}/repo-backup/install_task.cmd`
+     （CRLF 行尾；/TR 路径必须纯 ASCII。该脚本**不写死本机路径**，用 %~dp0 自定位，
+      故目录改名不影响它，只需重新双击一次。）
+    ✅ 2026-10-01：磁盘原件已就地去掉旧名（曾**含项目名**）改为 `repo-backup/`，并用仓库存档
+       覆盖为**同一版**（此前两份不同版 → 装出来是旧任务名 → 与本条 verify 不一致 →
+       **永久假红**）。现已统一，并实测磁盘版可跑。
+    ⚠ 装机时**唯一必需的本机配置**：`{CODE}/repo-backup/repo_path.txt`（一行 = 能力仓库根）。
+       因为该工具**住在能力仓库之外**，"向上找标记"式自定位不成立；缺它 → push.py 守卫拒推 rc=3。
+    ⚠ 任务名必须与 install_task.cmd 里的 TASKNAME **逐字一致**（判据输入，改名要两边同时改）。
 """
 verify = ["task:H3_Drama_Boot", "task:H3_Drama_Keeper", "task:Prodline_GitBackup"]
 notes = """
 该条目**照实报缺**：Prodline_GitBackup 当前未安装（--probe 会报 ✗）——
 这是唯一一个"不做就会真丢东西"的缺口，属已知待办，不是脚本 bug。
+⚠ 2026-10-01 修正：本条目的任务名**原先写的是旧名（含项目名）**，
+   且与本仓库存档里的 TASKNAME **不一致**。当时的后果是：
+   即使人工装好任务，verify 仍按旧名去查 → **永久假红**（"装了却报没装"）。
+   已按安装脚本改正。**任务名属判据输入，改名必须两边同时改。**
 已知异常（非致命，Keeper 兜底）：
   · H3_Drama_Boot rc=5（拒绝访问），且挂着一个每日 23:59:59 的触发器
     （"立即起动"型任务不该有周期触发）→ 若某次触发成功会跑全量启动路径与在跑队列抢
@@ -562,7 +580,8 @@ install = """
 verify = ["path:~/.ssh/id_ed25519_prodline", "path:~/.ssh/config",
           "cmd_has:ssh -T git@github-prodline => successfully authenticated"]
 notes = """
-推送工具：<CODE>/prodline-backup/push.py（含媒体守卫，拒推模型/成片）。
+推送工具：{CODE}/repo-backup/push.py（含媒体守卫，拒推模型/成片）。
+⚠ 它**住在能力仓库之外** ⇒ 自定位靠同目录 `repo_path.txt`（本机指针，一行=能力仓库根，不进 git）
 
 ⚠ 判据为什么用 `cmd_has:` 而不是 `cmd:`（2026-10-01 实测踩出来的）：
    `ssh -T git@github.com` **认证成功时返回 rc=1**（GitHub 不提供 shell 访问，这是它的
@@ -570,11 +589,10 @@ notes = """
    它本来就是红的，真假红混在一起根本分不出来。故改为看输出里的
    `successfully authenticated` 字样。
 
-⚠ 2026-10-01 改名（原名里的 `prodline` 是**项目名**，而能力仓库是通用产品，不该带它）：
-   别名 `github-prodline` → `github-prodline`；密钥 `id_ed25519_prodline` → `id_ed25519_prodline`。
+⚠ 2026-10-01 去项目化改名（原名里带项目名，而能力仓库是通用产品，不该带它）。
    改名只动**本地文件名与别名** —— GitHub 上的 Deploy Key 按**公钥内容**绑定，
    与本地文件名无关，故无需重加（已实测校验：本地 pub 的 SHA256 指纹与 GitHub 上一致）。
-   密钥注释里目前仍带 `nian-shou-backup@...`（仅标签，不影响认证）；不重生成密钥是对的，
+   密钥注释里仍带旧项目名标签（**仅标签，不影响认证**）；不重生成密钥是对的，
    否则刚授权的那把 key 就作废了。
    授权后实测：`self-creator/prodline-capability` 已可 SSH 读写，首次推送（本地历史与
    远端建仓的 Initial commit 无共同祖先）用 `--force-with-lease` 完成。
@@ -587,8 +605,8 @@ kind = "tool"
 layer = "manual"
 priority = "optional"
 source = "https://www.workbuddy.cn"
-source_alt = "D:/安装包/WorkBuddy-win32-x64-user-5.6.2.39298511-37a0c0b.exe（本机已留）"
-path = "D:/soft/WorkBuddy ＋ ~/.workbuddy/skills/"
+source_alt = "<安装包>/WorkBuddy-win32-x64-user-5.6.2.39298511-37a0c0b.exe（本机已留）"
+path = "{SOFT}/WorkBuddy ＋ ~/.workbuddy/skills/"
 why = """
 agent 侧的工作环境。**产线知识的另一半在这里**：`~/.workbuddy/skills/` 下的产线 skill 记录了
   H3 链路 / 配音 / 口型 / 擦字 / 门禁 / UAT / 托管运维 / 能力仓库结构 / 装机 / 本地 LLM …

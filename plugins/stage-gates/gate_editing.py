@@ -14,7 +14,7 @@ gate_editing.py —— 第 5 阶段「编辑实现」门禁（剧本 ↔ 分镜/
 纯规则、纯 CPU、零模型、不占 GPU，可与出片队列并行。
 
 用法：
-    P="<HOME>/.workbuddy/binaries/python/versions/3.13.12/python.exe"
+    P="<python>"
     "$P" gate_editing.py --script 编剧/分集剧本/第01集_xxx.md --boards 分镜/黄金三集分镜脚本.md --ep 1
     "$P" gate_editing.py --script <剧本> --board-only      # 只体检剧本，不比分镜
 
