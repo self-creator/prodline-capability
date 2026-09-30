@@ -572,9 +572,10 @@ source = "https://www.workbuddy.cn"
 source_alt = "D:/安装包/WorkBuddy-win32-x64-user-5.6.2.39298511-37a0c0b.exe（本机已留）"
 path = "D:/soft/WorkBuddy ＋ ~/.workbuddy/skills/"
 why = """
-agent 侧的工作环境。**产线知识的另一半在这里**：8 个 skill 记录了
-  H3 链路 / 配音 / 口型 / 擦字 / 门禁 / UAT / 托管运维 / 能力仓库结构
+agent 侧的工作环境。**产线知识的另一半在这里**：`~/.workbuddy/skills/` 下的产线 skill 记录了
+  H3 链路 / 配音 / 口型 / 擦字 / 门禁 / UAT / 托管运维 / 能力仓库结构 / 装机 / 本地 LLM …
   —— 它们不在能力仓库里，换机必须一并迁移 ~/.workbuddy/。
+  ⚠ **数量持续增长，不写死数字**（2026-09-30 实测 17 个，写死必然漂移）。
 """
 install = "装客户端；~/.workbuddy/ 整个目录（skills / MEMORY.md / mcp.json）另行携带"
 verify = ["dir:~/.workbuddy/skills"]

@@ -60,3 +60,25 @@ UAT 阶段"三家交叉"（混元 / DeepSeek / GLM）的执行枢纽，`short-dr
   装法见 skill `cloud-service`。
 - `node_modules/`（5MB，重跑 `npm install` 即可）
 - 各类 `*_payload.json` 与 `*.log` —— 属**项目复检载荷与痕迹**，不是工具本体。
+
+### `workbuddy-migrate/` —— WorkBuddy 配置与记忆的备份/恢复（来源：`<CODE>\workbuddy-migrate\`）
+
+把 `~/.workbuddy\`（`MEMORY.md` / `SOUL·IDENTITY·USER.md` / `settings.json` / `skills` / `experts`
+/ `teams` / `connectors`）加工作区 memory，一键备份到本地盘 + U 盘，**带 MD5 校验**
+（本机 U 盘实测偶发写坏，不一致自动重拷一次）。
+
+| 文件 | 用途 |
+|---|---|
+| `backup.ps1` | 备份主体。`-Projects <目录>` 可把项目打成 git bundle 一并备份 |
+| `restore.ps1` | 恢复：`.\restore.ps1 -Source <目标>\latest` |
+| `backup.bat` / `restore.bat` | 双击包装。⚠ 含 `pause`，**自动化请直接调 `.ps1`**（`.bat` 会挂住） |
+| `README.md` | 原工具说明 |
+
+⚠ 未收：`backup/`（**1.1 GB 备份产物，非工具本体**）、`_bk_last.log` / `_bk_last.txt`（运行日志）。
+
+⚠ **与 `prodline-backup/` 是两件事、互相补位，缺一不可**：
+`prodline-backup` 每晚把**能力仓库（代码）**推到 GitHub；本工具备份的是 **agent 侧配置与记忆**
+（`~/.workbuddy\`）—— **代码在 GitHub 上，记忆却只在这台机器上**。
+
+⚠ **`-Projects` 会显著放大体积**：`.gitignore` 只挡未来，**历史里提交过的媒体照样进 bundle**
+（本项目实测 `.git` 508 MB → bundle ≈ 507 MB；不带 `-Projects` 时每份快照仅 ~560 KB）。
