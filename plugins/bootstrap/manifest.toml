@@ -560,16 +560,24 @@ install = """
    （**勾 Allow write access**）。这一步 agent 做不了。
 """
 verify = ["path:~/.ssh/id_ed25519_prodline", "path:~/.ssh/config",
-          "cmd:ssh -T git@github-prodline"]
+          "cmd_has:ssh -T git@github-prodline => successfully authenticated"]
 notes = """
 推送工具：<CODE>/prodline-backup/push.py（含媒体守卫，拒推模型/成片）。
+
+⚠ 判据为什么用 `cmd_has:` 而不是 `cmd:`（2026-10-01 实测踩出来的）：
+   `ssh -T git@github.com` **认证成功时返回 rc=1**（GitHub 不提供 shell 访问，这是它的
+   既定行为）。若按 rc==0 判，这条凭据就会**永久假红** —— 而 2026-10-01 首次授权前
+   它本来就是红的，真假红混在一起根本分不出来。故改为看输出里的
+   `successfully authenticated` 字样。
 
 ⚠ 2026-10-01 改名（原名里的 `prodline` 是**项目名**，而能力仓库是通用产品，不该带它）：
    别名 `github-prodline` → `github-prodline`；密钥 `id_ed25519_prodline` → `id_ed25519_prodline`。
    改名只动**本地文件名与别名** —— GitHub 上的 Deploy Key 按**公钥内容**绑定，
-   与本地文件名无关，故无需重加。
+   与本地文件名无关，故无需重加（已实测校验：本地 pub 的 SHA256 指纹与 GitHub 上一致）。
    密钥注释里目前仍带 `nian-shou-backup@...`（仅标签，不影响认证）；不重生成密钥是对的，
    否则刚授权的那把 key 就作废了。
+   授权后实测：`self-creator/prodline-capability` 已可 SSH 读写，首次推送（本地历史与
+   远端建仓的 Initial commit 无共同祖先）用 `--force-with-lease` 完成。
 """
 
 [[item]]

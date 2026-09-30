@@ -107,23 +107,41 @@ def remap(raw) -> Path:
 # --------------------------------------------------------------------------- #
 # 判据求值
 # --------------------------------------------------------------------------- #
-def _run_cmd(cmd: str) -> tuple[bool, str]:
-    """返回 (是否成功, 说明)。跑不起来/超时 → 判不定，不是失败。"""
-    exe = shlex.split(cmd, posix=False)
-    exe = [e.strip('"') for e in exe]
+def _run_cmd_full(cmd: str) -> tuple[str, int, str]:
+    """跑命令 → (类别, rc, 完整输出)。
+
+    类别 ∈ {"ran"（跑起来了，结论看 rc）/ "notfound"（命令本身不存在）/
+            "unverified"（超时、无法执行 → 判不定）}。
+
+    ⚠ 单独分出 "notfound" 是为了**保住原有五态语义**：
+      [命令不存在] = 明确缺失 → MISSING；[超时 / 无权限] = 判不定 → UNVERIFIED。
+      本项目铁律「判不定的事不报 FAIL」，两者不可合并成一个 False。
+    """
+    exe = [e.strip('"') for e in shlex.split(cmd, posix=False)]
+    if not exe:
+        return "unverified", -1, "空命令"
     target = exe[0]
     if not (Path(target).exists() or shutil.which(target)):
-        return False, f"命令不存在: {target}"
+        return "notfound", -1, f"命令不存在: {target}"
     try:
         r = subprocess.run(exe, capture_output=True, text=True, timeout=CMD_TIMEOUT,
                            stdin=subprocess.DEVNULL, errors="replace")
-        out = (r.stdout or r.stderr or "").strip().splitlines()
-        head = out[0][:60] if out else ""
-        return r.returncode == 0, f"rc={r.returncode} {head}".strip()
+        return "ran", r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
     except subprocess.TimeoutExpired:
-        return False, f"超时（>{CMD_TIMEOUT}s）→ 判不定"
+        return "unverified", -1, f"超时（>{CMD_TIMEOUT}s）"
     except OSError as exc:
-        return False, f"无法执行（{exc.__class__.__name__}）→ 判不定"
+        return "unverified", -1, f"无法执行（{exc.__class__.__name__}）"
+
+
+def _run_cmd(cmd: str) -> tuple[bool, str]:
+    """返回 (是否成功, 说明)。跑不起来/超时 → 判不定，不是失败。"""
+    cat, rc, out = _run_cmd_full(cmd)
+    if cat == "notfound":
+        return False, out
+    if cat == "unverified":
+        return False, f"{out} → 判不定"
+    head = out.splitlines()[0][:60] if out else ""
+    return rc == 0, f"rc={rc} {head}".strip()
 
 
 def _task_exists(name: str) -> bool:
@@ -134,6 +152,12 @@ def _task_exists(name: str) -> bool:
     return False
 
 
+# 判据类型（写进 manifest 的 verify 数组）：
+#   path:<路径> / dir:<目录>        存在性（经换盘重映射）
+#   cmd:<命令>                      以 **rc==0** 为通过
+#   cmd_has:<命令> => <期望子串>     以 **输出含该子串** 为通过 —— 给"成功却返回非 0"的命令用
+#   http: / service:<URL>           HTTP 应答（连不上 → 服务未启动，非依赖缺失）
+#   task:<计划任务名>                看 Task Scheduler 的 XML 落盘文件
 def eval_one(spec: str) -> tuple[str, str]:
     """求值单条判据 → (状态, 说明)。"""
     kind, _, val = spec.partition(":")
@@ -152,6 +176,25 @@ def eval_one(spec: str) -> tuple[str, str]:
         if not ok and ("判不定" in why):
             return UNVERIFIED, f"{val} → {why}"
         return (OK if ok else MISSING), f"{val} → {why}"
+
+    if kind == "cmd_has":
+        # ⚠ 有些命令**成功时也返回非 0**，最典型就是 GitHub 的 `ssh -T git@github.com`：
+        #    认证成功，但因为不提供 shell 访问而**故意** rc=1。
+        #    这类判据用 `cmd:` 会永久假红（红灯挂久了就被当噪音忽略，等于没有检查），
+        #    故改为以**输出内容**为准。
+        sub, sep, needle = val.partition("=>")
+        sub, needle = sub.strip(), needle.strip()
+        if not sep or not needle:
+            return UNVERIFIED, f"判据格式错误（应写作 `cmd_has:<命令> => <期望子串>`）: {spec}"
+        cat, rc, out = _run_cmd_full(sub)
+        if cat == "notfound":
+            return MISSING, f"{sub} → {out}"
+        if cat == "unverified":
+            return UNVERIFIED, f"{sub} → {out} → 判不定"
+        if needle in out:
+            first = out.splitlines()[0][:70] if out else ""
+            return OK, f"{sub} → 输出含「{needle}」（rc={rc}）｜{first}"
+        return MISSING, f"{sub} → 输出不含「{needle}」（rc={rc}）｜{out[:100]}"
 
     if kind in ("http", "service"):
         import urllib.error
