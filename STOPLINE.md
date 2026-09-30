@@ -148,13 +148,32 @@ python plugins/queue-runner/run_queue.py --help     # ← 能加载 = 换机可�
 
 目标：`产线/_project_data/build/`。移后需在 `产线侧` 留 README 说明用途。
 
-### B 类 —— **需拆解重构，单独排期**（不在本窗口做）
+### B 类 —— **需拆解重构**（✅ 2026-09-30 已完成，见 SCOPE §6.4）
 
-| 文件 | 为什么不能简单移 |
+| 文件 | 做了什么 |
 |---|---|
-| `plugins/assemble/assemble_e1.py` | **注册为对外命令**（`plugin.json` 的 `script`）。逻辑通用、内容硬编码 → 应拆成"逻辑留 + 内容外置到配置" |
-| `plugins/audio-voice/cast_roles.py` | 同上（命令 `voice-cast`）；且被 `audition_cast.py` 引用 |
-| `plugins/audio-voice/audition_*.py` | 被 `audio_guard.py`（`CAST_SCRIPT`）引用 → 移走即断链 |
+| `plugins/assemble/assemble_e1.py` | **注册为对外命令**（`plugin.json` 的 `script`），故 **不动文件名/调用方式**；改成"逻辑留 + 内容外置" → `产线/_project_data/E1_assemble.json` |
+| `plugins/audio-voice/cast_roles.py` | 同上（命令 `voice-cast`）→ `产线/_project_data/voice_data.json`；**并补了顺序守卫**（见下） |
+| `plugins/audio-voice/audition_*.py` | 被 `audio_guard.py`（`CAST_SCRIPT`）引用 → 文件名不变，只把试听清单外置到同一数据包 |
+
+⚠ **本次新增的两条守卫**（都是重构时查出来的真缺陷，不是重构引入的）：
+
+1. **顺序守卫** —— `voice-cast`（定角）必须早于 `voice-seed`（情绪种子）。
+   反着跑会把已定案的**情绪种子**参考音覆盖回 AISHELL。现已 **fail-closed**：不点名就拒收，
+   要显式 `--force`，并提示"之后必须重跑 `voice-seed`"。
+   > 与"口型链静默未运行"同型：**顺序错了不报错，只悄悄把好数据换成旧数据**。
+2. **命名单一来源** —— `_sr/<shot>_口型_红果规格.mp4`：
+   `_口型` 必须插在规格后缀**之前**。旧实现追加到末尾，与门禁核的名字不一致 → **fail-open**
+   （口型做了、门禁放行、装配用不上）。现取用/清单/门禁三方共用 `sr_variant()`。
+
+回归测试（改动后必跑，全 CPU、秒级）：
+```
+plugins/assemble/_test_content_decoupled.py   # 代码内无内容字面量 + 值来自数据包
+plugins/assemble/_test_lipsync_naming.py      # 生成/取用/门禁 三方同名
+plugins/assemble/_test_derived_stale.py      # 派生物溯源（既有）plugins/assemble/_test_style_missed.py        # 画风漏扫/真源比对（既有）
+plugins/assemble/_test_style_precheck.py      # 画风门禁放行判据（既有）
+plugins/audio-voice/_test_voice_decoupled.py  # 配音内容外置 + 顺序守卫（实跑验证）
+```
 
 ### ⚠️ 判定注意（别误伤）
 

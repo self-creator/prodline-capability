@@ -97,8 +97,11 @@ ck("1-4cond_红果规格.mp4 **不**命中（experiment，无 - 分隔）",
    VID_RE.match("1-4cond_红果规格.mp4") is None)
 ck("1-9b_红果规格.legacy_realistic.mp4 **不**命中（隔离改名版）",
    VID_RE.match("1-9b_红果规格.legacy_realistic.mp4") is None)
-ck("1-9a_红果规格_裁尾.mp4 **不**命中 → 正是它需要靠 --slots 真源比对兜住",
+ck("1-9a_红果规格_裁尾.mp4 **不**命中（旧命名，已被 ASCII 后缀取代；此处锁定它仍不可归类）",
    VID_RE.match("1-9a_红果规格_裁尾.mp4") is None)
+ck("1-9a-trim_红果规格.mp4 **命中**且 seg=1-9a-trim（新命名：ASCII 后缀在规格之前）",
+   (lambda m: bool(m) and m.group("seg") == "1-9a-trim")(VID_RE.match("1-9a-trim_红果规格.mp4")),
+   "这正是改名目的：从『需靠 --slots 兜住』变成『可被扫描覆盖』")
 
 # ---------------- T2 真素材 E1（扫描模式）----------------
 print("\nT2 真素材 E1（扫描模式，无 --slots）")
@@ -135,23 +138,40 @@ try:
 
     # ---------------- T4 --slots 真源比对 ----------------
     print("\nT4 --slots 真源比对")
-    # a) 真素材 E1 的 T 清单（1-9a 用的是裁尾版 → 不被扫描覆盖）
+    # a) 真素材 E1 的 T 清单。
+    #    ⚠ 2026-09-30 起 1-9a 派生物已改名 `1-9a-trim_红果规格.mp4`（ASCII 后缀，置于规格后缀**之前**）
+    #      → 它能被 VID_RE 认出、被扫描覆盖，故现状是**全绿（健康态）**。
+    #      旧断言针对的 `1-9a_红果规格_裁尾.mp4`（中文后缀）已不存在，属**测试滞后**，非产品回归。
+    #      UNCOVERED 分支改由下方的 a2) 合成清单来守。
     sys.path.insert(0, str(HERE))
     import assemble_e1                                            # noqa: E402
     sj = assemble_e1.export_slots(1)
     ck("export_slots 落盘", sj.exists(), str(sj))
     slots_doc = json.loads(sj.read_text(encoding="utf-8"))["slots"]
     flat = [f for s in slots_doc for f in s["files"]]
-    ck("真源清单含 1-5a-ref 与 1-9a 裁尾版",
-       "1-5a-ref_红果规格.mp4" in flat and "1-9a_红果规格_裁尾.mp4" in flat)
+    ck("真源清单含 1-5a-ref 与 1-9a 取用版（新 ASCII 命名）",
+       "1-5a-ref_红果规格.mp4" in flat and "1-9a-trim_红果规格.mp4" in flat,
+       f"flat={flat[:4]}…")
     rc_s, out_s = run_gate(1, strict=True, slots=sj)
     sm_s = summary_of(out_s)
     print("    " + " ".join(f"{k}={v}" for k, v in sm_s.items()))
-    ck("E1 + --slots --strict → rc 2（有未覆盖，不予放行）", rc_s == 2, f"实际 rc={rc_s}")
-    ck("UNCOVERED ≥ 1 且点名 1-9a 裁尾版",
-       (sm_s.get("UNCOVERED") or 0) >= 1 and "1-9a_红果规格_裁尾.mp4" in out_s,
+    ck("E1 + --slots --strict → rc 0（清单全被覆盖 → 放行）", rc_s == 0, f"实际 rc={rc_s}")
+    ck("UNCOVERED == 0", (sm_s.get("UNCOVERED") or 0) == 0,
        f"UNCOVERED={sm_s.get('UNCOVERED')}")
-    ck("stdout 明确说明『从未被核验画风』", "从未被核验画风" in out_s)
+
+    # a2) 合成一张**引用未覆盖文件**的清单 → 必须报 UNCOVERED 并拦截（守住该分支，防它被静默关掉）
+    unc_slots = scratch / "_slots_uncovered.json"
+    unc_slots.write_text(json.dumps(
+        {"ep": 98, "slots": [{"seg": "1-3_old", "files": ["1-3_old_红果规格.mp4"]}]},
+        ensure_ascii=False), encoding="utf-8")
+    rc_u, out_u = run_gate(98, strict=True, slots=unc_slots)
+    sm_u = summary_of(out_u)
+    print("    " + " ".join(f"{k}={v}" for k, v in sm_u.items()))
+    ck("清单引用了未被扫描覆盖的文件 → UNCOVERED ≥ 1",
+       (sm_u.get("UNCOVERED") or 0) >= 1, f"UNCOVERED={sm_u.get('UNCOVERED')}")
+    ck("点名列出了未被覆盖的文件", "1-3_old_红果规格.mp4" in out_u)
+    ck("stdout 明确说明『从未被核验画风』", "从未被核验画风" in out_u)
+    ck("rc == 2（strict 下拦截）", rc_u == 2, f"实际 rc={rc_u}")
 
     # b) 构造"清单全被覆盖"的清单 → UNCOVERED 0
     ok_slots = scratch / "_slots_ok.json"

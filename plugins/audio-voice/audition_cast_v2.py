@@ -1,17 +1,19 @@
-"""全角色情绪种子试听（v1）。
+"""全角色**情绪种子**试听（通用能力）。
 
-背景：用户听完队长 A–F 对比，认可 F —— 即 **用 Qwen3-TTS VoiceDesign 造的『情绪种子音频』
-作为 GPT-SoVITS 参考音**。为什么它比 AISHELL-3 真人参考音好：AISHELL 是新闻朗读语料，
-天生「只有念稿、没有情绪」；Qwen 种子是按角色情绪写描述造出来的，本身就带表演感。
+背景：AISHELL 是新闻朗读语料，天生「只有念稿、没有情绪」；Qwen3-TTS VoiceDesign
+按角色情绪写描述造出来的「情绪种子音频」自带表演感 → 更适合作 GPT-SoVITS 参考音。
 
-本脚本把这条路推到**全部 10 个角色**，一次性听全剧音色基准：
-  参考音 = 配音/种子音频/<角色>.wav（已修剪到 3–9.5s 安全区）
-  prompt_text = 音色设计.json 的 seed_text（与种子音频逐字一致）
-  合成台词 = 优先用 E1 剧内真实台词（验证"音色能否泛化到新文本"），无则用 seed_text
+本脚本对**全部角色**跑一遍，一次性听全剧音色基准：
+  参考音 = `<seed_dir>/<角色>.wav`（已修剪到安全区）
+  prompt_text = `音色设计.json` 的 seed_text（与种子音频逐字一致）
+  合成台词 = 数据包里的试听台词（`★` = 剧内真实台词，用于验证"音色能否泛化到新文本"）
   参数 = 去 AI 味推荐值（sample_steps 48 / super_sampling / fragment_interval 0.2）
+  语速 = **直读 `voice_map.json` 真源**（不在此另存一份，见下 load_speed 说明）
 
 跑法：python audition_cast_v2.py --port 9881        （CPU 实例，约 30s/句）
-产出：配音/试听_情绪种子/<角色>.wav  +  <角色>.txt（台词）
+产出：`<out_seed>/<角色>.wav` + `<角色>.txt`（台词）
+
+⭐ 内容（台词 / 路径）外置到 `产线/_project_data/voice_data.json`（SCOPE.md §6.4）。
 """
 from __future__ import annotations
 
@@ -32,16 +34,26 @@ def _proj_mod():
 
 import argparse
 import json
+import os
 import time
 import urllib.request
 from pathlib import Path
 
 PROJ = Path(_proj_mod().PROJ.as_posix())
-SEED = PROJ / "配音" / "种子音频"
-DESIGN = PROJ / "配音" / "音色设计.json"
-OUTDIR = PROJ / "配音" / "试听_情绪种子"
 
-# 去 AI 味参数（与 make_narration.py 的默认值一致）
+# ============================ 内容包（项目侧） ============================
+DATA = Path(os.environ.get(
+    "PRODLINE_VOICE_DATA", str(PROJ / "产线" / "_project_data" / "voice_data.json")))
+if not DATA.exists():
+    raise SystemExit(f"缺配音内容包：{DATA}\n  用 PRODLINE_VOICE_DATA=<json> 指定。")
+_D = json.loads(DATA.read_text(encoding="utf-8"))
+_P = _D["paths"]
+SEED = PROJ / _P["seed_dir"]
+DESIGN = PROJ / _P["design_file"]
+VM = PROJ / _P["voice_map"]
+OUTDIR = PROJ / _P["out_seed"]
+
+# 去 AI 味参数（与 make_narration.py 的默认值一致）—— 属**参数口径**，随能力走
 OPT = {
     "sample_steps": 48,
     "super_sampling": True,
@@ -53,25 +65,23 @@ OPT = {
     "text_split_method": "cut5",
 }
 
-# 角色 → 合成台词。★ 标记 = E1 剧内真实台词（与种子文本不同，用于验证泛化）
-LINES: dict[str, str] = {
-    "大爷":   "★大过年的，谁家孩子扔这儿了？",
-    "顾长守": "★……进来，别冻着。",
-    "年糕":   "★爷爷，今天吃饺子吗？",
-    "钱总":   "★月底前，搬空。",
-    "团子":   "灯……灯、灯……奶奶说过，过年要、要点灯的。",
-    "医生":   "没病啊。就是……有点缺觉？回去好好睡两天吧。",
-    "旁白":   "这孩子，到底什么来头？老街的年味，又要回来了吗？",
-    "队长":   "顾哥！亲哥！求您了，车挪一下，就一下，就挪一小下！",
-    "顾小满": "爸！今年咱家挂灯不？我直播间里都说想看你包饺子呢。",
-    "顾北":   "这个案子我盯了三年。老街这一片谁在背后动手脚，我心里有数。",
-}
+# 角色 → 合成台词。★ 标记 = 剧内真实台词（与种子文本不同，用于验证泛化）
+LINES: dict[str, str] = dict(_D["audition_lines"])
 
-# 语速（与 voice_map 对齐；仅试听用，正式以 voice_map 为准）
-SPEED: dict[str, float] = {
-    "年糕": 0.92, "团子": 0.88, "顾长守": 0.9, "大爷": 0.95,
-    "钱总": 0.92, "队长": 1.0, "医生": 1.0, "旁白": 0.96, "顾小满": 1.04, "顾北": 0.96,
-}
+
+def load_speed() -> dict:
+    """语速**真源 = `voice_map.json`**，试听也走真源。
+
+    ⚠ 本脚本原先自带一份 `SPEED` 快照（注释写"与 voice_map 对齐"），但**已经漂移了**：
+      年糕 0.92 vs voice_map 0.88、顾长守 0.9 vs … —— 两份数据必然漂移，
+      故改为**直读真源**，从此不存在第二份。
+    """
+    try:
+        cast = json.loads(VM.read_text(encoding="utf-8"))["engines"]["gpt-sovits"]["cast"]
+        return {k: float(v.get("speed", 1.0)) for k, v in cast.items()}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] 读不到 voice_map 语速（{exc}）→ 全部按 1.0")
+        return {}
 
 
 def synth(text: str, ref: Path, prompt_text: str, speed: float,
@@ -101,6 +111,7 @@ def main() -> int:
     args = ap.parse_args()
 
     design = {c["who"]: c for c in json.loads(DESIGN.read_text(encoding="utf-8"))["cast"]}
+    speed_map = load_speed()
     OUTDIR.mkdir(parents=True, exist_ok=True)
     print(f"全角色情绪种子试听 | 端口 {args.port} | 输出 {OUTDIR}\n")
 
@@ -119,7 +130,7 @@ def main() -> int:
         out = OUTDIR / f"{who}.wav"
         t0 = time.time()
         try:
-            data = synth(text, ref, ptext, SPEED.get(who, 1.0), args.port, args.timeout)
+            data = synth(text, ref, ptext, speed_map.get(who, 1.0), args.port, args.timeout)
             out.write_bytes(data)
             (OUTDIR / f"{who}.txt").write_text(text, encoding="utf-8")
             dt = time.time() - t0

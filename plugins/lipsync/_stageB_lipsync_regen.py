@@ -40,6 +40,7 @@ from pathlib import Path
 
 ROOT = Path(_proj_mod().PROJ.as_posix())
 PROD = ROOT / "产线"
+HERE = Path(__file__).resolve().parent     # 本脚本与 lipsync_shot.py 同目录（plugins/lipsync/）
 E1 = ROOT / "成片/E1"
 PROBE = E1 / "_lipsync_probe"
 AUD = ROOT / "配音/E1_gptsovits"
@@ -74,6 +75,13 @@ def dur(p):
 
 def main():
     log("\n########## 重出后口型链 %s ##########" % time.strftime("%Y-%m-%d %H:%M:%S"))
+    # 前置自检：本链曾因依赖路径写错而**静默从未运行**（不报错、无日志、装配还以为口型已做）。
+    # 静态扫描（tools/check_refs.py）查不出这类"常量目录 / 'x.py'"的断链，故在此显式验证。
+    need = [HERE / "lipsync_shot.py", E1, AUD]
+    for p in need:
+        if not p.exists():
+            log(f"❌ 缺依赖：{p}")
+            return 3
     ok, bad = [], []
     for shot, wav, lead, slot, line in JOBS:
         v = E1 / f"{shot}_红果规格.mp4"
@@ -84,7 +92,9 @@ def main():
             continue
         vd = dur(v)
         log(f"\n=== [{shot}] {line} 新片 {vd:.2f}s | 槽 {slot}s | lead {lead}s ===")
-        cmd = [str(PY), "-u", str(PROD / "lipsync_shot.py"),
+        # ⚠ 曾指向 `产线/lipsync_shot.py`；脚本搬进 plugins/lipsync/ 后该路径**已断** ——
+        #   本链因此从未真正跑起来（日志为空），这就是"素材重出后成片口型仍对不上"的直接原因。
+        cmd = [str(PY), "-u", str(HERE / "lipsync_shot.py"),
                "--video", str(v), "--audio", str(AUD / wav), "--out", str(out),
                "--model", "1.6", "--guidance-scale", "1.5", "--steps", "20",
                "--lead-sec", str(lead), "--fps-out", "30"]

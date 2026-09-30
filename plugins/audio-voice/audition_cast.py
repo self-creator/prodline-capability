@@ -1,8 +1,12 @@
-"""用已定角的 AISHELL-3 参考音，为《<PROJECT>》各角色各合成一句剧内台词做试听。
+"""用已定角的 AISHELL-3 参考音，为各角色各合成一句剧内台词做试听（**通用能力**）。
 
 判据（3D 漫剧音色基准）：闭眼听要像"配音演员在戏里说话"，不像"AI 念稿"。
 跑法：先起 SoVITS API（9880），再 python audition_cast.py
-产出：配音/试听/<角色>__<说话人>.wav
+产出：`<out_cast>/<角色>__<说话人>.wav`
+
+⭐ 内容（角色 ↔ 试听台词、定角表/输出目录）外置到
+   `产线/_project_data/voice_data.json`（见 SCOPE.md §6.4）。本文件与
+   `audition_cast_v2.py` **共用同一份台词表**，避免两处漂移。
 """
 
 
@@ -20,23 +24,27 @@ def _proj_mod():
     raise RuntimeError("找不到 产线能力/proj.py（路径真相源缺失）")
 # --- 注入结束 ---
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 PROJ = Path(_proj_mod().PROJ.as_posix())
-CAST_FILE = PROJ / "配音" / "参考音" / "定角表.json"
-OUTDIR = PROJ / "配音" / "试听"
+
+# ============================ 内容包（项目侧） ============================
+DATA = Path(os.environ.get(
+    "PRODLINE_VOICE_DATA", str(PROJ / "产线" / "_project_data" / "voice_data.json")))
+if not DATA.exists():
+    raise SystemExit(f"缺配音内容包：{DATA}\n  用 PRODLINE_VOICE_DATA=<json> 指定。")
+_D = json.loads(DATA.read_text(encoding="utf-8"))
+_P = _D["paths"]
+CAST_FILE = PROJ / _P["cast_table"]      # 与 cast_roles.py 输出**同一个键**（产出/消费同名）
+OUTDIR = PROJ / _P["out_cast"]
 API = "http://127.0.0.1:9880/tts"
 
-# 每个角色挑一句最能体现其性格的剧内台词（真实台词，不是通用测试句）
-LINES = {
-    "顾小满": "爸！今年咱家挂灯不？我直播间里都说想看你包饺子呢。",
-    "旁白":   "这孩子，到底什么来头？老街的年味，又要回来了吗？",
-    "顾北":   "这个案子我盯了三年。老街这一片谁在背后动手脚，我心里有数。",
-    "医生":   "没病啊。就是……有点缺觉？回去好好睡两天吧。",
-    "队长":   "顾哥！亲哥！求您了，车挪一下，就一下，就挪一小下！",
-}
+# 每个角色挑一句最能体现其性格的剧内台词（真实台词，不是通用测试句）。
+# `★` 前缀 = E1 剧内真实台词；本脚本按定角表逐行取用，未给台词的角色自动跳过。
+LINES = {k: v.lstrip("★") for k, v in _D["audition_lines"].items()}
 
 
 def health() -> bool:
@@ -52,7 +60,7 @@ def health() -> bool:
 
 def main() -> int:
     if not CAST_FILE.exists():
-        print("缺定角表，先跑 产线/cast_roles.py", file=sys.stderr)
+        print(f"缺定角表 {CAST_FILE}\n  先跑定角：`capability.py run voice-cast`", file=sys.stderr)
         return 2
     rows = json.loads(CAST_FILE.read_text(encoding="utf-8"))
     OUTDIR.mkdir(parents=True, exist_ok=True)

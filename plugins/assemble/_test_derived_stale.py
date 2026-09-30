@@ -32,18 +32,18 @@ def ck(name, cond, extra=""):
 
 print("═══ 派生物溯源 check_derived 回归测试 ═══")
 with tempfile.TemporaryDirectory() as td:
-    E1 = Path(td)
-    (E1 / "src_红果规格.mp4").write_bytes(b"SRC-v1")
-    A.E1 = E1
-    A.DERIVE_STATE = E1 / "_derived_state.json"
+    EP = Path(td)
+    (EP / "src_红果规格.mp4").write_bytes(b"SRC-v1")
+    A.EP = EP          # ⚠ 模块内变量已由 E1 更名为 EP（剧集目录是通用概念，不该写死集号）
+    A.DERIVE_STATE = EP / "_derived_state.json"
     A.DERIVED = {"X": {"src": "src_红果规格.mp4", "out": "src-trim_红果规格.mp4",
                        "ss": 0.5, "why": "test"}}
-    src_md5 = A.md5_of(E1 / "src_红果规格.mp4")
+    src_md5 = A.md5_of(EP / "src_红果规格.mp4")
 
     p = A.check_derived()
     ck("① 派生物不存在 → 报『不存在』", len(p) == 1 and "不存在" in p[0], p)
 
-    (E1 / "src-trim_红果规格.mp4").write_bytes(b"OUT")
+    (EP / "src-trim_红果规格.mp4").write_bytes(b"OUT")
     p = A.check_derived()
     ck("② 有派生物但无 sidecar → 报『无溯源记录』", len(p) == 1 and "无溯源记录" in p[0], p)
 
@@ -52,7 +52,7 @@ with tempfile.TemporaryDirectory() as td:
     p = A.check_derived()
     ck("③ sidecar 与源一致 → 健康（返回空）", p == [], p)
 
-    (E1 / "src_红果规格.mp4").write_bytes("SRC-v2-源已重出".encode("utf-8"))
+    (EP / "src_红果规格.mp4").write_bytes("SRC-v2-源已重出".encode("utf-8"))
     p = A.check_derived()
     ck("④ 源重出而派生物未刷 → 报『源已变更』（核心用例）",
        len(p) == 1 and "源已变更" in p[0], p)

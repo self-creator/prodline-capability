@@ -53,14 +53,14 @@
 
 | 文件 | 项目专有内容 | 性质 |
 |---|---|---|
-| `plugins/assemble/assemble_e1.py` | 60 处：E1 槽位表、红果规格、角色名 | **本剧专用装配**（只认 `ep`，不认"哪部剧"） |
+| `plugins/assemble/assemble_e1.py` | ~~60 处~~ → **0 处**（槽位表/台词/派生物/输出名已外置） | ✅ **2026-09-30 已外置** → `产线/_project_data/E1_assemble.json` |
 | `plugins/assemble/_build_e1_v3.py` | 31 处：E1 16 个镜头 prompt（年兽幼崽设定、剧情） | **项目内容**（就当搬走） |
 | `plugins/assemble/_build_subs.py` | 12 处：E1 字幕 | 本剧专用 |
 | `plugins/assemble/_chain_e1_finish.py` | E1 收尾链 | 本剧专用 |
 | `plugins/assemble/_patch_boards.py` | 硬编码 `分镜/黄金三集分镜脚本.md` | 本剧专用 |
 | `plugins/assemble/_test_style_*.py` `_test_derived_stale.py` | E1 自测 | 本剧专用 |
-| `plugins/audio-voice/cast_roles.py` | AISHELL 说话人→角色映射（队长=SSB1365 等） | **项目内容** |
-| `plugins/audio-voice/audition_cast*.py` `audition_captain.py` | 本剧试听清单 | 项目内容 |
+| `plugins/audio-voice/cast_roles.py` | ~~AISHELL 说话人→角色映射~~ → **0 处** | ✅ **2026-09-30 已外置** → `产线/_project_data/voice_data.json` |
+| `plugins/audio-voice/audition_cast*.py` `audition_captain.py` | ~~本剧试听清单~~ → **0 处** | ✅ **2026-09-30 已外置** → 同上数据包 |
 | `plugins/qc-gate/gate_beast.py` | 注释举例团子/年糕；实现是**通用** DINOv2 拟人小兽判据 | ⚠ **通用能力，仅默认值带项目味** |
 
 **判据澄清**：`gate_beast.py` / `h3_shot.py` / `run_queue.py` / `qc_gate.py` 里的 `E1`、角色名多数是
@@ -68,7 +68,19 @@
 里的常量是**内容本体** → 归本节。
 
 **处置建议**：拆成 `scope: generic | project` 两类，项目类内容移到项目侧
-（`产线/_project_data/`），能力仓库只留**读这份数据**的通用逻辑。**未执行，待裁决**（涉及搬动实现脚本，生产队列在跑）。
+（`产线/_project_data/`），能力仓库只留**读这份数据**的通用逻辑。
+
+**⭐ 已落地的范式（2026-09-30，B 类第 4 项第 1 批）**：
+- 数据包 = `产线/_project_data/<域>.json`；能力侧只负责**找到并读**它。
+- 覆盖可用 `PRODLINE_EP_DATA=<json>` / `PRODLINE_VOICE_DATA=<json>` 指定（换剧 = 换数据包，**不改代码**）。
+- **产物路径的键由数据包统一定义**，产出方与消费方**共用同一个键**（`paths.cast_table`）——
+  避免"各写各的文件名"互相看不见（口型链就栽在这上面：生成 `_sr/x_红果规格_口型.mp4`、
+  核验却找 `_sr/x_口型_红果规格.mp4` → **fail-open**）。
+- 守卫测试随能力走：`plugins/assemble/_test_content_decoupled.py`、`_test_lipsync_naming.py`；
+  `plugins/audio-voice/_test_voice_decoupled.py`（用 **AST 扫字符串常量**判定"代码内无内容字面量"，
+  文档字符串/注释里的历史说明不算）。
+- ⚠ **仍未做**：`_build_e1_v3.py` / `_build_subs.py` / `_chain_e1_finish.py` / `_patch_boards.py`
+  （A 类，可直接搬，无运行时引用）。
 
 ---
 
@@ -286,3 +298,23 @@ V2（带修复说明的复核）结果：**三家仍判不通过**（GLM 结论�
 而 `assemble_e1.py` / `cast_roles.py` **注册为对外命令**（`plugin.json` 的 `script`），
 且 `audition_*.py` 被 `audio_guard.py` 的 `CAST_SCRIPT` 引用 → **B 类，需拆解重构，单独排期**。
 理由：停线窗口要**短、可回滚**，塞进高风险重构会拖长窗口。
+
+**✅ B 类已完成（2026-09-30）** —— 做法是"**逻辑留、内容外置**"，文件路径与调用方式**一律不变**
+（所以 `audio_guard.py → audition_cast.py` 这类引用不受影响）：
+
+| 脚本 | 内容去处 | 回归测试 |
+|---|---|---|
+| `plugins/assemble/assemble_e1.py` | `产线/_project_data/E1_assemble.json` | `_test_content_decoupled.py`、`_test_lipsync_naming.py` |
+| `plugins/audio-voice/cast_roles.py` | `产线/_project_data/voice_data.json` | `_test_voice_decoupled.py` |
+| `plugins/audio-voice/audition_cast.py` | 同上（与 `cast_roles` **共用** `paths.cast_table` 键） | 同上 |
+| `plugins/audio-voice/audition_cast_v2.py` | 同上（语速改**直读** `voice_map.json` 真源，不再另存快照） | 同上 |
+| `plugins/audio-voice/audition_captain.py` | 同上（用例参考音改为**项目相对**路径） | 同上 |
+
+重构中**顺带查出并修掉**的两个真缺陷（都不是重构引入的）：
+1. 🔴 **口型链 fail-open**：取用侧生成 `_sr/<shot>_红果规格_口型.mp4`，门禁侧却核
+   `_sr/<shot>_口型_红果规格.mp4` —— 两套名互相看不见 ⇒ 口型做了、门禁放行、装配用不上。
+   已收敛到单一命名源 `sr_variant()`，取用/清单/门禁三方共用；`_test_lipsync_naming.py` 锁死。
+2. 🔴 **`voice-cast` 会静默回退音色决策**：`cast_roles.py` 会把已定案的**情绪种子参考音**
+   覆盖回 AISHELL（`voice_map` 11 个角色全是种子）。已加 **fail-closed 顺序守卫**（要 `--force`）。
+
+**A 类仍待执行**（可直接搬，无运行时引用）：`_build_e1_v3 / _build_subs / _chain_e1_finish / _patch_boards`。

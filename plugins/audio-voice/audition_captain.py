@@ -1,16 +1,20 @@
-"""队长音色对比试听（v2）。
+"""**A/B 音色对比试听**（通用能力）。
 
-用途：用户反馈"队长声音有点 AI 味"。本脚本用**同一句剧内台词**横跨多种配置合成，
-      供盲听对比，定位 AI 味到底来自"参考音 / 模型 / 参数"哪一环。
+用途：定位"AI 味到底来自哪一环"—— 用**同一句台词**横跨多种配置合成，供盲听对比。
 
-对照组设计：
-  A_基线      = 旧配置（单句机构名参考音 + speed 1.1 + 全默认参数）← 复现问题
-  B..E        = 换用多句拼接参考音（不同说话人）+ speed 1.0 + 音质参数优化
+对照组设计（典型用法）：
+  A_基线 = 旧配置（复现问题）
+  B..E   = 换参考音 + 音质参数优化
+  F      = 情绪种子音色
 关键变量控制：同一台词、同一模型（服务端决定），只变参考音与参数。
 
 跑法：先起服务（GPU 主实例 9880，或 CPU 实例 9881），再
       python audition_captain.py --port 9881
-产出：配音/试听_队长v2/<case>.wav
+产出：`<out_captain>/<case>.wav`
+
+⭐ 台词与对照组（含角色名/参考音文件名）是**内容本体**，外置到
+   `产线/_project_data/voice_data.json`（SCOPE.md §6.4）。参考音路径在数据包里是
+   **项目相对**，换机不用改。
 """
 from __future__ import annotations
 
@@ -31,16 +35,23 @@ def _proj_mod():
 
 import argparse
 import json
+import os
 import time
 import urllib.request
 from pathlib import Path
 
 PROJ = Path(_proj_mod().PROJ.as_posix())
-REFV2 = PROJ / "配音" / "参考音_v2"
-OUTDIR = PROJ / "配音" / "试听_队长v2"
 
-# 队长的剧内代表台词（出自 分镜/黄金三集分镜脚本.md 2-6 场）
-LINE = "顾哥！亲哥！求您了，车挪一下，就一下，就挪一小下！"
+# ============================ 内容包（项目侧） ============================
+DATA = Path(os.environ.get(
+    "PRODLINE_VOICE_DATA", str(PROJ / "产线" / "_project_data" / "voice_data.json")))
+if not DATA.exists():
+    raise SystemExit(f"缺配音内容包：{DATA}\n  用 PRODLINE_VOICE_DATA=<json> 指定。")
+_D = json.loads(DATA.read_text(encoding="utf-8"))
+OUTDIR = PROJ / _D["paths"]["out_captain"]
+
+# 固定台词（控制变量；出自 分镜/黄金三集分镜脚本.md）
+LINE = _D["captain"]["line"]
 
 # 音质参数（此前脚本只传 speed_factor，其余全用服务端默认 —— AI 味的成因之一）
 OPT = {
@@ -54,24 +65,10 @@ OPT = {
     "text_split_method": "cut5",
 }
 
-# case 名 → (参考音, prompt_text, speed, 是否套用 OPT)
+# case 名 → (参考音(绝对), prompt_text, speed, 是否套用 OPT)
 CASES: list[tuple[str, str, str, float, bool]] = [
-    ("A_基线_旧参考音_SSB1365单句",
-     _proj_mod().PROJ.as_posix() + r"/配音/参考音/队长.wav",
-     "中国移动临汝镇营业厅", 1.1, False),
-    ("B_c1_SSB1216_口语拼接",
-     str(REFV2 / "队长_c1_SSB1216.wav"), "", 1.0, True),
-    ("C_c2_SSB0578_拼接",
-     str(REFV2 / "队长_c2_SSB0578.wav"), "", 1.0, True),
-    ("D_c3_SSB1837_拼接",
-     str(REFV2 / "队长_c3_SSB1837.wav"), "", 1.0, True),
-    ("E_c4_SSB1365_拼接",
-     str(REFV2 / "队长_c4_SSB1365.wav"), "", 1.0, True),
-    # Qwen3-TTS 造的情绪音色：种子文本就是"慌张求人"这句，天然带表演感
-    #（补 AISHELL-3 朗读语料"只有念稿、没有情绪"的短板）
-    ("F_种子_Qwen情绪音色",
-     str(PROJ / "配音" / "种子音频" / "队长.wav"),
-     "顾哥！亲哥！求您了，车挪一下，就一下，就挪一小下！", 1.0, True),
+    (name, str(PROJ / ref), ptext, float(speed), bool(opt))
+    for name, ref, ptext, speed, opt in _D["captain"]["cases"]
 ]
 
 
@@ -102,7 +99,7 @@ def main() -> int:
     args = ap.parse_args()
 
     OUTDIR.mkdir(parents=True, exist_ok=True)
-    print(f"队长音色对比 | 端口 {args.port} | 输出 {OUTDIR}")
+    print(f"A/B 音色对比 | 端口 {args.port} | 输出 {OUTDIR}")
     print(f"台词：{LINE}\n")
 
     ok = 0

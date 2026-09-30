@@ -48,10 +48,14 @@ def stub(rc: int, out: str = "", boom: bool = False):
 
 
 print("═══ 装配侧 precheck_style 放行判据 ═══")
-print("\nT1 真素材 E1（现状：素材不全 + 1-9a 裁尾版未被覆盖）")
+print("\nT1 真素材 E1（现状：素材齐 + 全部段可被扫描覆盖 → **放行**）")
+# ⚠ 2026-09-30 修正：本用例原断言『拒绝放行』，前提是 `1-9a_红果规格_裁尾.mp4`（旧中文后缀）
+#   无法被段名正则归类 → UNCOVERED。该派生物已改名 `1-9a-trim_红果规格.mp4`（ASCII 后缀），
+#   现在**可被覆盖** ⇒ 真素材 E1 是**健康态**（rc 0）。属**测试滞后于命名改造**，非产品回归。
+#   "拒绝"分支仍由 T2（桩 rc 语义）守住；UNCOVERED 分支由 `_test_style_missed.py` T4a2 守住。
 ok1, why1 = assemble_e1.precheck_style(1)
-ck("拒绝放行", ok1 is False, f"why={why1[:120]}")
-ck("理由点明『真源比对 / 未覆盖』", ("真源比对" in why1 or "未覆盖" in why1 or "漏扫" in why1))
+ck("放行（健康态）", ok1 is True, f"why={why1[:120]}")
+ck("无遗留警告", why1 == "", f"why={why1[:120]}")
 ck("同时会导出真源清单 slots_E1.json", (E1 / "_qc" / "slots_E1.json").exists())
 
 print("\nT2 rc 语义（桩替换 subprocess）")

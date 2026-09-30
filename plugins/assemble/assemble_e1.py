@@ -1,16 +1,23 @@
 # -*- coding: utf-8 -*-
 """
-《<PROJECT>》E1 粗剪装配器
+短剧单集**粗剪装配器**（通用能力，与具体剧集解耦）
 ------------------------------------------------------------
 做两件事：
-  1) 按分镜时间轴（86s）把现有素材铺进槽位，缺的槽位用「待补卡」明确标注；
+  1) 按分镜时间轴把现有素材铺进槽位，缺的槽位用「待补卡」明确标注；
      已出视频按原速播放、不足槽位的部分冻结补长；静帧用 Ken Burns 推拉。
-  2) 铺 E1 台词轨（dialogue_full.wav，85.32s，逐句对齐）+ BGM 低电平垫底。
-产出：
-  成片/E1/_粗剪/E1_粗剪_节奏预览.mp4   （带镜号标签 + 台词硬字幕，评审用）
-  成片/E1/_粗剪/E1_粗剪_纯净版.mp4     （无标签无字幕，看画面用）
-  成片/E1/_粗剪/槽位表.md              （每槽素材/状态/时长）
-可重跑：1-9a 出片后直接再跑一次即可自动并入。
+  2) 铺台词轨（逐句对齐）+ BGM 低电平垫底。
+
+⭐ **本脚本只有「怎么装配」，没有「装配什么」**：
+   槽位时间轴 / 台词 / 派生物 / 素材候选 / 输出文件名全是**内容本体**，
+   一律外置到 `产线/_project_data/<集>_assemble.json`（见 SCOPE.md §6.4 B 类内容搬迁）。
+   换剧 = 换数据包（`PRODLINE_EP_DATA=<json>`），**不用改这个脚本**。
+
+产出（文件名取自数据包 `outputs`）：
+  · 评审版 —— 带镜号标签 + 台词硬字幕（**仅内部看节奏，不可交付**）
+  · 交付版 —— 无镜号标注 + 常驻 AI 标识 + 码率对齐红果底线（`--delivery`）
+  · 纯净版 —— 无标签无字幕，看画面用
+  · 槽位表 —— 每槽素材/状态/时长
+可重跑：某段出片后直接再跑一次即可自动并入。
 """
 
 
@@ -35,72 +42,61 @@ FFP = str(_proj_mod().H3_ROOT) + r"\.h3-workbench\bin\ffprobe.exe"
 ROOT = Path(str(_proj_mod().PROJ))
 HERE = Path(__file__).resolve().parent
 CV_PY = Path(str(_proj_mod().LATENTSYNC_ROOT) + r"\.venv\Scripts\python.exe")   # 图像关（cv2/numpy/insightface）走这个 venv
-E1 = ROOT / "成片" / "E1"
-OUT = E1 / "_粗剪"
-SLOTS = OUT / "slots"
 FONTSRC = Path(r"C:\Windows\Fonts\simhei.ttf")
 
 W, H, FPS = 1080, 1920, 30
 THREADS = 8          # 给正在跑的 H3 留 CPU
-BGM = ROOT / "配音" / "BGM" / "候选" / "温情-InfinitePeace.mp3"
-DIALOGUE = ROOT / "配音" / "E1_gptsovits" / "dialogue_full.wav"
 
-# ---- 时间轴：分镜 10 镜共 86s，按导演复核报告的【拆】单元细分为槽 ----
-# (槽名, 类型, 时长, 素材（str 或 list[str]，list 会先拼成一段）, 镜号标签, 说明)
-# 2026-09-29 第1集收尾：全部槽位改为视频素材（红果禁 >2s 静态）。
-T = [
-    ("1-1",  "video", 3.0,  "1-1_红果规格.mp4",            "1-1",  "雪夜老街 · 角影钩子"),
-    ("1-2",  "video", 7.0,  "1-2b_红果规格.mp4",           "1-2",  "卷闸门半开 · 顾长守说话"),
-    ("1-3",  "video", 5.0,  "1-3_红果规格.mp4",            "1-3",  "脸贴玻璃 · 萌点①"),
-    ("1-4A", "video", 3.0,  "1-4A_红果规格.mp4",           "1-4A", "台阶上的碗·顾转身"),
-    ("1-4B", "video", 5.0,  "1-4B_红果规格.mp4",           "1-4B", "年糕埋头干饭【招牌】"),
-    ("1-5a", "video", 3.0,  "1-5a-ref_红果规格.mp4",       "1-5a", "抬头特写·锁角版"),
-    ("1-5b", "video", 3.0,  "1-5b_红果规格.mp4",           "1-5b", "灯亮+顾回头"),
-    ("1-6a", "video", 5.0,  "1-6a_红果规格.mp4",           "1-6a", "拍肚皮·金句首秀"),
-    ("1-6b", "video", 5.0,  "1-6b_红果规格.mp4",           "1-6b", "抬头认真脸+顾反应"),
-    ("1-7a", "video", 5.0,  "1-7a_红果规格.mp4",           "1-7a", "大爷三轮车打火"),
-    ("1-7b", "video", 5.0,  "1-7b_红果规格.mp4",           "1-7b", "饺子馆门口排队"),
-    ("1-7c", "video", 5.0,  "1-7c_红果规格.mp4",           "1-7c", "对面小店开张第一单"),
-    ("1-8",  "video", 8.0,  ["1-8_红果规格.mp4", "1-8b_红果规格.mp4"], "1-8", "钱总车·反派立住"),
-    ("1-9a", "video", 2.0,  "1-9a-trim_红果规格.mp4",      "1-9a", "探头【锁角】"),
-    ("1-9b", "video", 6.0,  "1-9b_红果规格.mp4",           "1-9b", "小爪搭手背+尾巴勾围裙"),
-    ("1-10", "video", 16.0, ["1-10a_红果规格.mp4", "1-10b_红果规格.mp4", "1-10c_红果规格.mp4"],
-             "1-10", "干饭→抬头 · 超自然线+钩子"),
-]
+# 交付规格后缀（命名约定的一部分，属"能力"而非"某一集内容"）：
+# 平台规格版文件名统一为 `<base>_红果规格.mp4`（`base` 即镜号，如 `1-2b`）。
+# ⚠ `_口型` / `_sr` 等后处理标记**一律插在本后缀之前**，见 `sr_variant()`。
+SPEC_SUFFIX = "_红果规格"
 
-# ---- 优先使用的新版素材（键=槽名，值=按优先级排列的候选；候选可为 list=多段拼接）----
-PREFER = {
-    # 1-9a：槽位只有 2.0s，而原片开头有一段「暗空门框」（无主体）——
-    # 旧版 0–1.03s 全黑、3s 前都偏暗（YAVG 27.5→45.8）；2026-09-30 卡通重出版
-    # 已大幅改善，仅前 0.4s 偏暗（YAVG 18→28），但仍是"看不到主体"的空镜。
-    # → 用取用版 `1-9a-trim`（自 0.5s 起裁，前 2s 全是有主体的探头动作）。
-    # ⚠ 命名纪律：派生物后缀必须是 **ASCII 且置于 `_红果规格` 之前**，否则
-    #   gate_style 的段名正则认不出 → 真源比对记 UNCOVERED → 拒绝装配（fail-closed）。
-    #   旧名 `1-9a_红果规格_裁尾.mp4`（中文后缀 + 在规格之后）正是因为认不出而长期 UNCOVERED。
-    "1-9a": ["1-9a-trim_红果规格.mp4", "1-9a_红果规格.mp4"],
-}
+# ============================ 内容包（项目侧） ============================
+# ⭐ 本文件里**不应再出现剧情 / 角色名 / 镜号 / 台词** —— 那些是"内容本体"，
+#    一律外置到 `产线/_project_data/<集>_assemble.json`，能力仓库只留通用装配逻辑。
+#    缘由见 `产线能力/SCOPE.md` §6.4：内容耦合会让"能力仓库"退化成"某部剧的私有脚本"，
+#    换剧、换机、给别人复用都要改代码。用 `PRODLINE_EP_DATA=<json>` 可指向别的数据包。
+EP_DATA = Path(os.environ.get(
+    "PRODLINE_EP_DATA", str(ROOT / "产线" / "_project_data" / "E1_assemble.json")))
+if not EP_DATA.exists():
+    raise SystemExit(
+        f"缺装配数据包：{EP_DATA}\n"
+        f"  装配器本身不知道『要装配什么』—— 那是项目内容，不在能力仓库里。\n"
+        f"  用 PRODLINE_EP_DATA=<json> 指定，或把数据包放到 产线/_project_data/。")
+_D = json.loads(EP_DATA.read_text(encoding="utf-8"))
 
-# ---- 派生物（装配实际使用、由源素材裁切/转码而来）----
-# ⚠ 由来（2026-09-30）：1-9a 槽位仅 2.0s，而原片开头约 0.5s 是"无主体的暗空门镜"，
-#    故装配用的是取用版 `1-9a-trim_红果规格.mp4`。这带来一个**与发现 C 同型的坑**：
-#    源素材重出后若忘了刷新派生物，装配会**静默继续用旧派生物** —— 新素材被顶掉且无人察觉。
-#    ⇒ 故：派生物必须登记在此表；`--derive` 生成时把**源的 md5** 写进 sidecar；
-#      装配前门禁比对"当前源 md5 == sidecar 记录"，不一致或缺 sidecar → **拒收**（fail-closed）。
-#
-# ⚠ 生成参数的三条硬约束（2026-09-30 两次实踩，逐条踩出来的）：
-#    ① **必须带音轨** —— 首版用 `-an` 裁 → qc_gate L1 判 FAIL「无音轨」；
-#    ② **码率必须 ≥ 红果 5500 底线** —— 次版用 `-crf 16` → 仅 5179kbps，同样会 FAIL；
-#    ③ **不能用 `-c copy` 偷懒** —— H3 输出关键帧极稀疏，copy 的 `-ss` 会退回到片头（实测起点
-#       YAVG 18.0 == 原片 t=0，根本没裁掉）→ 必须重编码。
-DERIVED = {
-    "1-9a": {
-        "src": "1-9a_红果规格.mp4",
-        "out": "1-9a-trim_红果规格.mp4",
-        "ss": 0.5,      # 自源的该秒数起取（裁掉无主体的暗空门镜）
-        "why": "槽位仅 2.0s；原片开头约 0.5s 是暗空门镜（YAVG 18→28），"
-               "裁掉后前 2s 全是有主体的探头动作（副产物：L3 身份 段内 0.264 → 0.91）",
-    },
-}
+EP = ROOT / _D["ep_dir"]              # 本集工作目录（成片/<集>）
+OUT = EP / _D["cut_dir"]
+SLOTS = OUT / "slots"
+BGM = ROOT / _D["bgm"]
+DIALOGUE = ROOT / _D["dialogue_wav"]
+OUT_NAMES = _D["outputs"]
+LABEL = _D.get("label", "")                       # 集标签，仅用于文档标题
+DESIGN_DUR = _D.get("design_duration_s")          # 分镜原设计时长（s），可缺省
+
+# ---- 时间轴（内容，取自数据包）----
+# 每项 = (槽名, 类型, 时长s, 素材 str|list[str], 镜号标签, 说明)
+T = [tuple(x) for x in _D["slots"]]
+
+# ---- 优先使用的新版素材（内容，取自数据包）----
+# ⚠ 命名纪律（留在能力侧，因为它约束的是**解析规则**而非某一集内容）：
+#   派生物后缀必须是 **ASCII 且置于 `_红果规格` 之前**，否则 gate_style 的段名正则
+#   认不出 → 真源比对记 UNCOVERED → 拒绝装配（fail-closed）。
+#   旧名 `1-9a_红果规格_裁尾.mp4`（中文后缀 + 在规格之后）正是因此长期 UNCOVERED。
+PREFER = {k: list(v) for k, v in _D.get("prefer", {}).items()}
+
+# ---- 派生物（内容，取自数据包）----
+# 通用部分（**不是内容**）：派生物必须登记在此表；`--derive` 生成时把**源的 md5** 写进 sidecar；
+#   装配前门禁比对"当前源 md5 == sidecar 记录"，不一致或缺 sidecar → **拒收**（fail-closed）。
+#   由来：源素材重出后若忘了刷新派生物，装配会**静默继续用旧派生物** —— 新素材被顶掉且无人察觉
+#   （与"发现 C"同型的坑）。
+# 生成参数的三条硬约束（2026-09-30 两次实踩，逐条踩出来的），同样属能力侧：
+#   ① **必须带音轨** —— 首版用 `-an` 裁 → qc_gate L1 判 FAIL「无音轨」；
+#   ② **码率必须 ≥ 红果 5500 底线** —— 次版用 `-crf 16` → 仅 5179kbps，同样会 FAIL；
+#   ③ **不能用 `-c copy` 偷懒** —— H3 输出关键帧极稀疏，copy 的 `-ss` 会退回到片头（实测起点
+#      YAVG 18.0 == 原片 t=0，根本没裁掉）→ 必须重编码。
+DERIVED = _D.get("derived", {})
 
 DERIVE_STATE = ROOT / "产线" / "_derived_state.json"   # 派生物登记属运行数据，留工作区
 
@@ -118,7 +114,7 @@ def derive_all(force: bool = False) -> list:
     state = json.loads(DERIVE_STATE.read_text(encoding="utf-8")) if DERIVE_STATE.exists() else {}
     done = []
     for seg, d in DERIVED.items():
-        src, out = E1 / d["src"], E1 / d["out"]
+        src, out = EP / d["src"], EP / d["out"]
         if not src.exists():
             print(f"  ✗ {seg}: 源不存在（{d['src']}）→ 跳过")
             continue
@@ -146,7 +142,7 @@ def check_derived() -> list:
     probs = []
     state = json.loads(DERIVE_STATE.read_text(encoding="utf-8")) if DERIVE_STATE.exists() else {}
     for seg, d in DERIVED.items():
-        src, out = E1 / d["src"], E1 / d["out"]
+        src, out = EP / d["src"], EP / d["out"]
         if not out.exists():
             probs.append(f"{seg}：派生物 `{d['out']}` **不存在** → 跑 `python assemble_e1.py --derive`")
             continue
@@ -180,33 +176,35 @@ def resolve_src(name, src):
 
     候选可以是 str（单文件）或 list[str]（多段，自动拼成一段临时文件）。
     返回 Path 或 None。
+
+    ⚠ 2026-09-30 起：**优先取 `_sr/` 下的超分版**。背景 —— H3 自带的"生成式超分 x3"
+    实测与纯 lanczos 放大**肉眼无差**（没补出细节），故改用 SeedVR2 重做超分，
+    产物统一落 `成片/E1/_sr/<同名>`；原 `_红果规格.mp4` 保留作对照与回退。
+    `_sr/` 下没有该文件时自动回退原路径 ⇒ 未超分的段行为不变。
     """
     for cand in PREFER.get(name, [src]):
         if isinstance(cand, (list, tuple)):
-            parts = [E1 / c for c in cand]
+            parts = [EP / _sr_name(c) for c in cand]
             if all(p.exists() for p in parts):
+                # "有后处理版"= `_sr_name` 真的切到了 `_sr/`（而不是回退原名）。
+                # ⚠ 别自己拼 `_sr/<原名>` —— 那与 sr_variant 的命名分叉，会误报。
+                have = [_sr_name(c) != c for c in cand]
+                if any(have) and not all(have):
+                    # 混用会造出"一段锐一段软"的拼接段，且不会被其他门禁发现 → 显式告警
+                    print(f"  ⚠ {name}：多段拼接中只有部分段有超分版 {have} —— 画质会不齐")
                 SLOTS.mkdir(parents=True, exist_ok=True)
                 return concat_files(parts, SLOTS / f"_merge_{name}.mp4")
             continue
-        p = E1 / cand
+        p = EP / _sr_name(cand)
         if p.exists():
             return p
     return None
 
 
-# ---- 台词（用于硬字幕），来自 配音/E1_gptsovits/dialogue_manifest.json ----
-DIALOGUE_SUBS = [
-    (0.8,  4.5,  "大爷：大过年的，谁家孩子扔这儿了？"),
-    (6.5,  10.0, "顾长守：关你三天，就没人来了。"),
-    (17.0, 18.6, "顾长守：吃完就走！"),
-    (31.0, 34.26, "年糕：再吃一碗，就旺了。"),
-    (35.8, 36.9, "顾长守：……啥？"),
-    (56.5, 59.4, "钱总：月底前，搬空。"),
-    (63.5, 66.62, "年糕：爷爷，今天吃饺子吗？"),
-    (67.2, 69.74, "顾长守：……进来，别冻着。"),
-    (74.0, 76.58, "年糕：唔……真好吃。"),
-    (81.5, 85.32, "年糕：……咦？屋里，还有别人吗？"),
-]
+# ---- 台词硬字幕（内容，取自数据包）----
+# 每项 = (起s, 止s, 文本)。时间轴按**台词音频里真正发声的起止点**（RMS 门限）定，
+# 不是名义 wav 时长。
+DIALOGUE_SUBS = [tuple(x) for x in _D.get("subs", [])]
 
 
 def run(cmd, **kw):
@@ -347,7 +345,13 @@ def build_audio(total):
 
 
 # ============================ 4. 字幕（ASS，一次生成两种用途） ============================
-def build_ass():
+def build_ass(delivery: bool = False):
+    """delivery=True → **交付版**：不烧镜号标注、右下角常驻 AI 标识（平台强制）。
+
+    为什么必须分两版：`--粗剪_节奏预览` 烧的是**评审用标注**（镜号 + 说明），
+    它只能给人看剪辑节奏，**不能交付** —— 平台上那条"1-6b ｜ 抬头认真脸+顾反应"
+    就是内部备注漏进了成片。交付版同时补齐此前缺失的 AI 生成内容标识。
+    """
     head = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -362,6 +366,7 @@ Style: Tag,SimHei,30,&H0000C0FF,&H000000FF,&H00202020,&HA0000000,-1,0,0,0,100,10
 Style: Sub,SimHei,56,&H00FFFFFF,&H000000FF,&H00101010,&HA0000000,-1,0,0,0,100,100,0,0,1,3,2,2,80,80,300,1
 Style: Big,SimHei,76,&H0000C8FF,&H000000FF,&H00101010,&HA0000000,-1,0,0,0,100,100,2,0,1,3,2,5,0,0,0,1
 Style: Mid,SimHei,42,&H00D0D0D0,&H000000FF,&H00101010,&HA0000000,0,0,0,0,100,100,1,0,1,2,1,5,0,0,0,1
+Style: AI,SimHei,28,&H78FFFFFF,&H000000FF,&H00101010,&HA0000000,0,0,0,0,100,100,0,0,1,2,1,3,36,36,36,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -369,8 +374,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     lines, t0 = [], 0.0
     for name, kind, d, src, label, note in T:
         real = kind != "pend" and resolve_src(name, src) is not None
-        lines.append(f"Dialogue: 0,{ts(t0)},{ts(t0 + d)},Shot,,0,0,0,,"
-                     f"{{\\pos(56,58)\\an7}}{name}  ｜  {note}")
+        if not delivery:          # 交付版不烧镜号 / 说明（那是内部评审标注）
+            lines.append(f"Dialogue: 0,{ts(t0)},{ts(t0 + d)},Shot,,0,0,0,,"
+                         f"{{\\pos(56,58)\\an7}}{name}  ｜  {note}")
         if not real:
             lines.append(f"Dialogue: 0,{ts(t0)},{ts(t0 + d)},Tag,,0,0,0,,"
                          f"{{\\pos(56,108)\\an7}}⚠ 槽位空 · 非成片画面")
@@ -382,31 +388,48 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     for a, b, txt in DIALOGUE_SUBS:
         lines.append(f"Dialogue: 1,{ts(a)},{ts(b)},Sub,,0,0,0,,"
                      f"{{\\pos(540,1610)\\an2}}{txt}")
+    if delivery:
+        # AI 生成内容标识：**常驻全片**（2026-09-01 起强制）。
+        # 此前只做在预览版上，交付版整条缺失 —— 属合规硬缺口，不是装饰。
+        lines.append("Dialogue: 9,0:00:00.00,9:59:59.99,AI,,0,0,0,,"
+                     "{\\pos(1036,1876)\\an3}AI 辅助制作 · 画面与配音均为人工智能生成")
     (OUT / "subs.ass").write_text(head + "\n".join(lines) + "\n", encoding="utf-8")
-    print(f"  字幕文件生成：{len(lines)} 条事件（16 槽标签 + 10 台词）")
+    tags = "" if delivery else "16 槽标签 + "
+    print(f"  字幕文件生成：{len(lines)} 条事件（{tags}10 台词"
+          f"{' + AI 标识' if delivery else ''}）")
 
 
 # ============================ 5. 出最终两版 ============================
-def finalize(vp, ap, total):
+def finalize(vp, ap, total, delivery: bool = False):
     fonts = OUT / "font.ttf"
     if not fonts.exists():
         shutil.copy(FONTSRC, fonts)
 
-    a_out = OUT / "E1_粗剪_节奏预览.mp4"
+    # 交付版必须**重编码**：① 要烧硬字幕（红果要求硬字幕）② 要抬码率。
+    # 旧版 `-crf 18` 实测只有 4915kbps < 红果 5500 底线 —— 这是**不合规**，
+    # 不是"画质偏好"，所以交付版直接改成码率模式，不再用 crf。
+    if delivery:
+        a_out = OUT / OUT_NAMES.get("delivery", "E1_交付版.mp4")
+        venc = ["-b:v", "8000k", "-maxrate", "12000k", "-bufsize", "16000k",
+                "-preset", "medium"]
+    else:
+        a_out = OUT / OUT_NAMES.get("preview", "E1_粗剪_节奏预览.mp4")
+        venc = ["-crf", "18", "-preset", "veryfast"]
     run([FF, "-y", "-hide_banner", "-loglevel", "error", "-i", str(vp), "-i", str(ap),
          "-filter_complex", "[0:v]subtitles=subs.ass:fontsdir=.,format=yuv420p[v]",
          "-map", "[v]", "-map", "1:a",
-         "-t", str(total), "-c:v", "libx264", "-crf", "18", "-preset", "veryfast",
+         "-t", str(total), "-c:v", "libx264", *venc,
          "-threads", str(THREADS), "-pix_fmt", "yuv420p",
          "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
          "-movflags", "+faststart", str(a_out)], cwd=str(OUT))
 
-    b_out = OUT / "E1_粗剪_纯净版.mp4"
+    b_out = OUT / OUT_NAMES.get("clean", "E1_粗剪_纯净版.mp4")
     run([FF, "-y", "-hide_banner", "-loglevel", "error", "-i", str(vp), "-i", str(ap),
          "-map", "0:v", "-map", "1:a", "-c:v", "copy",
          "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
          "-t", str(total), "-movflags", "+faststart", str(b_out)])
-    print(f"  成品 A（带标注）：{dur_of(a_out):.3f}s  {a_out.name}")
+    print(f"  成品 A（{'交付版·无镜号+AI标识' if delivery else '评审版·带镜号标注'}）："
+          f"{dur_of(a_out):.3f}s  {a_out.name}")
     print(f"  成品 B（纯净）  ：{dur_of(b_out):.3f}s  {b_out.name}")
 
 
@@ -418,9 +441,12 @@ def write_table(manifest):
     freeze = sum(m.get("fill") or 0 for m in manifest if m["kind"] == "video")
     still = sum(m["dur"] for m in manifest if m["kind"] == "still")
     pend = sum(m["dur"] for m in manifest if m["kind"] == "pend")
-    L = ["# E1 粗剪 · 槽位表", "",
-         f"> 时间轴 **{tot:.1f}s** ｜ 分镜 E1 原设计 86s", "",
-         "## 画面构成（诚实口径）", "",
+    L = [f"# {LABEL} 粗剪 · 槽位表".strip(), ""]
+    if DESIGN_DUR:
+        L += [f"> 时间轴 **{tot:.1f}s** ｜ 分镜 {LABEL} 原设计 {DESIGN_DUR:g}s", ""]
+    else:
+        L += [f"> 时间轴 **{tot:.1f}s**", ""]
+    L += ["## 画面构成（诚实口径）", "",
          "| 类别 | 时长 | 占比 | 说明 |",
          "|---|---|---|---|",
          f"| ✅ **真实运动画面** | **{motion:.2f}s** | **{motion/tot*100:.0f}%** | H3 出片里真正在动的部分 |",
@@ -448,8 +474,58 @@ def write_table(manifest):
         L += ["", "**素材时长不足、靠冻结撑住的槽**（需重出更长的段）：", ""]
         L += [f'- {m["name"]}：槽 {m["dur"]}s，源仅 {m.get("src_dur", 0):.2f}s，冻结 {m.get("fill", 0):.2f}s'
               for m in manifest if (m.get("fill") or 0) > 0.02]
-    (OUT / "槽位表.md").write_text("\n".join(L) + "\n", encoding="utf-8")
+    (OUT / OUT_NAMES.get("table", "槽位表.md")).write_text("\n".join(L) + "\n", encoding="utf-8")
     print(f"  槽位表写入：真实运动 {motion:.2f}s ｜ 冻结 {freeze:.1f}s ｜ 静帧 {still:.1f}s ｜ 待补 {pend:.1f}s")
+
+
+def _sr_name(c: str) -> str:
+    """后处理版优先。优先级：口型版 > 超分版 > 原名。
+
+    ⚠ 两道后处理都必须走此入口，且 `resolve_src`（取路径）、`resolve_slot_names`
+    （给门禁列清单）、`precheck_lipsync`（核口型齐备）**必须共用同一套规则** ——
+    否则门禁核的与你实际用的会分叉。
+    （历史发现 C 就是这么来的：门禁核 `1-5a_红果规格.mp4`，成片用的却是
+     `1-5a-ref_红果规格.mp4`。）
+
+    命名约定（`成片/E1/_sr/`）：
+      · 非说话镜 —— `<base>_红果规格.mp4`        （SeedVR2 超分）
+      · 说话镜   —— `<base>_口型_红果规格.mp4`    （超分 → 再上 LatentSync 口型）
+
+    ⭐ **`_口型` 必须插在规格后缀之前，不是追加到末尾**（2026-09-30 修）。
+       旧实现写成 `f"_sr/{stem}_口型.mp4"` → 产出 `_sr/1-2b_红果规格_口型.mp4`，
+       而门禁核的是 `_sr/1-2b_口型_红果规格.mp4` —— **两套名，互相看不见**。
+       后果是 **fail-open**：口型版真做出来了，门禁放行，但 resolve_src 找不到它，
+       装配照样用了没口型的画（= 本次"口型对不上"事故的翻版）。
+       凡"生成方"与"核验方"各写各的名字，就会重演这个坑。
+
+    **顺序不可颠倒**：LatentSync 必须吃超分后的画面 —— 它在 1080p 上人脸更大、
+    对齐更准；反过来（先口型再超分）会让超分把已经固化的嘴形当"真细节"再放大一遍。
+    """
+    name = Path(c).name
+    stem = name[:-4] if name.lower().endswith(".mp4") else name
+    if stem.endswith(SPEC_SUFFIX):
+        base = stem[: -len(SPEC_SUFFIX)]
+        lip, plain = f"_sr/{base}_口型{SPEC_SUFFIX}.mp4", f"_sr/{stem}.mp4"
+    else:
+        lip, plain = f"_sr/{stem}_口型.mp4", f"_sr/{stem}.mp4"
+    for cand in (lip, plain):
+        if (EP / cand).exists():
+            return cand
+    return c
+
+
+def sr_variant(c: str, kind: str) -> str:
+    """**纯函数**：返回某个素材在 `_sr/` 下的约定文件名（不查存在、无副作用）。
+
+    `kind` ∈ {"lip", "plain"}。`_sr_name` 的"查存在"版与 `precheck_lipsync` 的
+    "核齐备"版都从这里取名字，**杜绝两处各写各的**。
+    """
+    name = Path(c).name
+    stem = name[:-4] if name.lower().endswith(".mp4") else name
+    if stem.endswith(SPEC_SUFFIX):
+        base = stem[: -len(SPEC_SUFFIX)]
+        return f"_sr/{base}_口型{SPEC_SUFFIX}.mp4" if kind == "lip" else f"_sr/{stem}.mp4"
+    return f"_sr/{stem}_口型.mp4" if kind == "lip" else f"_sr/{stem}.mp4"
 
 
 def resolve_slot_names(name, src):
@@ -461,11 +537,12 @@ def resolve_slot_names(name, src):
     """
     for cand in PREFER.get(name, [src]):
         if isinstance(cand, (list, tuple)):
-            if all((E1 / c).exists() for c in cand):
-                return [str(c) for c in cand]
+            if all((EP / _sr_name(c)).exists() for c in cand):
+                return [_sr_name(c) for c in cand]
             continue                      # 多段槽要求"全部存在"，否则换下一个候选
-        if (E1 / cand).exists():
-            return [str(cand)]
+        c = _sr_name(cand)
+        if (EP / c).exists():
+            return [c]
     # 一个候选都不成立 → 返回**声明名**，让门禁把该槽报成"未被扫描覆盖"（缺素材由 precheck_slots 拦）
     if isinstance(src, (list, tuple)):
         return [str(c) for c in src]
@@ -481,7 +558,7 @@ def export_slots(ep: int = 1) -> Path:
     """
     items = [{"seg": name, "files": resolve_slot_names(name, src)}
              for (name, _kind, _dur, src, _tag, _note) in T]
-    out = E1 / "_qc" / f"slots_E{ep}.json"
+    out = EP / "_qc" / f"slots_E{ep}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps({"ep": ep, "slots": items}, ensure_ascii=False, indent=2),
                    encoding="utf-8")
@@ -541,6 +618,62 @@ def precheck_style(ep: int = 1) -> tuple[bool, str]:
     return False, "；".join(bad[:6]) if bad else f"画风门禁 rc={p.returncode}（非 0，一律不放行）；见 gate_style.py 报告"
 
 
+def precheck_lipsync() -> tuple[list, list]:
+    """**说话镜必须已上口型** —— 本项目实踩（2026-09-30）。
+
+    背景：素材因胸前幻觉伪字换 seed 重出后，口型链 `plugins/lipsync/_stageB_lipsync_regen.py`
+    因引用的 `产线/lipsync_shot.py` **早已不存在**（脚本搬去了 `plugins/lipsync/`）而
+    **从未真正运行** —— 不报错、无日志、静默跳过；装配于是直接用了 H3 原片，
+    而 H3 原片是"泛化张嘴"，嘴动与台词相关 **−0.36**（等于各动各的）。
+
+    ⭐ 关键教训：旧的四道门禁（空槽 / 素材过短 / 派生物新鲜度 / 画风）**没有一道会碰这件事**。
+    "素材齐备"和"画风一致"都**不等于**"口型对得上" —— 这是**独立的判据**，
+    必须单独设卡，否则整类缺陷会静默穿透。
+
+    ⭐ 第二课（同日自查发现）：本门禁最初**自己写死**了文件名 `_sr/<shot>_口型_红果规格.mp4`，
+    而取用侧 `_sr_name()` 生成的是 `_sr/<shot>_红果规格_口型.mp4` ——
+    两套名互相看不见 = **fail-open**（口型版做了、门禁放行、装配却用不上）。
+    ⇒ 现在**两边都从 `sr_variant()` 取名**，且受检对象直接取自**装配表 T**
+    （不另立一份"我以为会装配什么"的清单）。
+
+    判据：T 里每个槽的素材，若其镜号在 `产线/shots_manifest.json` 中 `speak=true`，
+         则必须存在该素材的**口型版**（`sr_variant(src, "lip")`）。
+
+    返回 (确凿缺失, 无法核验的提示)。**"核不了"不报 FAIL**（判不定不报 FAIL 铁律），
+    只作提示带回给调用方打印。
+    """
+    mf = ROOT / "产线" / "shots_manifest.json"
+    if not mf.exists():
+        return [], ["缺 `产线/shots_manifest.json` → 口型**无法核验**（视为未验证，请人工确认）"]
+    try:
+        items = json.loads(mf.read_text(encoding="utf-8"))["items"]
+    except Exception as e:  # noqa: BLE001
+        return [], [f"shots_manifest 解析失败（{type(e).__name__}: {e}）→ 口型**无法核验**"]
+    speaks = {it["shot"] for it in items if it.get("speak")}
+
+    probs, seen = [], set()
+    for (name, kind, d, src, label, note) in T:
+        if kind != "video":
+            continue
+        cands = list(src) if isinstance(src, (list, tuple)) else [src]
+        for c in cands:
+            base = Path(c).name
+            if base.lower().endswith(".mp4"):
+                base = base[:-4]
+            if base.endswith(SPEC_SUFFIX):
+                base = base[: -len(SPEC_SUFFIX)]
+            if base not in speaks:
+                continue
+            seen.add(base)
+            want = sr_variant(c, "lip")
+            if not (EP / want).exists():
+                probs.append(f"{base}（槽 {name}）：缺 `{want}`")
+
+    warns = [f"镜 {s} 声明为说话镜，但装配表 T 里没有对应槽 → 该镜口型**未被核验**"
+             for s in sorted(speaks - seen)]
+    return probs, warns
+
+
 def precheck_slots() -> tuple[list, list]:
     """装配前门禁：**有空槽就拒绝出片**（2026-09-29 新增）。
 
@@ -573,6 +706,7 @@ if __name__ == "__main__":
     only = next((a for a in args if not a.startswith("--")), None)
     allow_ph = "--allow-placeholder" in args
     allow_style_skip = "--allow-style-mismatch" in args
+    delivery = "--delivery" in args     # 交付版：无镜号标注 + 常驻 AI 标识 + 码率对齐红果底线
     OUT.mkdir(parents=True, exist_ok=True)
     if "--table-only" in args:          # 只重算槽位表（不重渲染）
         man = json.loads((OUT / "_manifest.json").read_text(encoding="utf-8"))
@@ -635,7 +769,30 @@ if __name__ == "__main__":
         print(f"  ⚠ 画风门禁：{why_style}")
     else:
         print("  ✓ 画风门禁通过（台账核验：全部段已确认卡通版）")
+
+    # ---- 口型门禁（第四个独立判据）----
+    # 空槽 / 素材过短 / 派生物 / 画风 **全过 ≠ 口型对得上**。本条是 2026-09-30
+    # "口型对不上"事故后补的：那一版四道门禁全绿，照样把片子交出去了。
+    lprobs, lwarns = precheck_lipsync()
+    if lprobs:
+        print(f"  ✗ {len(lprobs)} 个说话镜**没有口型版**（成片会『嘴动与台词无关』）：")
+        for x in lprobs:
+            print(f"      · {x}")
+        if "--allow-no-lipsync" not in args:
+            print("\n  拒收：说话镜未上口型 = 红果**直接否决项**。先跑口型链"
+                  "（`plugins/lipsync/_stageB_lipsync_regen.py`），"
+                  "\n  或用 `--allow-no-lipsync` 显式接受（仅预览，**不得交付**）。")
+            raise SystemExit(3)
+        print("  ⚠ 已按 `--allow-no-lipsync` 继续 —— 该产物**口型未对齐，不得交付**。")
+    else:
+        print("  ✓ 说话镜口型齐备")
+    for w in lwarns:                    # "核不了"只提示，不拦（判不定不报 FAIL）
+        print(f"  ⚠ {w}")
     print()
+
+    if "--precheck-only" in args:      # 只跑门禁、不渲染（省时；也用于"现在到底卡在哪一道"
+        print("已按 `--precheck-only` 结束：门禁全过，未渲染任何画面。")
+        raise SystemExit(0)
 
     print("=" * 70)
     print("STEP 1  逐槽渲染")
@@ -659,12 +816,12 @@ if __name__ == "__main__":
     print("=" * 70)
     print("STEP 4  字幕生成")
     print("=" * 70)
-    build_ass()
+    build_ass(delivery)
 
     print("=" * 70)
     print("STEP 5  出片")
     print("=" * 70)
-    finalize(vp, ap, total)
+    finalize(vp, ap, total, delivery)
 
     print("=" * 70)
     print("STEP 6  槽位表")
