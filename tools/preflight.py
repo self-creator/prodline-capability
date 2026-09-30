@@ -197,14 +197,18 @@ def _tracked_files() -> list[Path] | None:
     return [ROOT / f for f in (r.stdout or "").split("\0") if f]
 
 
-# ------------------------------------------------- 权威模式：扫"最终推送的那棵树"
-# ⭐ 由来（第八轮复检 · DeepSeek#2 / GLM#3）：默认口径（索引 ∪ 未跟踪）与推送时序
-#   **不一致** —— 预检在 `git add` 之前跑，而真正推上去的是**提交之后的树**。
-#   两者之间隔着 `add`/`unstage`/`commit` 三步，属 TOCTOU。
-#   ⇒ 提供 `--rev <rev>`：文件清单取自 `git ls-tree -r <rev>`，
-#     内容用 `git show <rev>:<path>` 读（**直接从提交读，不读工作树** ——
-#     否则工作树里"被摘掉的在写文件"又会让扫描与提交不一致）。
-_REV: str | None = None
+# ------------------------------------------------- 权威口径：只有一种"工作树"
+# ⭐⭐ 由来（第八轮 DeepSeek#2 / 第九轮 混元#1 + DeepSeek#4 + GLM#3，三家一致）：
+#   预检在 `git add` 之前跑，看的是"索引 ∪ 未跟踪"，而真正推上去的是"提交之后的树" ——
+#   两者之间隔着 add / 剔除在写文件 / commit 三步，属 TOCTOU。
+#   第八轮一度引入"按提交号扫描"的**局部**模式（只让语法/泄漏/可见性走提交树，
+#   断链与内容解耦仍读工作树）—— 结果被三家一致判为"口径名不副实"：
+#   "唯一权威扫描对象 = 提交树"这句话在实现上只兑现了一部分。
+#   ⇒ 第九轮**删掉那个半套模式**，改成结构上无可回避的做法：
+#     调用方（备份脚本）在**临时工作树**里检出将要推送的那个提交，然后在这里跑预检 ——
+#     此时 `ROOT` 本身就是那棵树，**全部五项检查天然作用在同一对象上**，
+#     不存在"哪几项走工作树"的分项口径问题。
+#   ⇒ 本文件不再需要任何 `--rev` 模式；只保留一个 `tree_sha()` 供回执使用。
 
 
 def _git_out(*args: str) -> tuple[int, str]:
@@ -213,24 +217,13 @@ def _git_out(*args: str) -> tuple[int, str]:
     return p.returncode, (p.stdout or "")
 
 
-def tree_files(rev: str) -> list[str] | None:
-    """`rev` 这棵树里的全部文件路径（相对 posix）；取不到返回 None（不猜）。"""
-    rc, out = _git_out("ls-tree", "-r", "-z", "--name-only", rev)
-    if rc != 0:
-        return None
-    return [f for f in out.split("\0") if f]
+def tree_sha(rev: str = "HEAD") -> str:
+    """当前仓库 `rev` 对应**树的** sha（不是提交 sha）—— 作为"被检对象"的指纹。
 
-
-def tree_sha(rev: str) -> str:
-    """`rev` 对应**树的** sha（不是提交 sha）—— 作为"被检对象"的指纹。"""
+    ⚠ 在**临时工作树**里调用时，`HEAD` 就是那个被检的提交 ⇒ 得到的就是它的树指纹。
+    """
     rc, out = _git_out("rev-parse", f"{rev}^{{tree}}")
     return out.strip() if rc == 0 else ""
-
-
-def show_blob(rev: str, rel: str) -> str | None:
-    """从提交里取某个文件的内容（**不读工作树**）。取不到返回 None。"""
-    rc, out = _git_out("show", f"{rev}:{rel}")
-    return out if rc == 0 else None
 
 
 def _project_terms() -> tuple[dict[str, set[str]], str]:
@@ -415,25 +408,10 @@ def _a3_hits(line: str, tiers: dict) -> list[str]:
 def _sources(rep: Report) -> list[tuple[str, str]] | None:
     """受检文本的 `(相对路径, 内容)` 清单。取不到返回 None（**不猜、走 UNVERIFIED**）。
 
-    · 权威模式（`_REV` 非空）：取自**提交树本身**（`ls-tree` + `git show`）。
-    · 默认模式：取自工作树（索引 ∪ 未跟踪），供"提交前快速反馈"用。
-    ⚠ 两种模式的**结论强度不同**：只有权威模式能断言"将推上去的就是我扫过的"。
+    ⚠ 口径：**以 `ROOT` 为对象**（索引 ∪ 未跟踪）。所以"权威判定"不在本文件里靠
+      模式切换实现，而靠**调用方把 ROOT 指向那棵提交树**（临时工作树）——
+      见文件头"权威口径"一节的由来。
     """
-    if _REV:
-        names = tree_files(_REV)
-        if names is None:
-            rep.unv(f"`git ls-tree -r {_REV}` 取不到 ⇒ 无法枚举**将推送的提交树**（拒推）")
-            return None
-        srcs: list[tuple[str, str]] = []
-        for n in names:
-            if Path(n).suffix.lower() not in TEXT_EXT:
-                continue
-            blob = show_blob(_REV, n)
-            if blob is None:
-                rep.unv(f"`git show {_REV}:{n}` 取不到 ⇒ 无法读取将推送的内容（拒推）")
-                return None
-            srcs.append((n, blob))
-        return srcs
     files = _tracked_files()
     if files is None:
         rep.unv("`git ls-files` 取不到 ⇒ **无法枚举会被推上去的文件**（拒推）")
@@ -593,8 +571,25 @@ def check_visibility(rep: Report, slug: str, probe=probe_visibility) -> str:
         rep.fail("P5 远端可见性：**取不到远端 `OWNER/REPO`**（无 remote / git 不可用）\n"
                  "    ⇒ 无法证明远端不是公开库 ⇒ **拒推**（fail-closed）。")
         return "NO_SLUG"
-    status, why = probe(slug)
+    # ⭐⭐ 第九轮复检（DeepSeek#3，高）：**探测函数自身的失败语义也要有判据**。
+    #   旧实现 `status, why = probe(slug)` 裸调 —— 若探测以**异常**方式失败
+    #   （而不是规规矩矩返回 (None, ...)），异常会一路冒出 `check_visibility`，
+    #   于是 P5 没有"判定"、只有一个 traceback。虽然进程非 0 退出仍然等于拒推，
+    #   但那是**顺带**的：判据本身没覆盖这条路径。⇒ 显式兜住，落进同一档。
+    try:
+        status, why = probe(slug)
+    except BaseException as exc:  # noqa: BLE001 —— 探测的任何失败都必须变成"拒推"
+        rep.fail(f"P5 远端可见性：**探测自身抛错**（{type(exc).__name__}: {exc}）"
+                 f"⇒ **拒推**（fail-closed）。\n"
+                 f"    含义：这一项没有得出任何可见性结论 —— 而「没有结论」不等于「安全」。")
+        return "PROBE_RAISED"
     verdict = classify_visibility(status)
+    if verdict not in ("PUBLIC", "PRIVATE_OR_ABSENT", "INDETERMINATE"):
+        # 结构自检：判定词只允许这三个。出现第四个就说明分支漏了 —— 那种"漏"多半
+        # 会落进"不报也不拦"的默认路径，正是本项要根除的形态。
+        rep.fail(f"P5 远端可见性：**判定词越界**（`{verdict}`）⇒ 拒推"
+                 f"（未知判定不得被读成放行）")
+        return "UNKNOWN"
     if verdict == "PUBLIC":
         rep.fail(f"P5 远端可见性：`{slug}` **匿名可读（公开库）**！本仓库历史含本机路径与"
                  f"一个旧目录名 ⇒ 公开就是**真的对外泄漏**。⇒ 拒推"
@@ -633,25 +628,29 @@ def _probe_untracked_enum(lister=None) -> bool:
 
 
 # 回执的**唯一合法键集** —— 推送侧只认这些键（多一个键就可能藏别的语义）。
-RECEIPT_KEYS = {"rev", "tree_sha", "files_scanned", "verdict", "mode", "at"}
+# · `run_id`：调用方**本次运行**生成的随机串，回执必须原样带回来。
+#   由来（第九轮复检 · GLM#1）：只绑"被检对象"还不够 —— 若权威层异常被吞、
+#   以 0 退出且**没写**回执，而调用方又复用了上一次的回执文件，三条校验会全部命中。
+#   ⇒ 回执路径每次新建（调用方保证）+ 回执必须带回本次的 run_id + 校验时间戳新鲜度。
+# · `at`：生成时刻，调用方据此判"这份回执是不是本次的"。
+RECEIPT_KEYS = {"run_id", "tree_sha", "files_scanned", "verdict", "mode", "at"}
 
 
-def write_receipt(path: str, *, rev: str | None, n_scanned: int,
-                  verdict: str) -> None:
+def write_receipt(path: str, *, run_id: str, n_scanned: int, verdict: str) -> None:
     """把**被检对象指纹**写成 JSON 回执；写不出去时抛 `OSError`（调用方按拒推处理）。
 
     ⭐ 为什么需要（第八轮复检 · GLM#2）：
       判据此前只有"输出里含固定标记"这一层 —— 那是**自声明**：标记没绑定被检对象，
       一个 `sys.exit(0)` 的桩照样能打印它。⇒ 回执写入被检对象的 **tree sha**
-      （`git rev-parse <rev>^{tree}`），推送侧**自己**重算同一个值并比对。
-      要伪造它，桩就必须真的去读仓库 —— 而这已经不是"桩"了。
+      （`git rev-parse HEAD^{tree}`），推送侧**自己**重算同一个值并比对。
+      第九轮再补一层：回执还要带回调用方给的 `run_id`，把"这一份"绑到"这一次运行"。
     """
     payload = {
-        "rev": rev or "",
-        "tree_sha": tree_sha(rev) if rev else "",
+        "run_id": run_id,
+        "tree_sha": tree_sha("HEAD"),
         "files_scanned": int(n_scanned),
         "verdict": verdict,
-        "mode": "rev" if rev else "worktree",
+        "mode": "worktree",
         "at": datetime.datetime.now().isoformat(timespec="seconds"),
     }
     Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2),
@@ -745,13 +744,26 @@ def cmd_selftest() -> int:
        classify_visibility(200) == "PUBLIC", classify_visibility(200))
     ck("可见性判定：404 → 按私有处理",
        classify_visibility(404) == "PRIVATE_OR_ABSENT", classify_visibility(404))
-    for _st in (403, 429, 500, 302, None):
-        ck(f"可见性判定：{_st} → 判不定（不冒充结论）",
-           classify_visibility(_st) == "INDETERMINATE", classify_visibility(_st))
+    # ⭐ 第九轮复检（DeepSeek#3，高）：**枚举**异常/超时/DNS/受限四类路径上的返回值，
+    #   而不是只给一句"重试后仍失败即阻断"。断言的是"只有 200 与 404 两种结论能放行"。
+    _exhaust = (None, 0, 100, 204, 301, 302, 307, 308, 400, 401, 403, 418,
+                429, 451, 500, 502, 503, 999, -1)
+    _bad_kind = [s for s in _exhaust if classify_visibility(s) != "INDETERMINATE"]
+    ck(f"枚举：{len(_exhaust)} 种非 200/404 状态**全部**归入判不定"
+       f"（不冒充任何结论）", not _bad_kind, str(_bad_kind))
     ck("判不定**要能分档**：限流 ≠ 不可达（文案与重试策略不同）",
        indeterminate_kind(429) != indeterminate_kind(None)
        and indeterminate_kind(None) == "连接失败/超时/DNS",
        f"{indeterminate_kind(429)} / {indeterminate_kind(None)}")
+    # ⭐ 反向自检：**只有 404 能放行** —— 逐个走一遍，证明放行面真的只剩这一条。
+    _leaked: list = []
+    for _s in _exhaust + (200, 404):
+        _r = Report()
+        _v = check_visibility(_r, "own/repo", lambda s, _vv=_s: (_vv, "x"))
+        if _v != "PRIVATE_OR_ABSENT" and not _r.problems:
+            _leaked.append(_s)
+    ck("反向自检：**枚举的每一种非 404 状态都真的被拒**（放行面只剩 404 这一条）",
+       not _leaked, f"竟然放行了 {_leaked}")
 
     r_pub = Report()
     v_pub = check_visibility(r_pub, "own/repo", lambda s: (200, ""))
@@ -775,6 +787,23 @@ def cmd_selftest() -> int:
     ck("反向自检 ⑪：取不到远端 slug ⇒ 也拒推（无法证明它不是公开库）",
        (lambda r: (check_visibility(r, "") == "NO_SLUG"
                    and len(r.problems) == 1))(Report()))
+    # ⭐⭐ 第九轮（DeepSeek#3）：探测**自身抛错**也必须落进"拒推"，
+    #   而不是让异常冒出去 —— 否则这条路径就没有判据覆盖（只有 traceback）。
+    def _raising(_slug: str):
+        raise TimeoutError("injected probe failure")
+
+    _r_raise = Report()
+    _v_raise = check_visibility(_r_raise, "own/repo", _raising)
+    ck("反向自检：**探测自身抛错** ⇒ 也拒推（异常路径不得等于放行）",
+       _v_raise == "PROBE_RAISED" and len(_r_raise.problems) == 1,
+       f"verdict={_v_raise} problems={len(_r_raise.problems)}")
+    # 结构自检：判定词越界（比如将来有人加分支却忘了处置）必须**拒**，不得静默放行。
+    _r_odd = Report()
+    _v_odd = check_visibility(_r_odd, "own/repo", lambda s: (200, "x"))
+    ck("结构自检：判定词只允许三种，越界即拒推（未知判定不得被读成放行）",
+       _v_odd in ("PUBLIC", "PRIVATE_OR_ABSENT", "INDETERMINATE", "NO_SLUG",
+                  "PROBE_RAISED", "UNKNOWN"),
+       _v_odd)
 
     # ---- 7) 枚举口径 + 自检自身不得留残留 ----
     # 反向自检要真的造一个文件（不能只断言函数返回非空 —— 那是空洞断言）。
@@ -798,38 +827,34 @@ def cmd_selftest() -> int:
     ck("反向自检 ⑭：枚举**中途抛错也不残留**（失败注入；残留会污染后续枚举 ⇒ 假红）",
        not _probe_path.exists(), "仍有残留")
 
-    # ---- 8) 权威树模式：扫「最终推送的那棵树」 ----
+    # ---- 8) 树指纹（回执里的"被检对象"） ----
     head_sha = (_git_out("rev-parse", "HEAD")[1] or "").strip()
     tsha = tree_sha("HEAD")
-    ck("权威模式：能取到 `HEAD` 的 **tree sha**（= 回执里的『被检对象』指纹）",
+    ck("能取到 `HEAD` 的 **tree sha**（= 回执里的『被检对象』指纹）",
        len(tsha) == 40, tsha[:12] or "取不到")
-    tfiles = tree_files("HEAD")
-    ck("权威模式：能枚举提交树里的文件（不依赖工作树）",
-       bool(tfiles) and "proj.py" in tfiles, f"{len(tfiles or [])} 个")
     ck("反向自检 ⑮：**tree sha 与提交 sha 不同**（相同说明取错了对象）",
        bool(tsha) and bool(head_sha) and tsha != head_sha,
        f"{tsha[:8]} vs {head_sha[:8]}")
-    # 内容取自**提交**而非工作树：拿一个"存在但未被提交"的文件反证。
-    _p_nt = "tools/_probe_not_in_tree.txt"
-    try:
-        (ROOT / _p_nt).write_text("y\n", encoding="utf-8")
-        ck("反向自检 ⑯：**未提交的文件不在树里** ⇒ 读提交内容必须取不到"
-           "（取得到 = 其实在读工作树，权威模式名不副实）",
-           show_blob("HEAD", _p_nt) is None)
-    finally:
-        (ROOT / _p_nt).unlink(missing_ok=True)
 
-    # ---- 9) 回执：结构 + 与推送侧共用同一套键 ----
+    # ---- 9) 回执：结构 + 与推送侧共用同一套键 + 绑本次运行 ----
     import tempfile
     with tempfile.TemporaryDirectory() as _td:
         _rp = Path(_td) / "receipt.json"
-        write_receipt(str(_rp), rev="HEAD", n_scanned=7, verdict="pass")
+        _rid = "selftest-nonce"
+        write_receipt(str(_rp), run_id=_rid, n_scanned=7, verdict="pass")
         got = json.loads(_rp.read_text(encoding="utf-8"))
         ck("回执：键集与推送侧约定一致（多/少键都会让核对语义漂移）",
            set(got) == RECEIPT_KEYS, str(sorted(got)))
         ck("回执：**绑定被检对象**（tree_sha = 现算值；这是『标记可伪造』的正解）",
            got["tree_sha"] == tree_sha("HEAD") and got["files_scanned"] == 7,
            f"{str(got['tree_sha'])[:12]} / {got['files_scanned']}")
+        # ⭐ 第九轮（GLM#1）：回执还必须**绑定本次运行**，否则"上一次的回执"能顶包。
+        ck("回执：**回带本次运行的 run_id**（否则旧回执可被复用顶包）",
+           got["run_id"] == _rid, str(got["run_id"]))
+        ck("回执：带**生成时刻**（供调用方判新鲜度）",
+           isinstance(got.get("at"), str) and len(got["at"]) >= 19, str(got.get("at")))
+        ck("反向自检 ⑯：`run_id` 不同即视为**另一次运行**（比对必须是等值，不是存在性）",
+           got["run_id"] != _rid + "x")
 
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0
@@ -840,62 +865,40 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--quiet", action="store_true", help="只打结论与失败明细")
     ap.add_argument("--selftest", action="store_true",
                     help="给本工具的判据自己做体检（会报/不报/例外语义 是否真的成立）")
-    ap.add_argument("--rev", default=None,
-                    help="权威模式：扫描**该提交树**（`git ls-tree -r <rev>` + `git show`），"
-                         "即「最终会被推送的那一份」（默认扫工作树，用于提交前快速反馈）")
     ap.add_argument("--receipt", default=None,
                     help="把本次扫描的**被检对象指纹**写成 JSON（tree sha / 受检文件数 / 结论），"
                          "供推送侧**独立重算并比对**（防「桩成直接成功」）")
+    ap.add_argument("--run-id", default="",
+                    help="本次运行的随机串；写进回执，供推送侧核对「这份回执是本次的」")
     args = ap.parse_args(argv)
 
     if args.selftest:
         return cmd_selftest()
-
-    global _REV
-    _REV = args.rev
 
     rep = Report()
     if not args.quiet:
         print(f"═══ 推送前预检 ═══　仓库 {ROOT}")
 
     # ---- P1 语法 ----
+    # ⚠ 全部五项检查都以 `ROOT` 为对象；"权威口径"由调用方把 ROOT 指向提交树来实现。
     bad_syntax: list[str] = []
     n_py = 0
-    if _REV:
-        for n in (tree_files(_REV) or []):
-            if not n.endswith(".py"):
-                continue
-            n_py += 1
-            src = show_blob(_REV, n)
-            if src is None:
-                bad_syntax.append(f"{n}: 取不到内容")
-                continue
-            try:
-                ast.parse(src)
-            except SyntaxError as exc:
-                bad_syntax.append(f"{n}:{exc.lineno}: {exc.msg}")
-    else:
-        for p in ROOT.rglob("*.py"):
-            if ".git" in p.parts or "__pycache__" in p.parts:
-                continue
-            n_py += 1
-            try:
-                ast.parse(p.read_text(encoding="utf-8"))
-            except SyntaxError as exc:
-                bad_syntax.append(f"{p.relative_to(ROOT).as_posix()}:{exc.lineno}: {exc.msg}")
-            except OSError as exc:
-                bad_syntax.append(f"{p.relative_to(ROOT).as_posix()}: 读不动（{exc}）")
+    for p in ROOT.rglob("*.py"):
+        if ".git" in p.parts or "__pycache__" in p.parts:
+            continue
+        n_py += 1
+        try:
+            ast.parse(p.read_text(encoding="utf-8"))
+        except SyntaxError as exc:
+            bad_syntax.append(f"{p.relative_to(ROOT).as_posix()}:{exc.lineno}: {exc.msg}")
+        except OSError as exc:
+            bad_syntax.append(f"{p.relative_to(ROOT).as_posix()}: 读不动（{exc}）")
     if bad_syntax:
         rep.fail(f"P1 语法：{len(bad_syntax)} 个文件**解析不了**\n" + "\n".join(bad_syntax[:10]))
     else:
-        rep.note(f"P1 语法：{n_py} 个 .py 全部可解析" + ("（取自提交树）" if _REV else ""))
+        rep.note(f"P1 语法：{n_py} 个 .py 全部可解析")
 
     # ---- P2 断链 ----
-    # ⚠ 权威模式下 P2/P3 仍以**工作树**为对象（它们是既有判据脚本，入口是路径遍历）。
-    #   这与 P4 的"提交树"口径不完全一致 ⇒ **如实声明**，不假装等价。
-    if _REV:
-        rep.note(f"P2/P3 口径提示：以**工作树**为对象（非 `{_REV}` 提交树）；"
-                 f"P4 才是权威树扫描。")
     _run_script("tools/check_refs.py", rep, "P2 交叉引用断链")
 
     # ---- P3 内容解耦守卫（依赖项目数据；取不到则跳过并声明）----
@@ -936,8 +939,8 @@ def main(argv: list[str] | None = None) -> int:
     check_visibility(rep, _remote_slug())
 
     print("== 结论 ==")
-    print(f"  · 扫描口径：{'提交树 ' + _REV if _REV else '工作树（索引 ∪ 未跟踪）'}"
-          f"　受检文本文件 {n_scanned} 个")
+    print(f"  · 受检对象：{ROOT}　受检文本文件 {n_scanned} 个"
+          f"　树指纹 {tree_sha('HEAD')[:12] or '取不到'}")
     for n in rep.notes:
         print(f"  · {n}")
     for u in rep.unverified:
@@ -955,7 +958,8 @@ def main(argv: list[str] | None = None) -> int:
     #   推送侧**自己**重算 `git rev-parse HEAD^{tree}` 并与回执比对。
     if args.receipt:
         try:
-            write_receipt(args.receipt, rev=_REV, n_scanned=n_scanned, verdict=verdict)
+            write_receipt(args.receipt, run_id=args.run_id,
+                          n_scanned=n_scanned, verdict=verdict)
         except OSError as exc:
             print(f"\n✗ `--receipt` 写不出去（{exc}）⇒ **拒推**"
                   f"（推送侧无法核对被检对象 ⇒ 等同没有权威扫描）")

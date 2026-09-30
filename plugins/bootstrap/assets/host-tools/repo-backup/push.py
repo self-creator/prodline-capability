@@ -42,8 +42,11 @@
 """
 
 import argparse
+import atexit
 import json
 import os
+import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -433,18 +436,38 @@ def _bare_count(repo: Path) -> int:
 
 # 回执的**唯一合法键集**（与 `tools/preflight.py` 的 `RECEIPT_KEYS` 同值）。
 # ⚠ 这是"跨进程的契约值"：两边都得改才行 —— 故它在自检里有对应断言。
-PREFLIGHT_RECEIPT_KEYS = frozenset({"rev", "tree_sha", "files_scanned",
+PREFLIGHT_RECEIPT_KEYS = frozenset({"run_id", "tree_sha", "files_scanned",
                                     "verdict", "mode", "at"})
+# 回执的**最大可接受年龄**（秒）。由来（第九轮复检 · GLM#1）：只绑"被检对象"不够 ——
+# 若权威层异常被吞、以 0 退出且没写回执，而调用方又复用了**上一次**的回执文件，
+# 三条校验会全部命中。⇒ 每次运行用新路径 + 回执必须回带本次的 `run_id` + 校验时间戳。
+# 900s 远大于一次预检的耗时，同时把"拿旧回执顶包"挡在门外。
+RECEIPT_MAX_AGE = 900.0
+# 允许的时钟前偏（回执时间戳比现在还"晚"一点点不算异常，多了就按伪造处理）
+RECEIPT_FUTURE_SKEW = 60.0
+
+# 运行锁：**并发推送 + 回滚 = 工作树状态打架**（第九轮复检 · 混元#2）。
+# 无人值守任务与人工手动跑可能重叠，而权威复核失败时会 `git reset` ——
+# 两个进程同时改 HEAD/索引，后果是"两边的判断都基于一个已经变了的仓库"。
+# ⚠ 锁是**基于文件年龄**的（不用 PID 存活判断：Windows 上 `os.kill(pid,0)` 语义不可靠）。
+#   崩溃留下的锁超过 LOCK_MAX_AGE 会被**带警告接管**，否则一次崩溃会让备份停到人工发现。
+LOCK = HERE / "push.lock"
+LOCK_MAX_AGE = 3600.0
 
 
 def _rm(path: str) -> None:
-    """尽力删掉临时回执（删不掉不影响主流程，但**要清**：留在盘上就是残留）。"""
+    """尽力删掉临时文件（删不掉不影响主流程，但**要清**：留在盘上就是残留）。"""
     if not path:
         return
     try:
         Path(path).unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def _rmtree(path) -> None:
+    if path:
+        shutil.rmtree(str(path), ignore_errors=True)
 
 
 def _read_receipt(path: str) -> dict:
@@ -458,6 +481,48 @@ def _read_receipt(path: str) -> dict:
     return data
 
 
+def receipt_age_seconds(receipt: dict) -> float | None:
+    """回执的年龄（秒）；时间戳缺失/解析不了/离谱地指向未来 → None（**不猜**）。"""
+    raw = receipt.get("at")
+    if not isinstance(raw, str):
+        return None
+    try:
+        t = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    age = (datetime.now() - t).total_seconds()
+    if age < -RECEIPT_FUTURE_SKEW:      # 明显指向未来 ⇒ 不是正常产生的回执
+        return None
+    return age
+
+
+# --------------------------------------------------------------- 运行锁
+def acquire_lock() -> tuple[bool, str]:
+    """取运行锁。返回 `(拿到?, 说明)`。**拿不到即本次不推送**（fail-closed）。"""
+    try:
+        age = time.time() - LOCK.stat().st_mtime
+    except OSError:
+        age = None
+    if age is not None:
+        if age < LOCK_MAX_AGE:
+            return False, (f"已有一次备份在跑（`{LOCK.name}`：{age:.0f}s 前创建）——"
+                           f"并发推送会与「拒绝后回滚」打架")
+        log(f"⚠ 发现**过期的**运行锁（{age / 3600:.1f} 小时前）—— 按崩溃残留接管，"
+            f"并在下面登记这次接管")
+    try:
+        LOCK.write_text(json.dumps(
+            {"pid": os.getpid(), "at": datetime.now().isoformat(timespec="seconds")},
+            ensure_ascii=False), encoding="utf-8")
+    except OSError as exc:
+        return False, f"运行锁写不出去（{exc}）"
+    atexit.register(release_lock)       # 正常/异常退出都释放；被 kill 时留给过期接管
+    return True, ""
+
+
+def release_lock() -> None:
+    _rm(str(LOCK))
+
+
 def tree_sha(rev: str) -> str:
     """**本进程自己**算的 tree sha —— 不经过预检脚本，故**无法被它伪造**。
 
@@ -467,13 +532,54 @@ def tree_sha(rev: str) -> str:
     return (p.stdout or "").strip() if p.returncode == 0 else ""
 
 
-def run_preflight(rev: str | None = None) -> tuple[int, str, dict]:
+def make_worktree(rev: str) -> tuple[Path | None, str]:
+    """把 `rev` 检出到**临时工作树**，返回 `(路径, 错误说明)`。
+
+    ⭐⭐ 由来（第九轮复检 · 混元#1 + DeepSeek#4 + GLM#3，**三家一致**）：
+      第八轮曾让预检"按提交号扫"，但只做到**局部** —— 语法/内容泄漏/可见性走提交树，
+      断链与内容解耦仍读工作树。三家一致判为"口径名不副实"：
+      "唯一权威扫描对象 = 提交树"这句话在实现上只兑现了一部分。
+      ⇒ 第九轮不再靠"在预检里切换模式"实现权威口径，而是**换掉它的 ROOT**：
+        把提交检出到临时工作树，在**那里**跑完整预检 ⇒
+        **五项检查天然作用在同一棵树上**，不存在分项口径问题。
+    """
+    git("worktree", "prune")                 # 清掉历史遗留的登记（崩溃残留）
+    d = Path(tempfile.mkdtemp(prefix="prodline_tree_"))
+    d.rmdir()                                # git worktree add 要求目标不存在
+    p = git("worktree", "add", "--detach", "--quiet", str(d), rev)
+    if p.returncode != 0:
+        _rmtree(d)
+        return None, (p.stderr or p.stdout or "").strip()[:300]
+    # ⚠ **必须**把使用方配置带进去：`project.txt` / `host.toml` 被 .gitignore 覆盖
+    #   （既不会被扫，也不会进 git）。缺了它们，`proj.py` 解析不到项目 ⇒
+    #   P3 与 P4-A 会**静默跳过** —— 那正是"看起来跑了、其实没跑"的形态。
+    for name in ("project.txt", "host.toml"):
+        src = REPO / name
+        if src.exists():
+            try:
+                shutil.copy2(src, d / name)
+            except OSError as exc:
+                log(f"⚠ 使用方配置 {name} 没拷进临时工作树（{exc}）——"
+                    f" 内容泄漏扫描的项目侧指纹可能取不到")
+    return d, ""
+
+
+def drop_worktree(d: Path | None) -> None:
+    if d is None:
+        return
+    git("worktree", "remove", "--force", str(d))
+    git("worktree", "prune")
+    _rmtree(d)
+
+
+def run_preflight(authoritative: bool = False,
+                  workdir: Path | None = None) -> tuple[int, str, dict]:
     """跑**推送前预检**（`tools/preflight.py`）。返回 `(rc, 输出尾部, 回执)`。
 
-    · `rev=None`：**提交前**快速反馈（扫工作树：索引 ∪ 未跟踪）。
-    · `rev="HEAD"`：**权威模式** —— 扫「最终会被推送的那个提交树」，
-      并要求一份**绑定被检对象**的回执（tree sha / 受检文件数），
-      由**本进程独立重算 tree sha 后比对**。
+    · `authoritative=False`：**提交前**快速反馈（在仓库自己的工作树上跑）。
+    · `authoritative=True`：**权威判定** —— 在调用方给的**临时工作树**（`workdir`）里跑，
+      并要求一份**绑定被检对象**的回执（tree sha / 受检文件数 / 本次 run_id / 生成时刻），
+      由**本进程独立重算 tree sha 后比对**、并判新鲜度。
 
     ⭐ 2026-10-01 第六轮复检（混元#2 / GLM#2）：此前的"内容泄漏检测"其实只是
       **仓库自检**，**根本不在推送路径上** —— 两家把它当成了出站检测（属事实误读），
@@ -493,19 +599,25 @@ def run_preflight(rev: str | None = None) -> tuple[int, str, dict]:
       而失败一定**可见**：横幅 + `push_state.json` + `last_success` 不刷新
       （⇒ `--health` 会报断供），所以它不会变成"悄悄每晚都失败"。
     """
-    p = REPO / "tools" / "preflight.py"
+    wd = Path(workdir) if workdir else REPO
+    p = wd / "tools" / "preflight.py"
     if not p.exists():
         return 7, (f"缺 `tools/preflight.py` ⇒ 推送前预检**无法执行**（拒推）。"
                    f"它是能力仓库的必备件（含内容泄漏检测）；"
                    f"缺失说明这份副本不完整。"), {}
     cmd = [sys.executable, str(p)]
     receipt_path = ""
-    if rev:
+    run_id = ""
+    if authoritative:
+        run_id = secrets.token_hex(8)
         fd, receipt_path = tempfile.mkstemp(prefix="pf_receipt_", suffix=".json")
         os.close(fd)
-        cmd += ["--rev", rev, "--receipt", receipt_path]
+        # ⚠ 立刻删掉这个**空文件**：让"预检没写回执"表现为"文件不存在"，
+        #   而不是"读到一个空文件"（两种都要拒推，但前者的解释更干净）。
+        os.unlink(receipt_path)
+        cmd += ["--receipt", receipt_path, "--run-id", run_id]
     try:
-        r = subprocess.run(tuple(cmd), cwd=str(REPO), capture_output=True, text=True,
+        r = subprocess.run(tuple(cmd), cwd=str(wd), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=900)
     except (OSError, subprocess.SubprocessError) as exc:
         _rm(receipt_path)
@@ -525,18 +637,29 @@ def run_preflight(rev: str | None = None) -> tuple[int, str, dict]:
         return 7, (f"预检**跑完了但输出里没有判据标记**（`{PREFLIGHT_MARK}`）⇒ 拒推。\n"
                    f"含义：这个脚本可能被替换成了「直接成功返回」的桩，或中途被跳过 ——\n"
                    f"两种情况都等于**检查没有发生**。\n{tail}"), {}
-    if not rev:
+    if not authoritative:
         return 0, tail, {}
     receipt = _read_receipt(receipt_path)
     _rm(receipt_path)
     if not receipt:
-        return 7, (f"权威模式**没拿到可核对的回执** ⇒ 拒推。\n"
-                   f"含义：预检虽返回 0，却没有交出「我扫的是哪一棵树」的凭据 ——\n"
-                   f"这正是**自声明**（桩能返回 0，也能打印标记）。"), {}
+        return 7, ("权威复核**没拿到可核对的回执** ⇒ 拒推。\n"
+                   "含义：预检虽返回 0，却没有交出「我扫的是哪一棵树」的凭据 ——\n"
+                   "这正是**自声明**（桩能返回 0，也能打印标记）。"), {}
+    # ⭐ 回执必须**回带本次运行**的 run_id（第九轮 GLM#1）：只绑"被检对象"不够 ——
+    #    若上一次的回执被复用，而树又没变，对象指纹是能对上的。
+    if receipt.get("run_id") != run_id:
+        return 7, (f"回执**不是本次运行的** ⇒ 拒推。\n"
+                   f"  本次 run_id `{run_id}`，回执带回 `{receipt.get('run_id')}`。\n"
+                   f"含义：这份回执属于**另一次**运行（或被伪造），不能用来为本次背书。"), {}
+    age = receipt_age_seconds(receipt)
+    if age is None or age > RECEIPT_MAX_AGE:
+        return 7, (f"回执**不够新**（{'时间戳不可解析' if age is None else f'{age:.0f}s'}，"
+                   f"上限 {RECEIPT_MAX_AGE:.0f}s）⇒ 拒推。\n"
+                   f"含义：拿一份旧回执为本次背书，与「没检查」等价。"), {}
     # ⭐⭐ **独立重算**：tree sha 由本进程自己取，回执里的值只用来**比对**，不做依据。
-    want = tree_sha(rev)
+    want = tree_sha("HEAD")
     if not want:
-        return 7, f"取不到 `{rev}` 的 tree sha ⇒ 无法核对被检对象 ⇒ 拒推", {}
+        return 7, "取不到 `HEAD` 的 tree sha ⇒ 无法核对被检对象 ⇒ 拒推", {}
     if receipt.get("tree_sha") != want:
         return 7, (f"权威复核**被检对象对不上** ⇒ 拒推。\n"
                    f"  回执称扫的是 tree `{str(receipt.get('tree_sha'))[:12]}`，\n"
@@ -547,6 +670,33 @@ def run_preflight(rev: str | None = None) -> tuple[int, str, dict]:
     if receipt.get("verdict") != "pass":
         return 7, f"回执结论 `{receipt.get('verdict')}` ≠ pass ⇒ 拒推", {}
     return 0, tail, receipt
+
+
+def rollback_commit(target: str) -> tuple[bool, str]:
+    """把 HEAD 退回 `target`，**保留工作树内容**。返回 `(成功?, 说明)`。
+
+    ⭐ 由来（第八轮 3.1 / 第九轮 DeepSeek#5 + GLM#2）：
+      权威复核跑在**提交之后**（它要扫"将要推的那一份"，这是定义决定的）。
+      于是"拒绝"发生时那段内容**已经进了本地历史** —— 只拦不推的话，
+      下一次推送会把它一起带上去，闸门退化成"只拖了一晚"。
+    ⚠ 语义**明确**为 `--mixed`：只动 HEAD 与索引，**工作树文件一个不丢**。
+      不用 `HEAD~1`：明确给目标 sha，避免"父提交不是我以为的那个"。
+    ⚠ 返回值必须**可核对**：`reset` 返回 0 不等于真的退回去了，故再读一次 HEAD 比对。
+    """
+    if not target:
+        return False, "没有可回退的目标 sha"
+    # ⭐ 空操作守卫（第十轮自检抓出的真缺陷）：目标是**当前 HEAD** 时，
+    #   `git reset` 会成功返回 0，但**什么都没退** —— 报"已回滚"就是伪成功，
+    #   而后果是那段没过闸的内容**留在本地历史**、下次照推。⇒ 直接判失败。
+    if local_head() == target:
+        return False, "回退目标就是当前 HEAD（空操作）—— 拒绝报成已回滚"
+    p = git("reset", "--mixed", target)
+    if p.returncode != 0:
+        return False, (p.stderr or p.stdout or "").strip()[:200] or f"rc={p.returncode}"
+    now = local_head()
+    if now != target:
+        return False, f"`reset` 返回 0 但 HEAD 仍是 {now[:8] or '?'}（未生效）"
+    return True, f"HEAD → {target[:8]}"
 
 
 def staged_files() -> list[str]:
@@ -806,9 +956,11 @@ def _selftest_guard(ck) -> None:
     """
     import tempfile
     global REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE, ALLOW_LOCAL_REMOTE
-    global log, rotate_log, ensure_remote
+    global log, rotate_log, ensure_remote, LOCK, acquire_lock, release_lock
     real = (REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE, ALLOW_LOCAL_REMOTE)
     real_log, real_rotate, real_ensure = log, rotate_log, ensure_remote
+    real_lock = LOCK
+    _real_acquire, _real_release = acquire_lock, release_lock
     d = tempfile.TemporaryDirectory()
     try:
         root = Path(d.name)
@@ -834,30 +986,51 @@ def _selftest_guard(ck) -> None:
         #   _STUB_FAIL          rc=1 → 必须被拒
         # ⚠ `_STUB_OK` 之所以要"真的算 tree sha"，正是本轮结论的体现：
         #   一个**不看仓库**的桩不该能通过权威复核 —— 能通过就说明判据仍是自声明。
-        _STUB_OK = (
-            "import json,subprocess,sys\n"
+        # ⚠ 这段是**桩**：它写死的是"真预检会做什么"，故必须与真身**同形** ——
+        #   键集、参数名、语义都要对得上，否则"桩过得去"就说明判据没在看真东西。
+        _STUB_HEAD = (
+            "import json,subprocess,sys,datetime\n"
             "a=sys.argv[1:]\n"
-            "rev=a[a.index('--rev')+1] if '--rev' in a else ''\n"
             "rp=a[a.index('--receipt')+1] if '--receipt' in a else ''\n"
-            "if rev and rp:\n"
-            "    ts=subprocess.run(('git','rev-parse',rev+'^{tree}'),capture_output=True,"
+            "rid=a[a.index('--run-id')+1] if '--run-id' in a else ''\n"
+            "ts=subprocess.run(('git','rev-parse','HEAD^{tree}'),capture_output=True,"
             "text=True).stdout.strip()\n"
-            "    names=[x for x in subprocess.run(('git','ls-tree','-r','-z','--name-only',rev),"
-            "capture_output=True,text=True).stdout.split('\\0') if x]\n"
-            "    json.dump({'rev':rev,'tree_sha':ts,'files_scanned':len(names),"
-            "'verdict':'pass','mode':'rev','at':'selftest'},"
+            "n=len([x for x in subprocess.run(('git','ls-tree','-r','-z','--name-only','HEAD'),"
+            "capture_output=True,text=True).stdout.split('\\0') if x])\n")
+        _STUB_OK = (
+            _STUB_HEAD
+            + "if rp:\n"
+            "    json.dump({'run_id':rid,'tree_sha':ts,'files_scanned':n,'verdict':'pass',"
+            "'mode':'worktree','at':datetime.datetime.now().isoformat(timespec='seconds')},"
             "open(rp,'w',encoding='utf-8'))\n"
             f"print({PREFLIGHT_MARK!r})\n"
             "sys.exit(0)\n")
         _STUB_BARE_OK = "import sys\nsys.exit(0)\n"
         _STUB_MARK_NO_RCPT = f"import sys\nprint({PREFLIGHT_MARK!r})\nsys.exit(0)\n"
         _STUB_MARK_BAD_TREE = (
-            "import json,sys\n"
-            "a=sys.argv[1:]\n"
-            "rp=a[a.index('--receipt')+1] if '--receipt' in a else ''\n"
-            "if rp:\n"
-            "    json.dump({'rev':'HEAD','tree_sha':'0'*40,'files_scanned':9,"
-            "'verdict':'pass','mode':'rev','at':'selftest'},"
+            _STUB_HEAD
+            + "if rp:\n"
+            "    json.dump({'run_id':rid,'tree_sha':'0'*40,'files_scanned':n,'verdict':'pass',"
+            "'mode':'worktree','at':datetime.datetime.now().isoformat(timespec='seconds')},"
+            "open(rp,'w',encoding='utf-8'))\n"
+            f"print({PREFLIGHT_MARK!r})\n"
+            "sys.exit(0)\n")
+        # 第九轮（GLM#1）：对象指纹**全对**，但回执是**很久以前**那份 —— 必须被拒。
+        _STUB_MARK_STALE = (
+            _STUB_HEAD
+            + "if rp:\n"
+            "    json.dump({'run_id':rid,'tree_sha':ts,'files_scanned':n,'verdict':'pass',"
+            "'mode':'worktree','at':'2001-01-01T00:00:00'},"
+            "open(rp,'w',encoding='utf-8'))\n"
+            f"print({PREFLIGHT_MARK!r})\n"
+            "sys.exit(0)\n")
+        # 第九轮（GLM#1）：回执**新鲜**、对象也对，但 run_id 不是本次的 —— 必须被拒。
+        _STUB_MARK_OLD_RUN = (
+            _STUB_HEAD
+            + "if rp:\n"
+            "    json.dump({'run_id':'someone-elses-run','tree_sha':ts,'files_scanned':n,"
+            "'verdict':'pass','mode':'worktree',"
+            "'at':datetime.datetime.now().isoformat(timespec='seconds')},"
             "open(rp,'w',encoding='utf-8'))\n"
             f"print({PREFLIGHT_MARK!r})\n"
             "sys.exit(0)\n")
@@ -867,6 +1040,14 @@ def _selftest_guard(ck) -> None:
         log = lambda *_a, **_k: None
         rotate_log = lambda: None
         ensure_remote = lambda: None
+        # 运行锁指向**临时**文件：否则演练会在真实位置留下锁，把真实的每晚备份挡在门外
+        # （自检自己制造停摆 —— 这条与"静音副作用"同理，是本自检能安全存在的前提）。
+        LOCK = root / "push.lock"
+        # ⚠ 批量跑 main() 时若**持锁不放**，第二次调用会被自己挡下（rc=9），
+        #   于是后面所有用例一起失真。故主流程用例里换成"不持锁"，
+        #   而**锁本身的逻辑另有一段专项断言**（见 ⑮，用真函数 + 临时锁文件）。
+        acquire_lock = lambda: (True, "")            # noqa: E731 —— 演练专用
+        release_lock = lambda: None                  # noqa: E731
         subprocess.run(("git", "checkout", "-q", "-b", "main"), cwd=str(work),
                        capture_output=True)
         subprocess.run(("git", "config", "user.email", "selftest@local"), cwd=str(work),
@@ -1044,7 +1225,28 @@ def _selftest_guard(ck) -> None:
         #       光看源码里调用了 preflight 不算数（那正是本项目反复栽的"声称 vs 实际"）。
         REPO = work
         pfp = work / "tools" / "preflight.py"
-        pfp.write_text(_STUB_FAIL, encoding="utf-8")
+
+        # ⭐⭐ 前提自检（第十轮 · 本轮抓出的**假绿**根因）：
+        #   权威复核读的是**提交树**里的 `tools/preflight.py`。而主流程开头会把
+        #   mtime 在 `INFLIGHT_SEC` 内的文件当成「疑似正在写入」**取消暂存** ——
+        #   于是"我刚写进去的桩"根本没进提交，临时工作树里读到的仍是**上一次**提交的旧桩。
+        #   后果：`_STUB_OK`（会写回执的那个）留在树里，四条"必须拒推"的用例全部
+        #   返回 0，看上去像"判据失效"，实际是**测试没测到它以为测的东西**。
+        #   ⇒ 先把这条机制**显式断言**出来，再让后面的桩一律走 `put_stub()`。
+        _fresh = work / "tools" / "_fresh_probe.py"
+        _fresh.write_text("probe\n", encoding="utf-8")
+        _fresh_is_inflight = (time.time() - _fresh.stat().st_mtime) < INFLIGHT_SEC
+        _fresh.unlink()
+        ck("前提自检：**刚写的文件确实会被『疑似正在写入』取消暂存**"
+           "（⇒ 往提交里塞桩必须先拨老 mtime，否则测的是旧桩 = 假绿）",
+           _fresh_is_inflight)
+
+        def put_stub(content: str) -> None:
+            """写入预检桩并**拨老 mtime** —— 否则它进不了提交（见上一条前提自检）。"""
+            pfp.write_text(content, encoding="utf-8")
+            os.utime(pfp, (old, old))
+
+        put_stub(_STUB_FAIL)
         mm = work / "later.md"
         mm.write_text("v3\n", encoding="utf-8")
         os.utime(mm, (old, old))
@@ -1076,7 +1278,7 @@ def _selftest_guard(ck) -> None:
         #     ⭐ 第七轮复检（DeepSeek#2，高）要的正是这条：只声称"预检缺失即拒推"
         #       是不够的 —— 一个被替换成 `sys.exit(0)` 的桩**不缺**，且"成功"，
         #       于是"检查没发生"被读成"检查通过"。标记把这种情况变成当场失败。
-        pfp.write_text(_STUB_BARE_OK, encoding="utf-8")
+        put_stub(_STUB_BARE_OK)
         mm2 = work / "later2.md"
         mm2.write_text("v4\n", encoding="utf-8")
         os.utime(mm2, (old, old))
@@ -1092,7 +1294,15 @@ def _selftest_guard(ck) -> None:
         # ---- ⑩ 权威复核：**有标记但交不出可核对回执** ⇒ 仍须拒推 ----
         #     ⭐⭐ 第八轮复检（GLM#2，中）要的正是这条：仅凭"输出里有标记"仍是
         #        **自声明** —— 标记没绑定被检对象，一个 `sys.exit(0)` 的桩照样能打印它。
-        pfp.write_text(_STUB_MARK_NO_RCPT, encoding="utf-8")
+        put_stub(_STUB_MARK_NO_RCPT)
+        # ⭐ 前提断言（必须在 `main()` **之前**判）：桩要真的进得了提交，得同时满足
+        #   ① 内容就是它 ② mtime 已拨老（否则被「疑似在写」取消暂存）。
+        #   上一版正是这两条都没验，才让四条「必须拒推」的用例集体假绿。
+        #   ⚠ 不能事后拿 `HEAD:tools/preflight.py` 验：被拒时 `main()` 已把提交回滚了。
+        ck("前提自检：待测桩已就位且 mtime 已拨老 ⇒ 它真的会进本次提交"
+           "（上一版因缺这条，权威用例在测**旧桩** = 假绿）",
+           pfp.read_text(encoding="utf-8") == _STUB_MARK_NO_RCPT
+           and time.time() - pfp.stat().st_mtime >= INFLIGHT_SEC)
         mm3 = work / "later3.md"
         mm3.write_text("v5\n", encoding="utf-8")
         os.utime(mm3, (old, old))
@@ -1117,7 +1327,7 @@ def _selftest_guard(ck) -> None:
            "自声明" in str(_st5.get("last_error") or ""), str(_st5.get("last_error"))[:90])
 
         # ---- ⑪ 权威复核：回执里的 tree sha 是**编的** ⇒ 独立重算当场揭穿 ----
-        pfp.write_text(_STUB_MARK_BAD_TREE, encoding="utf-8")
+        put_stub(_STUB_MARK_BAD_TREE)
         mm4 = work / "later4.md"
         mm4.write_text("v6\n", encoding="utf-8")
         os.utime(mm4, (old, old))
@@ -1136,19 +1346,91 @@ def _selftest_guard(ck) -> None:
            "将要推送的那棵树" in str(_st6.get("last_error") or ""),
            str(_st6.get("last_error"))[:90])
 
-        # ---- ⑫ 反向自检：把**诚实的**桩放回去 → 两阶段都放行 ----
+        # ---- ⑫ 回执**不新鲜** ⇒ 拒推（第九轮 · GLM#1）----
+        #     对象指纹全对，只是那份回执是"很久以前"的 —— 拿它给本次背书 = 没检查。
+        put_stub(_STUB_MARK_STALE)
+        mm5 = work / "later5.md"
+        mm5.write_text("v7\n", encoding="utf-8")
+        os.utime(mm5, (old, old))
+        head_b7 = local_head()
+        rc_st = main()
+        ck("权威复核：回执**超出新鲜度上限**（对象对得上也不行）⇒ **拒推 rc=7**",
+           rc_st == 7, f"rc={rc_st}")
+        ck("反向自检：过期回执被拒时本地也已回滚", local_head() == head_b7,
+           f"本地 {local_head()[:8]} vs {head_b7[:8]}")
+
+        # ---- ⑬ 回执的 run_id **不是本次的** ⇒ 拒推（第九轮 · GLM#1）----
+        put_stub(_STUB_MARK_OLD_RUN)
+        mm6 = work / "later6.md"
+        mm6.write_text("v8\n", encoding="utf-8")
+        os.utime(mm6, (old, old))
+        head_b8 = local_head()
+        rc_or = main()
+        ck("权威复核：回执**绑的是另一次运行**（run_id 不等）⇒ **拒推 rc=7**"
+           "（否则上一次的回执能顶包）", rc_or == 7, f"rc={rc_or}")
+        ck("反向自检：run_id 不符被拒时本地也已回滚", local_head() == head_b8,
+           f"本地 {local_head()[:8]} vs {head_b8[:8]}")
+
+        # ---- ⑭ 反向自检：把**诚实的**桩放回去 → 两阶段都放行 ----
         #     （证明上面那些不是「什么都拒」的恒真守卫）
-        pfp.write_text(_STUB_OK, encoding="utf-8")
+        put_stub(_STUB_OK)
         rc_ok2, _o2, _rc2 = run_preflight()
         ck("反向自检：带标记的桩放回去 → 提交前预检放行（证明拒推不是恒真）",
            rc_ok2 == 0, f"rc={rc_ok2}")
-        rc_ok3, _o3, rcp3 = run_preflight(rev="HEAD")
-        ck("反向自检：**诚实的**桩（真算 tree sha 并交回执）→ 权威复核放行",
-           rc_ok3 == 0 and rcp3.get("tree_sha") == tree_sha("HEAD"),
-           f"rc={rc_ok3} tree={str(rcp3.get('tree_sha'))[:12]}")
+        _wt, _wt_err = make_worktree("HEAD")
+        ck("能建出**临时工作树**（权威复核的对象 = 提交树；建不出来就该拒推）",
+           _wt is not None, _wt_err)
+        if _wt is not None:
+            try:
+                rc_ok3, _o3, rcp3 = run_preflight(authoritative=True, workdir=_wt)
+            finally:
+                drop_worktree(_wt)
+            ck("反向自检：**诚实的**桩（真算 tree sha 并交回执）→ 权威复核放行",
+               rc_ok3 == 0 and rcp3.get("tree_sha") == tree_sha("HEAD"),
+               f"rc={rc_ok3} tree={str(rcp3.get('tree_sha'))[:12]}")
+            ck("反向自检：临时工作树用完即清（不留 git worktree 登记，否则会累积）",
+               not _wt.exists(), str(_wt))
+        ck("反向自检：`git worktree list` 里只剩主工作树（没有演练残留）",
+           len([x for x in git("worktree", "list").stdout.splitlines() if x.strip()]) == 1,
+           git("worktree", "list").stdout.strip())
+
+        # ---- ⑮ 运行锁：串行化（第九轮 · 混元#2）----
+        LOCK = root / "locktest.lock"
+        _ok1, _w1 = _real_acquire()
+        ck("运行锁：首次取锁成功并落盘（并发推送会与「拒绝后回滚」打架）",
+           _ok1 and LOCK.exists(), str(_w1))
+        _ok2, _w2 = _real_acquire()
+        ck("反向自检：**已持有**时再取 ⇒ 拒绝（不并列跑）", not _ok2, str(_w2))
+        _real_release()
+        ck("反向自检：释放后锁文件消失（不会把下一次备份挡在门外）", not LOCK.exists())
+        # ⚠ 过期锁必须能被**带警告接管**：否则一次崩溃会让备份停到「人工发现」为止。
+        LOCK.write_text("{}", encoding="utf-8")
+        _old_t = time.time() - (LOCK_MAX_AGE + 60)
+        os.utime(LOCK, (_old_t, _old_t))
+        _ok3, _w3 = _real_acquire()
+        ck("反向自检：**过期**锁被接管（否则一次崩溃 = 备份长期停摆）", _ok3, str(_w3))
+        _real_release()
+
+        # ---- ⑯ 回滚语义：**返回值必须可核对**（第九轮 · DeepSeek#5 / GLM#2）----
+        _head_now = local_head()
+        _rb_ok, _rb_why = rollback_commit("0000000000000000000000000000000000000000")
+        ck("回滚：目标 sha **不存在** ⇒ 明确返回失败（不许把失败报成成功）",
+           not _rb_ok and bool(_rb_why), f"{_rb_ok} / {_rb_why}")
+        ck("反向自检：回滚失败后 HEAD **没有被改坏**", local_head() == _head_now,
+           f"{local_head()[:8]} vs {_head_now[:8]}")
+        # ⭐ 第十轮抓出的真缺陷：回滚目标若是**当前 HEAD**，`git reset` 返回 0 却
+        #   什么都没退 —— 报"已回滚"就是伪成功（内容留在本地历史，下次照推）。
+        _rb2_ok, _rb2_why = rollback_commit(_head_now)
+        ck("反向自检：回滚目标 = 当前 HEAD（空操作）⇒ **必须判失败**"
+           "（否则「已回滚」是伪成功：内容没退、下次照样推上去）",
+           not _rb2_ok and "空操作" in _rb2_why, f"{_rb2_ok} / {_rb2_why}")
+        ck("反向自检：空操作被拒后 HEAD 仍未变（拒绝是干净的）",
+           local_head() == _head_now, local_head()[:8])
     finally:
         REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE, ALLOW_LOCAL_REMOTE = real
         log, rotate_log, ensure_remote = real_log, real_rotate, real_ensure
+        LOCK = real_lock
+        acquire_lock, release_lock = _real_acquire, _real_release
         d.cleanup()
 
 
@@ -1348,6 +1630,20 @@ def main() -> int:
     log("· 推送前预检通过（语法/断链/内容解耦/内容泄漏 全绿）")
     write_state(preflight="pass")
 
+    # ---- 0.9) 运行锁：**串行化**（第九轮复检 · 混元#2）----
+    # ⚠ 为什么必须：权威复核失败时会 `git reset` —— 若两个进程同时在跑
+    #   （计划任务 + 人工手动），两边都在改 HEAD/索引，判断就都基于一个已经变了的仓库。
+    #   取不到锁即**不推送**（fail-closed）；崩溃残留的锁超过 1 小时会被带警告接管。
+    _got, _why = acquire_lock()
+    if not _got:
+        log("!" * 62)
+        log(f"✗ 未取到运行锁：{_why}")
+        log("  ⇒ **本次不推送**（并发推送会与「拒绝后回滚」打架）")
+        log("!" * 62)
+        write_state(last_error=f"未取到运行锁：{_why}")
+        return 9
+    log("· 已取到运行锁（本次备份独占）")
+
     # ---- 1) 暂存全部改动 ----
     git("add", "-A", check=True)
     files = staged_files()
@@ -1435,6 +1731,10 @@ def main() -> int:
         return 0
 
     # ---- 3) 提交（仅当有新的暂存内容）----
+    # ⚠⚠ 必须在**提交之前**记下 HEAD：3.5 的回滚目标是它（见那里）。
+    #   曾经取的是"提交之后"的 HEAD，于是 `reset` 把自己退回自己 = **空操作却报成功**
+    #   ——被自检抓出来（第十轮）。这正是本项目最忌讳的「伪成功」。
+    head_pre_commit = local_head()
     if files:
         msg = f"chore(自动备份): {datetime.now():%Y-%m-%d %H:%M} · {len(files)} 个文件"
         c = git("commit", "-q", "-m", msg)
@@ -1456,17 +1756,33 @@ def main() -> int:
     #      闸门会变成"只拖一晚"。回滚用 `--mixed`：**工作树内容不动**（不丢东西），
     #      只是把这次提交退回暂存/未暂存状态。
     committed_now = bool(files)
-    head_before = local_head()
-    if not head_before:
+    # ⚠ `head_scanned` = **提交之后**的 HEAD = 将要被推送的那棵树（TOCTOU 比对的基准）。
+    #   回滚目标**不是**它，而是 `head_pre_commit`（提交之前）—— 两者必须分开，
+    #   混用就会造出"reset 到自己、却报已回滚"的伪成功。
+    head_scanned = local_head()
+    if not head_scanned:
         log("✗ 取不到本地 HEAD ⇒ 无法确定「将要推送的那棵树」⇒ 不推送")
         write_state(last_error="取不到 HEAD（权威复核无法执行）")
         return 4
-    rc_a, out_a, receipt = run_preflight(rev="HEAD")
+    # ⭐ 在**临时工作树**里跑：此时预检的五项检查**全部**作用在这棵提交树上
+    #   （第九轮三家一致要求"唯一权威扫描对象 = 提交树"，靠换 ROOT 兑现，不靠分项模式）。
+    wt, wt_err = make_worktree("HEAD")
+    if wt is None:
+        log("!" * 62)
+        log(f"✗ **建不出临时工作树**（{wt_err}）⇒ 无法对提交树做权威复核 ⇒ 不推送")
+        log("!" * 62)
+        write_state(last_error=f"权威复核无法执行：建临时工作树失败（{wt_err}）",
+                    preflight="fail-authoritative")
+        return 4
+    try:
+        rc_a, out_a, receipt = run_preflight(authoritative=True, workdir=wt)
+    finally:
+        drop_worktree(wt)
     if rc_a == 0:
         head_after = local_head()
         # ⚠ 复核期间 HEAD 不得变，否则「我扫的那棵树」≠「我要推的那棵树」。
-        if head_after != head_before:
-            log(f"✗ 权威复核期间 HEAD 变了（{head_before[:8]} → {head_after[:8]}）"
+        if head_after != head_scanned:
+            log(f"✗ 权威复核期间 HEAD 变了（{head_scanned[:8]} → {head_after[:8]}）"
                 f" ⇒ 扫描对象与推送对象不一致，**不推送**")
             write_state(last_error="权威复核期间 HEAD 变化（TOCTOU）")
             return 4
@@ -1475,17 +1791,26 @@ def main() -> int:
         log(f"✗ 权威复核未通过（rc={rc_a}）⇒ **本次不推送**")
         for _line in (out_a or "").splitlines():
             log("     " + _line)
+        rb_state = "n/a"
         if committed_now:
-            _r = git("reset", "--mixed", "HEAD~1")
-            if _r.returncode == 0:
-                log(f"· 已回滚本次提交（工作树内容保留）：HEAD → {local_head()[:8] or '?'}")
+            # ⚠ 回滚到**提交之前**那个 sha（不是 `head_scanned` —— 那就成了 reset 到自己）。
+            ok, detail = rollback_commit(head_pre_commit)
+            if ok:
+                rb_state = "ok"
+                log(f"· 已回滚本次提交（`--mixed`，**工作树内容保留**）：{detail}")
             else:
-                log(f"⚠ 回滚本次提交失败（{( _r.stderr or '').strip()[:160]}）——"
-                    f" ⚠ 那段内容现在**留在本地历史**里，若不处理，下次推送会把它带上去")
+                rb_state = "FAILED"
+                log("!" * 62)
+                log(f"✗ **回滚失败**（{detail}）")
+                log("  ⚠ 后果不止「留在本地历史」：那段内容会一直留在树上，于是之后")
+                log("    **每一次**权威复核都会拒绝 ⇒ 无人值守备份会**长期停摆**。")
+                log("    处置：人工介入 —— `git reset --mixed <上一个干净提交>` 后重跑；")
+                log("    在那之前 `--health` 会持续报不健康（`last_success` 不刷新）。")
+                log("!" * 62)
         log("!" * 62)
         write_state(last_error=(f"权威复核拒绝（rc={rc_a}）："
                                 f"{out_a.splitlines()[-1][:120] if out_a else '无输出'}"),
-                    preflight="fail-authoritative")
+                    preflight="fail-authoritative", rollback=rb_state)
         return rc_a
     log(f"· 权威复核通过：提交树 {str(receipt.get('tree_sha'))[:12]} / "
         f"受检文本文件 {receipt.get('files_scanned')} 个"
