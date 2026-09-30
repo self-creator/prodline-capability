@@ -126,6 +126,27 @@ class Report:
         self.unverified.append(msg)
 
 
+def p1_verdict(rep: Report, py_files: list[Path], bad_syntax: list[str]) -> None:
+    """把 P1 的结论写进报告。
+
+    ⭐ **空洞守卫**：仓库根的定义就是"同时有 `proj.py` 与 `cordis.toml`"，所以这棵树里
+      ≥1 个 `.py` 是**必然**的。扫到 0 个只可能是**枚举口径失效** —— 而空集会让
+      「全部可解析」恒真，正是本项目最忌讳的"看着扫了、其实没扫"（2026-10-01 实踩，
+      权威口径用的临时工作树落在 `.git/` 下时整棵树被滤空）。⇒ 判硬失败。
+
+    ⚠ 抽成函数**不是**为了好看：这条守卫在本仓库**无法自然触发**（根定义保证了非空），
+      所以"它会触发"只能由自检**注入空清单**来证明 —— **没被验证过的守卫等于没有**。
+    """
+    if not py_files:
+        rep.fail("P1 语法：扫到 **0 个 .py** ⇒ 枚举口径失效"
+                 "（ROOT 是否落在被排除的目录名下？）—— 空集会让「全部可解析」恒真，"
+                 "故按硬失败处理")
+    elif bad_syntax:
+        rep.fail(f"P1 语法：{len(bad_syntax)} 个文件**解析不了**\n" + "\n".join(bad_syntax[:10]))
+    else:
+        rep.note(f"P1 语法：{len(py_files)} 个 .py 全部可解析")
+
+
 def _run_script(rel: str, rep: Report, label: str) -> None:
     """跑一个仓库内脚本并把它当判据 —— **空跑不等于通过**。
 
@@ -952,6 +973,22 @@ def cmd_selftest() -> int:
             ck("枚举：仓库**内部**的 `.git/` 子树仍被排除（修一条不得放开另一条）",
                names == {"ok.py"}, str(sorted(names)))
 
+    # ---- 11) ⭐ P1 的**空洞守卫**必须被验证"会触发" ----
+    #   本仓库里它**无法自然触发**（根定义要求有 proj.py，故必有 ≥1 个 .py）
+    #   ⇒ 只能注入空清单来证明。否则它就是一句没人核对过的声明。
+    _r0 = Report()
+    p1_verdict(_r0, [], [])
+    ck("P1 空洞守卫：喂**空清单**即判硬失败（零文件不得读成「全部可解析」）",
+       any("0 个 .py" in x for x in _r0.problems), str(_r0.problems)[:90])
+    _r1 = Report()
+    p1_verdict(_r1, [Path("x.py")], [])
+    ck("反例配对：正常清单 ⇒ **不**报失败（证明上条不是恒真）",
+       _r1.problems == [] and bool(_r1.notes), str(_r1.problems))
+    _r2 = Report()
+    p1_verdict(_r2, [Path("x.py")], ["x.py:1: bad syntax"])
+    ck("反例配对：有语法错 ⇒ 报失败（守卫没把真判据挤掉）",
+       any("解析不了" in x for x in _r2.problems), str(_r2.problems)[:90])
+
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0
 
@@ -989,15 +1026,9 @@ def main(argv: list[str] | None = None) -> int:
             bad_syntax.append(f"{p.relative_to(ROOT).as_posix()}:{exc.lineno}: {exc.msg}")
         except OSError as exc:
             bad_syntax.append(f"{p.relative_to(ROOT).as_posix()}: 读不动（{exc}）")
-    if not py_files:
-        # ⭐ **空洞守卫**：仓库根的定义就是"同时有 `proj.py` 与 `cordis.toml`"，
-        #    ⇒ 这棵树里 ≥1 个 `.py` 是**必然**的。扫到 0 个只可能是枚举口径失效。
-        rep.fail("P1 语法：扫到 **0 个 .py** ⇒ 枚举口径失效（ROOT 是否落在被排除的目录名下？）"
-                 "—— 空集会让「全部可解析」恒真，故按硬失败处理")
-    elif bad_syntax:
-        rep.fail(f"P1 语法：{len(bad_syntax)} 个文件**解析不了**\n" + "\n".join(bad_syntax[:10]))
-    else:
-        rep.note(f"P1 语法：{len(py_files)} 个 .py 全部可解析")
+    # ⭐ 结论（含"扫到 0 个即硬失败"的空洞守卫）走 `p1_verdict` —— 抽出来是为了让自检
+    #   能直接喂它空清单，否则这条守卫永远没被验证过。
+    p1_verdict(rep, py_files, bad_syntax)
 
     # ---- P2 断链 ----
     _run_script("tools/check_refs.py", rep, "P2 交叉引用断链")

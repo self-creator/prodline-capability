@@ -406,6 +406,34 @@ def cmd_selftest() -> int:
            ".git/hooks/sneaky.py" not in _got and "tools/_test_inside.py" in _got,
            str(sorted(_got)))
 
+    # ---- ⭐ 空洞守卫的**端到端**验证（走真子进程，不只看谓词）----
+    #   旧行为：枚举被滤空 ⇒「通过 0 ／ 失败 0」，与"全部通过"逐字同形。
+    #   这里造一棵"有根标记、但 `tools/` 与 `plugins/` 全空"的树，把运行器（连同它的
+    #   枚举模块）拷进去跑 —— 断言 rc=3，而不是静默成功。
+    with tempfile.TemporaryDirectory() as td4:
+        r4 = Path(td4)
+        (r4 / "proj.py").write_text("x = 1\n", encoding="utf-8")
+        (r4 / "cordis.toml").write_text("", encoding="utf-8")
+        (r4 / "tools").mkdir()
+        (r4 / "plugins").mkdir()
+        # ⚠ 拷贝件必须放在根的**子目录**里：`capability_root()` 从 `HERE.parents` 向上找，
+        #   而 `Path.parents` **不含自身** ⇒ 摆在根目录下的脚本会"找不到仓库根"。
+        #   这个子目录本身不在 `tools/`/`plugins/` 下，故不会被发现面枚举到。
+        sub = r4 / "_runner"
+        sub.mkdir()
+        for name in ("run_tests.py", "_walk.py"):
+            # `_walk.py` 必须用**原名**（它被 `from _walk import iter_py` 按名字导入）；
+            # 运行器本身可以改名（没人按名字导入它）。
+            dst = "_walk.py" if name == "_walk.py" else "_copy_run_tests.py"
+            (sub / dst).write_text((HERE / name).read_text(encoding="utf-8"), encoding="utf-8")
+        _pr = subprocess.run([sys.executable, str(sub / "_copy_run_tests.py")],
+                             capture_output=True, text=True,
+                             encoding="utf-8", errors="replace")
+        ck("⑰ 空洞守卫**端到端**：`tools/`+`plugins/` 一个 .py 都没有 ⇒ rc=3"
+           "（旧行为是静默打印「通过 0 ／ 失败 0」）",
+           _pr.returncode == 3,
+           f"rc={_pr.returncode} / {((_pr.stdout or '') + (_pr.stderr or '')).strip()[-90:]}")
+
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0
 
