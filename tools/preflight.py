@@ -59,6 +59,7 @@ import datetime
 import hashlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -1473,6 +1474,33 @@ def cmd_selftest() -> int:
     ck("枚举：换个工作目录跑，计数一致（cwd 无关）",
        _sub.returncode == 0 and _sub.stdout.strip() == str(len(iter_py(ROOT))),
        f"rc={_sub.returncode} out={_sub.stdout.strip()} err={_sub.stderr.strip()[-70:]}")
+
+    # ---- 17) ⭐⭐ 端到端：**真实出站路径**上的「清单 vs 枚举面」不一致必须被拒 ----
+    #   第十一轮复检 · DeepSeek-3 中 / 混元-4 中：只证明"注入空清单会报错"不够 ——
+    #   要证明它在**真实仓库 + 真实子进程**里也会拦。故造一棵真 git 仓库：
+    #   清单里有 `__pycache__/ghost.py`（会被推上去），枚举面按设计排除 `__pycache__`
+    #   ⇒ 正是"**部分漏扫**"的真实形态（不是全空）。断言子进程 rc≠0 **且**判词是「对不上」。
+    #   ⚠ 这条补的正是第 13 组缺的那一环：13 组是**注入**，17 组是**真出站路径**。
+    with tempfile.TemporaryDirectory() as _td8:
+        _gr = Path(_td8) / "repo"
+        _gr.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(HERE, _gr / "tools",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        (_gr / "proj.py").write_text("x = 1\n", encoding="utf-8")
+        (_gr / "cordis.toml").write_text("", encoding="utf-8")
+        (_gr / "__pycache__").mkdir()
+        (_gr / "__pycache__" / "ghost.py").write_text("y = 1\n", encoding="utf-8")
+        subprocess.run(("git", "init", "-q"), cwd=str(_gr),
+                       capture_output=True, text=True)
+        _pr = subprocess.run(
+            [sys.executable, str(_gr / "tools" / "preflight.py"), "--quiet"],
+            cwd=tempfile.gettempdir(), capture_output=True, text=True,
+            encoding="utf-8", errors="replace")
+        _allout = (_pr.stdout or "") + (_pr.stderr or "")
+        ck("端到端：真仓库里「清单有、枚举面漏扫」⇒ 子进程判红且判词为「对不上」"
+           "（证明该守卫在**生产路径**上真会拦，而不只在注入时）",
+           _pr.returncode != 0 and "对不上" in _allout,
+           f"rc={_pr.returncode} out={_allout.strip()[-200:]}")
 
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0

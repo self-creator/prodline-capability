@@ -169,6 +169,53 @@ def _stale_allow(allow: dict[str, str], allowed: list[str]) -> list[str]:
     return [rel for rel in allow if rel not in used]
 
 
+# --------------------------------------------------------------------------
+# T3 全历史扫描
+# --------------------------------------------------------------------------
+# 历史里**刻意保留**的命中：每条必须写明理由；**未列出的命中一律判红**。
+# ⚠ 与工作树的 `_ALLOW` 分开维护：工作树豁免会随内容改动失效，
+#   历史记账则是**永久**的（历史一旦确定就不再变），两者混在一起会互相干扰。
+# key = `[label] 片段`（按**形态**豁免，而不是按 sha —— 否则 32 个提交要抄 32 行）。
+_HISTORY_ALLOW: dict[str, str] = {}
+
+
+def _history_allowed(row: str) -> bool:
+    """这条历史命中是否在**已记账**的形态里（按 `[label]` + 形态片段判定）。"""
+    for key in _HISTORY_ALLOW:
+        if key in row:
+            return True
+    return False
+
+
+def _history_shas() -> list[str]:
+    """**所有 ref** 可达的提交（不只是 HEAD 祖先）—— 漏掉 ref = 漏掉一整条历史线。"""
+    import subprocess
+    r = subprocess.run(["git", "rev-list", "--all"], cwd=str(CAP),
+                       capture_output=True, text=True, encoding="utf-8")
+    return [ln for ln in (r.stdout or "").splitlines() if ln.strip()]
+
+
+def _history_hits() -> tuple[list[str], int]:
+    """扫**全部提交的树内容**（一次 `git grep` 跑全部 rev）。
+
+    返回 `(命中行, 提交数)`。命中行形如 `<sha>:<path>:<lineno>:<内容>`。
+    """
+    import subprocess
+    shas = _history_shas()
+    if not shas:
+        return [], 0
+    args = ["git", "grep", "-I", "-i", "-n", "-E"]
+    for _, pat in _PATTERNS:
+        args += ["-e", pat.pattern]
+    args += shas          # 多个 rev ⇒ 输出自带 `<sha>:` 前缀
+    r = subprocess.run(args, cwd=str(CAP), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if r.returncode not in (0, 1):      # 0=有命中 / 1=无命中；其它 = 真的出错了
+        return [f"⚠ 历史扫描**没能跑成**（git grep rc={r.returncode}）："
+                f"{(r.stderr or '').strip()[:160]}"], len(shas)
+    return [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()], len(shas)
+
+
 def t2_hygiene() -> None:
     print("\nT2 仓库不得携带本机/项目特征（覆盖**全部**入库文件，含未跟踪）")
     files, hits, allowed = _scan_repo(_ALLOW)
@@ -206,13 +253,34 @@ def t2_hygiene() -> None:
        str(_stale_allow(_bogus, _allowed_b)))
 
 
+def t3_history() -> None:
+    """T3 **全历史扫描**：特征不得只在"最新提交"里被清理。
+
+    ⭐ 由来（第十一轮复检 · 智谱GLM / 混元 / DeepSeek 三家共同标高）：
+      上面 T2 只看**工作树**（= 将要推上去的当前内容）。而"历史里有没有残留"
+      是**另一件事** —— 旧实现把它当成一次性动作（跑一次 `filter-repo` 就完了），
+      **没有回归判据**：谁在将来某个提交里把本机路径写回去、之后再删掉，
+      工作树是干净的，历史里却永久留着。⇒ 本条把它变成**可重复判据**。
+    """
+    print("\nT3 全历史扫描（含所有 ref）：特征不得只在新提交里被清理")
+    hits, n_commit = _history_hits()
+    if not hits:
+        ck(f"全部 {n_commit} 个提交的树里都没有本机/项目特征", True)
+        return
+    unallowed = [h for h in hits if not _history_allowed(h)]
+    ck(f"{n_commit} 个提交的历史里，命中项**逐条**都有据可查"
+       f"（{len(hits)} 命中 / {len(unallowed)} 条无据）",
+       not unallowed, "\n      ".join(unallowed[:12]))
+
+
 def main() -> int:
     print("=" * 72)
-    print("路径规则有效性 + 仓库耦合守卫")
+    print("路径规则有效性 + 仓库耦合守卫（工作树 + 全历史）")
     print("=" * 72)
     dp = _load_dp()
     t1_rules(dp)
     t2_hygiene()
+    t3_history()
     print("\n" + "─" * 72)
     print(f"通过 {_ok} ／ 失败 {_bad}")
     return 1 if _bad else 0

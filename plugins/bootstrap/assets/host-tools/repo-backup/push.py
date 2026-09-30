@@ -462,7 +462,47 @@ PREFLIGHT_RECEIPT_KEYS = frozenset({"run_id", "tree_sha", "files_scanned",
 # ⚠ 依据与可调性（第十轮复检 · DeepSeek-7 低）：一次预检实测在**秒级到几十秒**，
 #   900s ≈ 15~100 倍余量；它同时要覆盖"预检跑完 → 本轮其它检查 → 走到核对"这段。
 #   若本机有时钟回拨等合法异常，可用 `PRODLINE_RECEIPT_MAX_AGE` 覆盖（但不该长期放宽）。
-RECEIPT_MAX_AGE = float(os.environ.get("PRODLINE_RECEIPT_MAX_AGE") or 900.0)
+RECEIPT_MAX_AGE_DEFAULT = 900.0
+# ⭐⭐ **硬上限：环境变量不得突破**（第十一轮复检 · GLM-3 低）。
+#   由来：上一版 `RECEIPT_MAX_AGE = float(os.environ.get(...) or 900.0)` 把**可调**
+#   做成了**无界可调** —— `PRODLINE_RECEIPT_MAX_AGE=999999999` 一设，
+#   "拿旧回执顶包"这道守卫就**形同虚设**，而且**静默**（没有任何输出提示放宽了）。
+#   ⇒ 覆盖必须同时满足三件事：① 不得越过硬上限（越过即**夹紧**）；
+#     ② 取值非法（非数字 / 非正数）即**不采纳**并回落到默认；
+#     ③ **每一次覆盖都留痕**（进日志 + 进 `push_state.json`，事后可审计）。
+#   ⚠ 语义要点：**"可配置"不等于"可任意放宽"** —— 凡安全判据留了可调阈值，
+#     就必须同时定义"可调到哪里为止"。
+RECEIPT_MAX_AGE_CEILING = 3600.0
+
+
+def _resolve_receipt_max_age(raw: str | None = None) -> tuple[float, str]:
+    """解析回执新鲜度上限；返回 `(生效值, 留痕说明)`（无覆盖时说明为 `""`）。"""
+    if raw is None:
+        raw = (os.environ.get("PRODLINE_RECEIPT_MAX_AGE") or "").strip()
+    if not raw:
+        return RECEIPT_MAX_AGE_DEFAULT, ""
+    try:
+        val = float(raw)
+    except ValueError:
+        return (RECEIPT_MAX_AGE_DEFAULT,
+                f"⚠ `PRODLINE_RECEIPT_MAX_AGE={raw!r}` **不是数字** ⇒ 不采纳，"
+                f"仍用默认 {RECEIPT_MAX_AGE_DEFAULT:.0f}s")
+    if val <= 0:
+        return (RECEIPT_MAX_AGE_DEFAULT,
+                f"⚠ `PRODLINE_RECEIPT_MAX_AGE={val:g}` **非正数** ⇒ 不采纳，"
+                f"仍用默认 {RECEIPT_MAX_AGE_DEFAULT:.0f}s")
+    if val > RECEIPT_MAX_AGE_CEILING:
+        return (RECEIPT_MAX_AGE_CEILING,
+                f"⚠ `PRODLINE_RECEIPT_MAX_AGE={val:g}s` **超过硬上限**"
+                f" {RECEIPT_MAX_AGE_CEILING:.0f}s ⇒ **夹紧到硬上限**（不予放宽）。\n"
+                f"     含义：该上限不可被环境变量突破 —— 否则「拿旧回执为本次背书」"
+                f"这道守卫会被**静默架空**。")
+    return (val, f"⚠ 回执新鲜度上限被环境变量**调宽**到 {val:g}s"
+                 f"（默认 {RECEIPT_MAX_AGE_DEFAULT:.0f}s，硬上限 {RECEIPT_MAX_AGE_CEILING:.0f}s）"
+                 f"　—— 本次运行已在日志与 push_state.json 留痕")
+
+
+RECEIPT_MAX_AGE, RECEIPT_AGE_NOTE = _resolve_receipt_max_age()
 # 允许的时钟前偏（回执时间戳比现在还"晚"一点点不算异常，多了就按伪造处理）
 RECEIPT_FUTURE_SKEW = 60.0
 
@@ -1706,6 +1746,27 @@ def cmd_selftest() -> int:
         STATE = Path(tmp.name) / "push_state.json"
         LOCATED, LOCATE_SOURCE = True, "selftest"
 
+        # ---- 回执新鲜度上限：**可调 ≠ 可任意放宽**（第十一轮复检 · GLM-3 低）----
+        _d, _n = _resolve_receipt_max_age("")
+        ck("回执上限：未覆盖 ⇒ 默认值、无留痕说明",
+           _d == RECEIPT_MAX_AGE_DEFAULT and _n == "", f"{_d} / {_n!r}")
+        _c, _n = _resolve_receipt_max_age("999999999")
+        ck("回执上限：覆盖**越过硬上限** ⇒ 夹紧到硬上限（不被环境变量突破）",
+           _c == RECEIPT_MAX_AGE_CEILING, f"{_c}")
+        ck("回执上限：夹紧时**必须留痕**（静默放宽 = 架空守卫）", bool(_n.strip()), repr(_n[:70]))
+        _w, _n = _resolve_receipt_max_age("1800")
+        ck("回执上限：合法调宽 ⇒ 采纳并留痕",
+           _w == 1800.0 and "调宽" in _n, f"{_w} / {_n!r}")
+        _b, _n = _resolve_receipt_max_age("abc")
+        ck("反向自检：非数字 ⇒ 不采纳、回落默认（并说明原因）",
+           _b == RECEIPT_MAX_AGE_DEFAULT and "不是数字" in _n, f"{_b} / {_n!r}")
+        _z, _n = _resolve_receipt_max_age("-1")
+        ck("反向自检：非正数 ⇒ 不采纳、回落默认",
+           _z == RECEIPT_MAX_AGE_DEFAULT and "非正数" in _n, f"{_z} / {_n!r}")
+        ck("反例配对：硬上限**确实小于**那个荒谬覆盖值（证明夹紧不是恒等变换）",
+           RECEIPT_MAX_AGE_CEILING < 999999999,
+           f"ceiling={RECEIPT_MAX_AGE_CEILING}")
+
         ck("从未运行过（无状态文件）→ rc=1（可判定：一次都没成功过）", probe() == 1, f"rc={probe()}")
 
         STATE.write_text(json.dumps({"last_attempt": "2026-01-01 00:00:00"}), encoding="utf-8")
@@ -1816,6 +1877,13 @@ def main() -> int:
 
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     write_state(last_attempt=stamp)
+    # ⭐ 回执新鲜度上限**被覆盖必留痕**（第十一轮复检 · GLM-3 低）：
+    #   既要打给人看（日志），也要落成机器可读的事实（状态文件）——
+    #   "放宽了守卫"这件事本身如果只存在于某次会话的记忆里，就等于没有。
+    if RECEIPT_AGE_NOTE:
+        log(RECEIPT_AGE_NOTE)
+        write_state(receipt_max_age=RECEIPT_MAX_AGE,
+                    receipt_age_note=RECEIPT_AGE_NOTE)
 
     if not LOCATED:
         # ⚠ 这一支**不是**"没变更所以跳过"，而是"**根本没跑**"。
