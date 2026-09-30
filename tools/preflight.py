@@ -41,18 +41,22 @@
          返回 404 = 匿名不可读；公开库返回 200。故这一项在本机**真的会生效**，
          不是摆设 —— 这一点是跑出来的，不是推断的。）
 
-  P6 **权威树扫描**（`--rev`，第八轮复检新增）：把扫描对象从"索引 ∪ 未跟踪"
-     改为**最终会被推送的那个提交树**（`git ls-tree -r <rev>`，内容用 `git show <rev>:<path>` 读）。
-     由来（DeepSeek#2 / GLM#3）：预检在 `git add` **之前**跑，与推送时序不一致（TOCTOU）——
+  P6 **权威口径**（第八轮新增，第十轮改为**可被程序拒绝**）：不再设"按提交号扫描"的模式 ——
+     把扫描对象从"索引 ∪ 未跟踪"改为**最终会被推送的那个提交树**这件事，
+     由**调用方把 `ROOT` 指向一棵干净检出**来实现；而"这是不是那一份"由本文件**自己核对**
+     三条（是 git 工作树 / 相对 HEAD 无改动且无未跟踪 / 现场重算的树指纹等于 `--expect-tree`）。
+     任一条不成立 ⇒ 回执记 `mode=worktree`，推送侧**只接受 `mode=authority`**。
+     由来（DeepSeek#2 / GLM#3）：预检若在 `git add` **之前**跑，与推送时序不一致（TOCTOU）——
      "最终推上去的内容"与"预检看到的内容"严格来说不是同一份。
-     ⇒ 备份脚本在**提交之后、推送之前**用 `--rev HEAD` 再跑一次权威扫描，
-       并要求它带 `--receipt`（写入被检对象的 tree sha），推送侧**自己重算** tree sha 比对。
+     ⚠ 第九轮后本条曾以"调用方自觉"落地，第十轮 DeepSeek-1（高）指出那是**把问题转移**
+       给调用方而不是消除 ⇒ 才改成上面这套程序可判的条件。
 
 退出码：`0` 通过（可能带披露/UNVERIFIED 提示） ｜ `1` 有硬失败 ｜ `3` 关键前置无法判定
 """
 import argparse
 import ast
 import datetime
+import hashlib
 import json
 import re
 import subprocess
@@ -92,7 +96,11 @@ _ALLOW_KEYS = {"path", "needle_md5", "why"}
 # 参与文本扫描的后缀。刻意给白名单而不是"除二进制都扫"：
 # 前者漏一个后缀是**看得见**的（改清单），后者把二进制当文本会让判据变成随机行为。
 TEXT_EXT = {".py", ".md", ".toml", ".json", ".txt", ".cmd", ".bat", ".sh", ".cfg",
-            ".ini", ".yml", ".yaml", ".mjs", ".js", ".css", ".html", ".ps1"}
+            ".ini", ".yml", ".yaml", ".mjs", ".js", ".css", ".html", ".ps1",
+            ".example"}   # `.example` = 配置模板（`host.toml.example`），是文本、会被推上去
+# 无后缀文件（含 `.gitignore` 这类点开头文件）只有在**严格 UTF-8 解得出**且不超过
+# 这个体量时才纳入扫描 —— 见 `_is_scanned_text()`。
+NO_SUFFIX_MAX_BYTES = 256 * 1024
 
 _SHOT_ASSET = re.compile(r"\b\d+-\d+[A-Za-z]?(?:[-_][A-Za-z0-9]+)*\.(?:mp4|png|wav|jpg|jpeg)\b")
 _CJK = re.compile(r"[\u4e00-\u9fff]")
@@ -307,6 +315,47 @@ def authority_check(rep: Report, expect_tree: str, root: Path | None = None) -> 
     return "authority"
 
 
+def issue_digest(e: dict) -> str:
+    """登记条目的**内容指纹** —— 豁免凭据与条目内容绑定，改任一字段豁免即失效。
+
+    ⚠ **强度声明（不得夸大）**：批准记录与登记表**同在仓库内**，同一个提交可以同时改两处，
+      所以这**不是**密码学意义上的强制。它买到的是另外三样东西：
+        ① **显式化** —— 豁免不再是一个布尔开关，而是一条有来源、有日期、有说明的记录；
+        ② **绑定** —— 改"暂缓理由 / 处置 / 严重度 / 正文"会让指纹失配 ⇒ 旧批准**自动失效**，
+           必须重新批准与留痕（防"先批准一个温和版本、再偷改成另一个"）；
+        ③ **可审计** —— 每次出站把豁免条目与它的批准来源**一起打印**，不静默。
+     声称它能"杜绝发起方单方豁免"是**伪声明** —— 同仓内的记录挡不住同仓内的提交。
+    """
+    keys = ("id", "severity", "what", "why_open", "disposition")
+    return hashlib.sha256(
+        "\x1f".join(str(e.get(k, "")) for k in keys).encode("utf-8")
+    ).hexdigest()[:16]
+
+
+def _approval_verdict(e: dict) -> str:
+    """豁免凭据的合规判词；返回 `""` = 合规，否则是拒推理由。
+
+    ⭐ 由来（第十轮复检 · GLM-2 中 / DeepSeek-2 高）：`blocking` 此前是**发起方单方维护**
+      的布尔值 —— 闸门只校验它"是不是布尔"，不校验"把 true 改成 false 有没有依据"，
+      于是任何后续提交都能悄悄解除拒推。这里换成**与条目内容绑定的批准凭据**：
+      置 `false` 必须附 `{ref, digest, note}`，且 `digest` 必须等于条目内容指纹。
+    """
+    ap = e.get("approval")
+    if e["blocking"]:
+        return ("`blocking: true` 的条目不得携带批准凭据 —— 阻断项不需要豁免，"
+                "带着豁免记录说明这份登记自相矛盾") if ap is not None else ""
+    if not isinstance(ap, dict) or set(ap) != {"ref", "digest", "note"}:
+        return ("`blocking: false` 必须附批准凭据 `{ref, digest, note}` ——"
+                "免责不能是一个布尔开关（需写明批准来源、与条目内容绑定的指纹、以及说明）")
+    if not str(ap["ref"]).strip() or not str(ap["note"]).strip():
+        return "批准凭据的 ref / note 不得为空（空的来源与说明等于没有凭据）"
+    if ap["digest"] != issue_digest(e):
+        return (f"批准凭据与条目内容**不匹配**（凭据 `{ap['digest']}` / 实际 "
+                f"`{issue_digest(e)}`）⇒ 条目在批准之后被改过，旧批准**自动失效**，"
+                f"必须重新批准并更新指纹")
+    return ""
+
+
 def open_issues(rep: Report, path: Path | None = None) -> list[dict] | None:
     """读**已知未闭合项**登记表；返回 `None` = 读不到（**不等于**没有）。
 
@@ -331,7 +380,7 @@ def open_issues(rep: Report, path: Path | None = None) -> list[dict] | None:
         rep.fail(f"已知未闭合项登记表格式不对（应为**非空** JSON 数组）⇒ 拒推"
                  f"（空数组会被读成「一切已知问题都已处理」）")
         return None
-    need = {"id", "severity", "what", "why_open", "disposition", "blocking"}
+    need = {"id", "severity", "what", "why_open", "disposition", "blocking", "approval"}
     items: list[dict] = []
     bad: list[str] = []
     for e in raw:
@@ -344,6 +393,10 @@ def open_issues(rep: Report, path: Path | None = None) -> list[dict] | None:
         if not str(e["why_open"]).strip() or not str(e["disposition"]).strip():
             bad.append(f"{e.get('id')}: why_open / disposition 不得为空（空话等于没登记）")
             continue
+        why_bad = _approval_verdict(e)
+        if why_bad:
+            bad.append(f"{e.get('id')}: {why_bad}")
+            continue
         items.append(e)
     if bad:
         rep.fail("已知未闭合项登记表有条目不合规 ⇒ 拒推：\n  " + "\n  ".join(bad[:5]))
@@ -353,8 +406,15 @@ def open_issues(rep: Report, path: Path | None = None) -> list[dict] | None:
         rep.fail(f"登记表里有 **{len(blockers)} 条声明为阻断** 的未闭合项 ⇒ 拒推：\n  "
                  + "\n  ".join(f"[{e['severity']}] {e['id']}：{e['what']}" for e in blockers[:5]))
     for e in items:
-        rep.note(f"已知未闭合项 [{e['severity']}] `{e['id']}`：{e['what']}"
-                 f"　｜ 暂缓：{e['why_open']}　｜ 处置：{e['disposition']}")
+        if e["blocking"]:
+            rep.note(f"已知未闭合项 [{e['severity']}] **阻断** `{e['id']}`：{e['what']}"
+                     f"　｜ 暂缓：{e['why_open']}　｜ 处置：{e['disposition']}")
+        else:
+            ap = e["approval"]
+            rep.note(f"已知未闭合项 [{e['severity']}] `{e['id']}`：{e['what']}"
+                     f"　｜ **豁免**（批准来源 `{ap['ref']}` / 指纹 `{ap['digest']}` /"
+                     f" 说明：{ap['note']}）"
+                     f"　｜ 暂缓：{e['why_open']}　｜ 处置：{e['disposition']}")
     return items
 
 
@@ -383,6 +443,23 @@ def enum_reconcile(rep: Report, enumerated: list[Path]) -> None:
         return
     rep.note(f"P1 枚举面已与版本库清单对账：{len(want)} 个 `.py` 全覆盖"
              + (f"（另有 {len(extra)} 个不在清单内，仅披露）" if extra else ""))
+
+
+def p4_verdict(rep: Report, n_scanned: int, complete: bool) -> None:
+    """P4 的**空洞守卫**：受检文件数为 0 ⇒ 硬失败。
+
+    ⭐ 由来（第十轮复检 · GLM-5 低 / DeepSeek-4 中）：同族的"扫到 0 个即报错"
+      本轮只补在 **P1（`.py`）** 一档；P4 这一档（`TEXT_EXT`）的受检数此前**从未被检查** ——
+      若它为 0，会**掉进「0 处命中」那个分支**，空集使结论恒真，
+      与 P1 修之前的形态**一模一样**（这正是两家所说"非 Python 枚举面的残留通道"）。
+      抽成函数是为了让自检能**直接喂它 0**（否则这条守卫永远没被验证过）。
+
+    `complete=False` 表示"根本没扫成"（枚举源取不到）—— 那由调用方另走 UNVERIFIED；
+    "判不定"与"扫了但为空"必须分开，此处只管后者。
+    """
+    if complete and n_scanned == 0:
+        rep.fail("P4 内容泄漏：**受检文件数为 0** ⇒ 拒推"
+                 "（空枚举会让「0 处命中」恒真 —— 那是把「没扫」读成「干净」）")
 
 
 def _project_terms() -> tuple[dict[str, set[str]], str]:
@@ -576,6 +653,58 @@ def _a3_hits(line: str, tiers: dict) -> list[str]:
     return [t for t in sorted(tiers.get("A3") or ()) if t in line]
 
 
+def out_of_scope_summary(paths: list[str]) -> str:
+    """**范围外**文件（调用方已判定不纳入扫描）的后缀分布；为空则返回 `""`。
+
+    ⭐ 由来（第十轮复检 · GLM-5 低 / DeepSeek-4 中）：只报"另有 N 个文件不在范围"
+      **看不出是不是某类后缀被整体漏掉** —— 而"整类漏扫"正是本项目最怕的静默失败形态。
+      列出后缀分布后："几十个 .png" 一眼可解释，"几十个 .mjs" 则立刻刺眼。
+    ⚠ 关于"非 .py 枚举面与清单对账"这条意见：P4 的枚举源**就是**版本库清单本身
+      （`_sources()` 从 `_tracked_files()` 派生），再与清单对账属**同义反复**，
+      加了就是**假守卫**。此处改做真正有判别力的两件事 —— 零文件守卫（`p4_verdict`）
+      与**范围定义可见性**（本函数）。抽成纯函数是为了让自检能直接喂它合成输入
+      （否则这段披露在真仓里永远只走"大量 .png"一条分支、从未被验证）。
+    """
+    sfx: dict[str, int] = {}
+    for p in paths:
+        k = Path(p).suffix.lower() or "(无后缀)"
+        sfx[k] = sfx.get(k, 0) + 1
+    if not sfx:
+        return ""
+    top = sorted(sfx.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+    body = "、".join(f"{k}×{v}" for k, v in top)
+    tail = f"，另 {len(sfx) - 8} 种" if len(sfx) > 8 else ""
+    return (f"{sum(sfx.values())} 个文件的后缀不在受检集合内"
+            f"（仅披露计数，不算命中）。后缀分布：{body}{tail}")
+
+
+def _is_scanned_text(f: Path) -> bool:
+    """该文件是否纳入 P4 内容扫描。
+
+    ⭐ 由来（第十轮复检 · GLM-5 低 / DeepSeek-4 中 的**落地形态**）：原实现只按
+      后缀白名单取文件 ⇒ `LICENSE`、`.gitignore`、`.gitattributes` 这类
+      **无后缀 / 点开头**文件**会被推上去却完全不扫**。
+      `.gitignore` 恰恰是最容易写上项目内部路径（甚至本机绝对路径）的地方
+      ⇒ 这是**真实泄漏通道**，不是洁癖。**是这条披露把它照出来的**。
+
+    判据：① 后缀在白名单内 ⇒ 扫；② 有后缀但不在白名单 ⇒ 不扫（由后缀分布披露覆盖）；
+      ③ **无后缀**（含 `.` 开头，`Path(".gitignore").suffix` 为空）⇒ 只有
+      **严格 UTF-8 解码成功**且不超过 `NO_SUFFIX_MAX_BYTES` 才扫 ——
+      二进制无后缀文件几乎必然解码失败，这条把假红挡在外面（假红与漏报同级）。
+    """
+    if f.suffix.lower() in TEXT_EXT:
+        return True
+    if f.suffix:
+        return False
+    try:
+        if f.stat().st_size > NO_SUFFIX_MAX_BYTES:
+            return False
+        f.read_text(encoding="utf-8")        # strict：解码失败即判非文本
+        return True
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def _sources(rep: Report) -> list[tuple[str, str]] | None:
     """受检文本的 `(相对路径, 内容)` 清单。取不到返回 None（**不猜、走 UNVERIFIED**）。
 
@@ -589,20 +718,29 @@ def _sources(rep: Report) -> list[tuple[str, str]] | None:
         return None
     out: list[tuple[str, str]] = []
     skipped: list[str] = []
+    outside: list[str] = []
     for f in files:
-        if f.suffix.lower() not in TEXT_EXT:
+        rel = f.relative_to(ROOT).as_posix()
+        if not _is_scanned_text(f):
+            outside.append(rel)
             continue
         try:
             text = f.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             # ⚠ 静默 `continue` 会把"没扫成"读成"干净"（第十轮复检 · DeepSeek-3 家族）：
             #   文件在清单里、却没被读 ⇒ 它上面的内容**从未被检查**，而报告只会少一行。
-            skipped.append(f"{f.relative_to(ROOT).as_posix()}（{exc}）")
+            skipped.append(f"{rel}（{exc}）")
             continue
-        out.append((f.relative_to(ROOT).as_posix(), text))
+        out.append((rel, text))
     if skipped:
         rep.unv(f"有 {len(skipped)} 个受检文件**读不动** ⇒ 本次扫描不完整（拒推）："
                 f"{'；'.join(skipped[:3])}")
+    # ⭐ 范围外文件**必须可见**（第十轮复检 · GLM-5 低 / DeepSeek-4 中）：
+    #   "没纳入扫描范围"与"扫过、干净"在报告里同形 —— 前者会把风险**静默留在外面**。
+    #   只披露计数（可能含大量二进制），不算命中。
+    summary = out_of_scope_summary(outside)
+    if summary:
+        rep.note(f"P4 范围：{len(out)} 个文本文件受检；另有 {summary}")
     return out
 
 
@@ -1156,22 +1294,115 @@ def cmd_selftest() -> int:
     ck("反向自检：枚举面漏掉清单里的 `.py` ⇒ 报失败（部分漏扫可判红）",
        any("对不上" in x for x in _r4.problems), str(_r4.problems)[:90])
 
-    # ---- 14) 已知未闭合项登记表：**读不到 ≠ 没有**；blocking 才是联锁 ----
+    # ---- 13b) P4 空洞守卫：受检数为 0 ⇒ 硬失败（与 P1 同族；这一档此前没有）----
+    _rp = Report()
+    p4_verdict(_rp, 0, True)
+    ck("反向自检：P4 **受检文件数为 0** ⇒ 报失败（空枚举会让「0 处命中」恒真）",
+       bool(_rp.problems), str(_rp.problems)[:90])
+    _rp2 = Report()
+    p4_verdict(_rp2, 0, False)
+    ck("反例配对：P4 **根本没扫成**（枚举源取不到）⇒ 这里**不**报失败"
+       "（那属 UNVERIFIED，与「扫了但为空」分开）",
+       not _rp2.problems, str(_rp2.problems)[:90])
+    _rp3 = Report()
+    p4_verdict(_rp3, 12, True)
+    ck("反例配对：P4 受检数正常 ⇒ 不报失败（证明上条不是恒真）",
+       not _rp3.problems, str(_rp3.problems)[:90])
+
+    # ---- 13c) P4 **范围定义可见性**：范围外文件要给**后缀分布**，
+    #         否则"某类后缀被整体漏掉"看不出来（第十轮复检 · GLM-5 低 / DeepSeek-4 中）----
+    _oos = out_of_scope_summary(["c.log", "d.log", "e.png"])
+    ck("P4 范围外披露：给出**后缀分布**，使「某类后缀被整体漏掉」可见",
+       ".log×2" in _oos and ".png×1" in _oos and "3 个文件" in _oos, _oos[:100])
+    ck("反例配对：**无范围外文件** ⇒ 不产生条目（否则这条披露恒真）",
+       out_of_scope_summary([]) == "", repr(out_of_scope_summary([])))
+    _many = out_of_scope_summary([f"x{i}.z{i}" for i in range(12)])
+    ck("P4 范围外披露：种类过多时截断并报「另 N 种」（避免报告被淹没）",
+       "另" in _many, _many[-30:])
+
+    # ---- 13d) **无后缀 / 点开头文件**必须纳入扫描（否则 `LICENSE`、`.gitignore`
+    #         这类**会被推上去**的文件从不被扫 —— 十轮复检 · GLM-5 低 / DeepSeek-4 中）----
+    with tempfile.TemporaryDirectory() as _td6:
+        _d6 = Path(_td6)
+        _gi = _d6 / ".gitignore"
+        # ⚠ 夹具内容**不得写真实本机路径** —— 那会让本文件自身成为泄漏源，
+        #   并被路径解耦判据抓红（这一条就是这么抓出来的）。此处只要"是文本"即可。
+        _gi.write_text("示例：项目根下的产线目录不能被忽略\n", encoding="utf-8")
+        ck("无后缀文件：点开头且为合法 UTF-8（`.gitignore`）⇒ **纳入扫描**"
+           "（它会被推上去，且最易写上本机路径）",
+           _is_scanned_text(_gi))
+        _bin = _d6 / "blob"
+        _bin.write_bytes(b"\x00\xff\xfe\x80\x81random")
+        ck("反向自检：无后缀但**解不出 UTF-8**（二进制）⇒ 不纳入（挡假红）",
+           not _is_scanned_text(_bin))
+        _big = _d6 / "huge"
+        _big.write_bytes(b"a" * (NO_SUFFIX_MAX_BYTES + 1))
+        ck("反向自检：无后缀且**超体量上限** ⇒ 不纳入（防把大文件拖进扫描）",
+           not _is_scanned_text(_big))
+        _png = _d6 / "x.png"
+        _png.write_bytes(b"\x89PNG\r\n\x1a\n")
+        ck("反例配对：**有后缀但不在白名单**（`.png`）⇒ 不纳入（由后缀分布披露覆盖）",
+           not _is_scanned_text(_png))
+        _md = _d6 / "y.md"
+        _md.write_text("# ok\n", encoding="utf-8")
+        ck("反例配对：后缀在白名单内（`.md`）⇒ 纳入（证明上条不是恒假）",
+           _is_scanned_text(_md))
+
+    # ---- 14) 已知未闭合项登记表：**读不到 ≠ 没有**；blocking 才是联锁；
+    #         `blocking: false` 必须附**与内容绑定的批准凭据**
+    #         （第十轮复检 · GLM-2 中 / DeepSeek-2 高：免责不许是发起方单方维护的裸布尔）----
     _r5 = Report()
     _items = open_issues(_r5)
     ck("登记表：本仓登记表可读且逐条打印（已知未处理的部分每次出站可见）",
        bool(_items) and not _r5.problems and len(_r5.notes) >= 1,
        f"条目 {len(_items or [])} / problems {len(_r5.problems)}")
+    ck("登记表：本仓每条 `blocking: false` 都带批准凭据（本仓**没有**裸布尔豁免）",
+       bool(_items) and all(e["blocking"] or isinstance(e.get("approval"), dict)
+                            for e in (_items or [])),
+       str([e["id"] for e in (_items or [])
+            if not e["blocking"] and not isinstance(e.get("approval"), dict)]))
     with tempfile.TemporaryDirectory() as _td5:
         _d5 = Path(_td5)
-        _e1 = {"id": "x", "severity": "high", "what": "w",
-               "why_open": "y", "disposition": "d", "blocking": False}
-        _f1 = _d5 / "a.json"
-        _f1.write_text(json.dumps([{**_e1, "blocking": True}]), encoding="utf-8")
+
+        def _mk(name: str, **over) -> Path:
+            """造一份单条目登记表；默认是**合规的豁免条目**（approval="auto" 自动算指纹）。"""
+            e: dict = {"id": "x", "severity": "high", "what": "w", "why_open": "y",
+                       "disposition": "d", "blocking": False, "approval": None}
+            e.update(over)
+            if e["blocking"] is False and e["approval"] == "auto":
+                e["approval"] = {"ref": "r", "digest": issue_digest(e), "note": "n"}
+            f = _d5 / f"{name}.json"
+            f.write_text(json.dumps([e]), encoding="utf-8")
+            return f
+
+        _r_ok = Report()
+        _ok_items = open_issues(_r_ok, _mk("ok", approval="auto"))
+        ck("正例：`blocking: false` + 内容指纹匹配的批准凭据 ⇒ 不作失败",
+           bool(_ok_items) and not _r_ok.problems, str(_r_ok.problems)[:90])
+
         _r6 = Report()
-        open_issues(_r6, _f1)
+        open_issues(_r6, _mk("blk", blocking=True))
         ck("反向自检：`blocking: true` ⇒ 拒推（这才是与已知违反态的**联锁**）",
            any("声明为阻断" in x for x in _r6.problems), str(_r6.problems)[:80])
+
+        _r_na = Report()
+        open_issues(_r_na, _mk("noapproval"))
+        ck("反向自检：`blocking: false` 却**没有**批准凭据 ⇒ 拒推"
+           "（免责不许是一个布尔开关）",
+           any("批准凭据" in x for x in _r_na.problems), str(_r_na.problems)[:90])
+
+        _bad_ap = {"ref": "r", "digest": "0" * 16, "note": "n"}
+        _r_mm = Report()
+        open_issues(_r_mm, _mk("mismatch", approval=_bad_ap))
+        ck("反向自检：批准凭据与条目内容**不匹配** ⇒ 拒推"
+           "（条目在批准后被改过，旧批准自动失效）",
+           any("不匹配" in x for x in _r_mm.problems), str(_r_mm.problems)[:90])
+
+        _r_cf = Report()
+        open_issues(_r_cf, _mk("conflict", blocking=True, approval=_bad_ap))
+        ck("反向自检：`blocking: true` 却带着批准凭据 ⇒ 拒推（登记自相矛盾）",
+           any("自相矛盾" in x for x in _r_cf.problems), str(_r_cf.problems)[:90])
+
         _f2 = _d5 / "b.json"
         _f2.write_text("[]", encoding="utf-8")
         _r7 = Report()
@@ -1313,6 +1544,8 @@ def main(argv: list[str] | None = None) -> int:
 
     # ---- P4 内容泄漏扫描 ----
     n_hit, n_allow, hits, soft, n_scanned, orphans = _scan(rep)
+    # ⭐ 空洞守卫：受检数为 0 ⇒ 硬失败（与 P1 同族；此前这一档没有这条）。
+    p4_verdict(rep, n_scanned, orphans is not None)
     if n_hit:
         _cap = 60
         rep.fail(f"P4 内容泄漏：**{n_hit} 处**命中（会被推上远端）\n"
