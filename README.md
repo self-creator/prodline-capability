@@ -32,6 +32,7 @@
 
 | 阶段 | 插件 | 能力 | 主要命令 |
 |---:|---|---|---|
+| 1 | `bootstrap` | **装机**：外部依赖清单 / 反向采集 / 分层装配计划 / 硬判据验收 | `bootstrap-probe` `bootstrap-plan` `bootstrap-verify` `bootstrap-collect` |
 | 5 | `infra-ops` | 托管运维：launcher / 幂等自愈 / 三类锁 / 只读体检 | `infra-status` `infra-ensure` |
 | 10 | `shot-h3` | 出片：H3 生成 → 超分 → 规整到红果规格 | `shot` |
 | 15 | `refs` | 参考图/参考音生产与探查（身份一致性的上游） | `refs-build` `refs-probe` |
@@ -58,9 +59,49 @@ python capability.py doctor                # 自检：路径 / 运行时 / 插�
 python capability.py dump-config           # 实际生效的装配配置与用到的层
 python capability.py info qc-gate          # 某个能力的详情 + 它的 README
 python capability.py run qc -- --all       # 执行某个能力登记的命令
+python capability.py run bootstrap-probe   # 本机基础设施体检（换机第一步）
 
 python tools/selftest_kernel.py            # 内核契约自测（9 条断言）
 ```
+
+---
+
+## 换机装配：从 GitHub 拉下来之后
+
+> 本仓库**只带得走能力代码**（约 1 MB）。跑起来还要约 380 GB 的外部软件与权重，
+> 它们**不在 git 里** —— 所以仓库里放了一张**声明式依赖清单**。
+
+```bash
+python capability.py run bootstrap-probe    # ① 看清这台机器缺什么（只读）
+python capability.py run bootstrap-plan     # ② 分层装配计划（可自动 / 须人工）
+python capability.py run bootstrap-verify   # ③ 验收：required 缺失即 rc=3
+python capability.py run bootstrap-collect  # ④ 反向采集本机真值，查清单是否漂移
+```
+
+**三层分级**（决定"自动"能自动到什么程度）：
+
+| layer | 含义 | 换机动作 |
+|---|---|---|
+| `bundled` | 仓库自带 | `git clone` 到手 |
+| `scriptable` | 有脚本 + 源可达 | 按 `--plan` 第 1 步跑（耗时主要在下载） |
+| `manual` | 凭据 / 超大包 / 系统设置 | **必须人工**，见 `--plan` 第 2 步 |
+
+**关键文件**：
+- `plugins/bootstrap/manifest.toml` —— 22 条外部依赖的**唯一真源**
+  （来源 URL / 实测版本 pin / 装到哪 / 体积 / **许可** / 装法 / 可执行判据 / 关联补丁）
+- `plugins/bootstrap/PATCHES.md` —— **我们对第三方软件做过的改动**。分清两类：
+  **改了上游代码**的（LatentSync 的 4 处）**重装后必须重打，漏一处就崩或联网挂**；
+  只是**用法/配置**的（VSR 的 import 顺序与 mkldnn 开关、ComfyUI 的量化 checkpoint）按文档用即可。
+- `plugins/bootstrap/assets/` —— 从 `D:\soft\*` 与 `<CODE>\*` **收拢回来的重建脚本**
+  （`install.bat` / `_manual_install.py` / `_patch_insightface.py` / `push.py` / 交叉复检工具…）。
+  它们原本**一个都不在任何 git 仓库**，而 D 盘是租赁机数据盘、到期清空。
+
+**五态判据**（沿用本项目铁律「判不定的事不报 FAIL」）：
+`OK` / `MISSING` / `UNVERIFIED`（判不定，不算失败）/ `SERVICE_DOWN`（依赖在、服务没起）/
+`SKIP`。把 `SERVICE_DOWN` 单列，是为了不把"服务没开"误报成"环境不全"。
+
+⚠ **两个边界**：本清单不覆盖**项目内容**（成片/角色库/配音/编剧/分镜 —— 是产物不是能力），
+也不覆盖 **agent 知识**（`~/.workbuddy/skills/` 里的 8 个 skill）。二者换机都需另行携带。
 
 ---
 
@@ -87,6 +128,12 @@ python tools/selftest_kernel.py            # 内核契约自测（9 条断言）
 │   └── cli.py                命令注册表
 │
 ├── plugins/                ★ 一个能力 = 一个插件
+│   ├── bootstrap/            ★ 装机能力（唯一"非业务"插件）：
+│   │     manifest.toml         22 条外部依赖的唯一真源
+│   │     PATCHES.md            对第三方软件的改动台账
+│   │     probe.py              probe / plan / verify / collect
+│   │     assets/rebuild/       从 D:\soft\* 收拢的 11 个重建脚本
+│   │     assets/host-tools/    不在任何 git 仓库的基建件（备份工具、交叉复检）
 │   └── <name>/
 │       ├── plugin.json       元数据与依赖声明（加载器读的唯一契约）
 │       ├── index.py          apply(ctx, config)：登记服务/命令
@@ -138,3 +185,6 @@ python tools/selftest_kernel.py            # 内核契约自测（9 条断言）
 3. **标定文件随插件走，逐段台账留在项目侧**。阈值/锚点（身份锚点、兽锚点、画风基线模板）
    是判据参数，跟能力走；而 `_style_baseline.json`（逐段登记）、`_derived_state.json`
    （派生物 md5 登记）是**会随项目增长的运行记录**，留在项目工作区。
+4. **装配只在"未就位"时才是优势**。换机装配这套东西**不会让当前机器跑得更好** ——
+   它的价值全部兑现于"这台机器没了"的那一天。所以它天然容易被推迟，
+   也正因如此必须**把清单进 git 当作纪律**（依赖会变、补丁会加，清单跟不上就等于没有）。

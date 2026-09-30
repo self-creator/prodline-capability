@@ -1,0 +1,11 @@
+# LatentSync 本地部署 —— 版本约束（防止后续装包时被顶版本破坏）
+# 用法：uv pip install -r requirements.txt -c constraints.txt
+#
+# 起因（2026-09-28 实踩）：
+#  * albumentations 2.x 会要求 numpy>=2 -> 顶掉 torch/decord/mediapipe/onnxruntime 依赖的 1.26.4
+#  * onnx 1.23 需要 protobuf>=5 -> 与 mediapipe(需 <5) 冲突
+#  * opencv-python-headless 与 opencv-python 共用 cv2/ 目录，会互相覆盖
+numpy==1.26.4
+protobuf==4.25.3
+onnx==1.17.0
+opencv-python==4.9.0.80

@@ -12,6 +12,10 @@
 # 并在 doctor 里标注为「推断值」。换位置请设环境变量 PRODLINE_PROJECT。
 # project_root = "<PROJECTS>/<PROJECT>"
 
+# ---- 阶段  1 · 装机（外部依赖装配与验收） ----
+[plugins.bootstrap]
+enabled = true
+
 # ---- 阶段  5 · 托管运维（launcher / 自愈 / 体检） ----
 [plugins.infra-ops]
 enabled = true

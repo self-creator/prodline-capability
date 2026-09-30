@@ -1,0 +1,42 @@
+{
+  "name": "bootstrap",
+  "version": "1.0.0",
+  "title": "装机（外部依赖装配与验收）",
+  "description": "把这条产线装到任何一台 Windows 机器上：声明式外部依赖清单（来源/版本/路径/许可/补丁）+ 反向采集 + 分层装配计划 + 硬判据验收。回答「换台电脑能不能装回来」。",
+  "stage": 1,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [],
+  "commands": [
+    {
+      "name": "bootstrap-probe",
+      "summary": "对照清单检查本机基础设施现状（逐项：就位 / 缺失 / 判不定 / 服务未起）",
+      "script": "probe.py"
+    },
+    {
+      "name": "bootstrap-plan",
+      "summary": "生成换机装配计划：哪些能脚本自动、哪些必须人工",
+      "script": "probe.py"
+    },
+    {
+      "name": "bootstrap-verify",
+      "summary": "装配验收：required 项硬判据，明确缺失即非零退出",
+      "script": "probe.py"
+    },
+    {
+      "name": "bootstrap-collect",
+      "summary": "反向采集本机实测版本（commit / python / 工具版本）与清单 pin 对比",
+      "script": "probe.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "infra",
+    "provisioning"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "cross-check-hub",
+  "version": "2.2.0",
+  "description": "三模型交叉复检执行器（多维度专业评审版，fail-closed）",
+  "type": "module",
+  "main": "cross-check.mjs",
+  "scripts": {
+    "check": "node --check cross-check.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@tencent-ai/workbuddy-cloud-sdk": "^0.1.2-dev.1b37f73.202609222026"
+  }
+}
