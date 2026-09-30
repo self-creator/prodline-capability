@@ -1,0 +1,66 @@
+[
+  {
+    "id": "history-local-paths",
+    "severity": "high",
+    "what": "历史提交里含本机绝对路径与一个旧目录名（已推送到远端仓库）",
+    "why_open": "清除需要重写全部提交历史并强制推送，属需要窗口的高风险动作；用户已批准，待停线窗口执行",
+    "disposition": "① 出站闸门拦住**新增**泄漏；② 待窗口执行历史重写 + 强制推送；③ 执行前先做全量 bundle 备份",
+    "blocking": false
+  },
+  {
+    "id": "enum-vs-manifest-gap",
+    "severity": "medium",
+    "what": "非 Python 文件的枚举面没有与版本库清单对账（.py 已对账）",
+    "why_open": "对账要按后缀分档并处理「被忽略但会被推」的边角，本轮只做了 .py 这一档",
+    "disposition": "把对账扩到其余文本后缀，或改为对**全部**受检后缀统一对账",
+    "blocking": false
+  },
+  {
+    "id": "real-concurrency-timing",
+    "severity": "medium",
+    "what": "缺少真并发时序断言（只有受控失败注入与替换可替换对象）",
+    "why_open": "需要可控调度或独立进程施压的基础设施，本轮未建设",
+    "disposition": "补一个多进程施压用例；在此之前不声称并发安全性",
+    "blocking": false
+  },
+  {
+    "id": "path-coupling-debt",
+    "severity": "medium",
+    "what": "约一百余处写死的项目路径（12/14 个插件受影响），另有二十余处路径耦合被列为披露档",
+    "why_open": "改动会触及产线门禁本体的指纹与派生新鲜度，属停线窗口动作",
+    "disposition": "已在闸门逐次全量打印（藏起来的披露等于没有披露）；按插件分批迁移",
+    "blocking": false
+  },
+  {
+    "id": "judge-shape-name-driven",
+    "severity": "low",
+    "what": "「判据形状」义务由名字匹配触发，改名即脱离义务；名字不像判据的实现脚本只披露计数",
+    "why_open": "收窄到完全由自声明驱动会让既有那批脚本集体变成「未表态」而一次性全红",
+    "disposition": "已把自声明置于命名约定之前 + 每次运行与套件对账；后续把形状清单移入配置",
+    "blocking": false
+  },
+  {
+    "id": "allowlist-entropy-side-channel",
+    "severity": "low",
+    "what": "例外清单随仓出站，其「串摘要」对低熵目标可离线字典碰撞",
+    "why_open": "改成「按文件 + 行号」会让行号漂移使豁免静默失效，而假红与本项目列为最坏结果的漏报同级",
+    "disposition": "维持「文件 + 串摘要」，条目数受控、每条必须写明理由、每次运行全量打印",
+    "blocking": false
+  },
+  {
+    "id": "fingerprint-blind-spots",
+    "severity": "low",
+    "what": "无后缀锚点文件、符号链接目标、由变量拼出的环境变量名，仍不进入判据指纹",
+    "why_open": "静态上未必可定；强行纳入会把「改一句日志文案」也算成判据变更（伪红）",
+    "disposition": "已把声明的强度下调到与实现一致；连续多轮披露",
+    "blocking": false
+  },
+  {
+    "id": "thresholds-by-hand",
+    "severity": "low",
+    "what": "宽限期与超时两个阈值靠人维护，失配会造出两种误报",
+    "why_open": "阈值来源是外部观测（一次真实备份的耗时量级），无法自动推导",
+    "disposition": "两个阈值集中在一处定义并各带注释；改阈值需同步改自检里的示例值",
+    "blocking": false
+  }
+]

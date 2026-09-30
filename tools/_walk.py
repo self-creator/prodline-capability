@@ -40,10 +40,18 @@ def iter_py(root: Path, bases: tuple[str, ...] | None = None) -> list[Path]:
     `bases=None`  → 整棵树（`preflight` P1 用）；
     `bases=(...)` → 只扫这些子目录（`run_tests` 用 `("tools", "plugins")`）。
 
+    ⚠ `root` **必须是绝对路径**：相对路径会让结果随 cwd 漂移，而"结果随 cwd 变"
+      正是假绿/假红的温床（第十轮复检 · DeepSeek-4）。相对路径直接抛 `ValueError`。
+
     ⚠ 不存在的子目录直接跳过（不是错误）：`run_tests` 在临时样本树里可能只有其中一个。
       但"**一个都没扫到**"是不是错误，由调用方判 —— 本函数不做这个判断，
       否则会把"空仓库"和"枚举坏了"混成同一件事。
     """
+    root = Path(root)
+    if not root.is_absolute():
+        raise ValueError(
+            "iter_py 需要一个**绝对** root —— 相对路径会让枚举结果随 cwd 漂移"
+            f"（收到：{root}）。调用方请先 resolve。")
     out: list[Path] = []
     dirs = [root] if bases is None else [root / b for b in bases]
     for d in dirs:

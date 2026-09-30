@@ -238,19 +238,151 @@ def _tracked_files() -> list[Path] | None:
 #   ⇒ 本文件不再需要任何 `--rev` 模式；只保留一个 `tree_sha()` 供回执使用。
 
 
-def _git_out(*args: str) -> tuple[int, str]:
-    p = subprocess.run(("git", *args), cwd=str(ROOT), capture_output=True,
+def _git_out(*args: str, root: Path | None = None) -> tuple[int, str]:
+    p = subprocess.run(("git", *args), cwd=str(root or ROOT), capture_output=True,
                        text=True, encoding="utf-8", errors="replace")
     return p.returncode, (p.stdout or "")
 
 
-def tree_sha(rev: str = "HEAD") -> str:
+def tree_sha(rev: str = "HEAD", root: Path | None = None) -> str:
     """当前仓库 `rev` 对应**树的** sha（不是提交 sha）—— 作为"被检对象"的指纹。
 
     ⚠ 在**临时工作树**里调用时，`HEAD` 就是那个被检的提交 ⇒ 得到的就是它的树指纹。
     """
-    rc, out = _git_out("rev-parse", f"{rev}^{{tree}}")
+    rc, out = _git_out("rev-parse", f"{rev}^{{tree}}", root=root)
     return out.strip() if rc == 0 else ""
+
+
+def decide_verdict(rep: Report) -> str:
+    """三态结论。抽成函数是为了让自检能**直接喂它**一个只有 `unverified` 的报告，
+    断言"判不定 ⇒ 不通过"（第十轮复检 · DeepSeek-5：取值存在 ≠ 调用端 fail-closed）。"""
+    return ("fail" if rep.problems
+            else "unverified" if rep.unverified
+            else "pass")
+
+
+def authority_check(rep: Report, expect_tree: str, root: Path | None = None) -> str:
+    """权威口径的**可核对形式** ⇒ 返回 `"authority"` / `"worktree"`。
+
+    ⭐ 由来（第十轮复检 · DeepSeek-1 高）：此前"权威"只靠**调用方自觉**把根对象指向提交树
+      —— 那是把问题**转移**给调用方，而不是消除：同一命令在不同调用路径下判据不同，
+      且没有任何断言阻止误用非权威根。这里把它变成三条**程序可判**的条件，
+      任一条不成立就**不承认权威**（推送侧会据此拒收回执）：
+
+        ① 受检目录必须是 `git` 认定的工作树；
+        ② 必须是**一次干净检出**（相对 `HEAD` 无改动、无未跟踪文件）——
+           只有这样，"目录里的内容"与"那一棵提交树"才**严格等价**；
+           ⚠ 被 `.gitignore` 排除的项目侧配置不算脏（它们本来就不进提交）。
+        ③ 传入的期望树指纹必须等于现场重算的 `HEAD^{tree}` —— 防"把 A 的树当成 B 推"。
+
+      ⚠ 判不成立时**不抛异常**，而是记 `rep.fail` 并返回 `"worktree"`：
+        异常路径不得等于放行（同 P5 的处置口径）。
+    """
+    r = root or ROOT
+    if not expect_tree:
+        rep.fail("`--authority` 必须同时给出 `--expect-tree <HEAD 的 tree sha>` ——"
+                 "没有期望值就无从判断「受检的是不是那一份」，故不承认权威口径")
+        return "worktree"
+    rc, out = _git_out("rev-parse", "--is-inside-work-tree", root=r)
+    if rc != 0 or out.strip() != "true":
+        rep.fail("受检目录不是 `git` 工作树 ⇒ 无法证明它对应某棵提交树")
+        return "worktree"
+    rc, out = _git_out("status", "--porcelain", root=r)
+    if rc != 0:
+        rep.fail("取不到工作树状态 ⇒ 无法证明受检目录是干净检出")
+        return "worktree"
+    dirty = [ln for ln in out.splitlines() if ln.strip()]
+    if dirty:
+        rep.fail(f"受检目录**不是干净检出**（{len(dirty)} 项改动 / 未跟踪）⇒"
+                 f" 目录内容与提交树不等价，不承认权威口径；"
+                 f"受检对象与出站对象可能不是同一份：\n  "
+                 + "\n  ".join(dirty[:6]))
+        return "worktree"
+    now = tree_sha("HEAD", root=r)
+    if now != expect_tree:
+        rep.fail(f"期望树指纹与实际不符：期望 `{expect_tree[:12]}` / 实际 `{now[:12] or '取不到'}`"
+                 f" ⇒ 拒推（防「把 A 的树当成 B 推」）")
+        return "worktree"
+    rep.note(f"权威口径成立：干净检出 + 树指纹与期望值一致（`{now[:12]}`）")
+    return "authority"
+
+
+def open_issues(rep: Report, path: Path | None = None) -> list[dict] | None:
+    """读**已知未闭合项**登记表；返回 `None` = 读不到（**不等于**没有）。
+
+    ⭐ 由来（第十轮复检 · GLM-1 高）：历史提交里的本机路径属于"已知、已批准暂缓、
+      但尚未处理"的状态，而它与既有的"停线"档位**没有任何联锁** —— 于是它只活在
+      一次性的材料里，材料每次都是新写的，下一次出站不会有人再看到它。
+      ⇒ 把"已知未处理"做成**仓库内、每次出站都会打印**的登记表。每条要写清：
+      是什么 / 为什么现在不处理 / 谁在何时批准暂缓 / 是否阻断。
+      `blocking: true` ⇒ 直接拒推（这才是联锁，而不是一句说明）。
+
+    ⚠ 读不到登记表 = **UNVERIFIED**（拒推），不是"没有未闭合项"：
+      否则删掉这个文件就等于把所有已知问题一笔勾销 —— 那正是"把不可判读成没问题"。
+    """
+    p = path or KNOWN_ISSUES
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        rep.unv(f"读不到已知未闭合项登记表（`{p.name}`）：{exc} ⇒ 拒推"
+                f"（「读不到」不得读成「没有」）")
+        return None
+    if not isinstance(raw, list) or not raw:
+        rep.fail(f"已知未闭合项登记表格式不对（应为**非空** JSON 数组）⇒ 拒推"
+                 f"（空数组会被读成「一切已知问题都已处理」）")
+        return None
+    need = {"id", "severity", "what", "why_open", "disposition", "blocking"}
+    items: list[dict] = []
+    bad: list[str] = []
+    for e in raw:
+        if not isinstance(e, dict) or set(e) != need:
+            bad.append(str(e)[:80])
+            continue
+        if e["severity"] not in ("high", "medium", "low") or not isinstance(e["blocking"], bool):
+            bad.append(f"{e.get('id')}: severity/blocking 取值非法")
+            continue
+        if not str(e["why_open"]).strip() or not str(e["disposition"]).strip():
+            bad.append(f"{e.get('id')}: why_open / disposition 不得为空（空话等于没登记）")
+            continue
+        items.append(e)
+    if bad:
+        rep.fail("已知未闭合项登记表有条目不合规 ⇒ 拒推：\n  " + "\n  ".join(bad[:5]))
+        return None
+    blockers = [e for e in items if e["blocking"]]
+    if blockers:
+        rep.fail(f"登记表里有 **{len(blockers)} 条声明为阻断** 的未闭合项 ⇒ 拒推：\n  "
+                 + "\n  ".join(f"[{e['severity']}] {e['id']}：{e['what']}" for e in blockers[:5]))
+    for e in items:
+        rep.note(f"已知未闭合项 [{e['severity']}] `{e['id']}`：{e['what']}"
+                 f"　｜ 暂缓：{e['why_open']}　｜ 处置：{e['disposition']}")
+    return items
+
+
+def enum_reconcile(rep: Report, enumerated: list[Path]) -> None:
+    """把"枚举面"与"版本库清单"**对账**；缺口即拒推。
+
+    ⭐ 由来（第十轮复检 · GLM-3 中 / DeepSeek-3 中）："扫到 0 个即报错"只防**全空**，
+      不防**部分漏扫**；而"受检文件数 > 0"与树指纹都**发现不了**枚举面自身的漏扫。
+      ⇒ 凡**会被推上去**的 `.py`（`git ls-files --cached --others --exclude-standard`）
+        都必须出现在枚举结果里，少一个即拒推。
+      反向（枚举到但不在清单内，例如被忽略的文件）**不报错，只披露计数** ——
+      多扫不产生假绿，**少扫才产生**。
+    """
+    tracked = _tracked_files()
+    if tracked is None:
+        rep.unv("取不到版本库清单 ⇒ 无法与枚举面对账（拒推）")
+        return
+    want = {p.relative_to(ROOT).as_posix() for p in tracked if p.suffix.lower() == ".py"}
+    got = {p.relative_to(ROOT).as_posix() for p in enumerated}
+    missing = sorted(want - got)
+    extra = sorted(got - want)
+    if missing:
+        rep.fail(f"P1 枚举面与版本库清单**对不上**：清单里 {len(missing)} 个 `.py` 未被枚举到 ⇒"
+                 f" 拒推（枚举面漏扫是「看着扫了、其实没扫」，而且它**不会**让受检数变小到 0）：\n  "
+                 + "\n  ".join(missing[:10]))
+        return
+    rep.note(f"P1 枚举面已与版本库清单对账：{len(want)} 个 `.py` 全覆盖"
+             + (f"（另有 {len(extra)} 个不在清单内，仅披露）" if extra else ""))
 
 
 def _project_terms() -> tuple[dict[str, set[str]], str]:
@@ -456,14 +588,21 @@ def _sources(rep: Report) -> list[tuple[str, str]] | None:
         rep.unv("`git ls-files` 取不到 ⇒ **无法枚举会被推上去的文件**（拒推）")
         return None
     out: list[tuple[str, str]] = []
+    skipped: list[str] = []
     for f in files:
         if f.suffix.lower() not in TEXT_EXT:
             continue
         try:
             text = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        except OSError as exc:
+            # ⚠ 静默 `continue` 会把"没扫成"读成"干净"（第十轮复检 · DeepSeek-3 家族）：
+            #   文件在清单里、却没被读 ⇒ 它上面的内容**从未被检查**，而报告只会少一行。
+            skipped.append(f"{f.relative_to(ROOT).as_posix()}（{exc}）")
             continue
         out.append((f.relative_to(ROOT).as_posix(), text))
+    if skipped:
+        rep.unv(f"有 {len(skipped)} 个受检文件**读不动** ⇒ 本次扫描不完整（拒推）："
+                f"{'；'.join(skipped[:3])}")
     return out
 
 
@@ -689,8 +828,12 @@ def _probe_untracked_enum(lister=None) -> bool:
 # · `at`：生成时刻，调用方据此判"这份回执是不是本次的"。
 RECEIPT_KEYS = {"run_id", "tree_sha", "files_scanned", "verdict", "mode", "at"}
 
+# 已知未闭合项登记表（仓库内、随每次出站打印与判定）。见 `open_issues()` 的由来。
+KNOWN_ISSUES = HERE / "known_open_issues.json"
 
-def write_receipt(path: str, *, run_id: str, n_scanned: int, verdict: str) -> None:
+
+def write_receipt(path: str, *, run_id: str, n_scanned: int, verdict: str,
+                  mode: str = "worktree") -> None:
     """把**被检对象指纹**写成 JSON 回执；写不出去时抛 `OSError`（调用方按拒推处理）。
 
     ⭐ 为什么需要（第八轮复检 · GLM#2）：
@@ -698,13 +841,15 @@ def write_receipt(path: str, *, run_id: str, n_scanned: int, verdict: str) -> No
       一个 `sys.exit(0)` 的桩照样能打印它。⇒ 回执写入被检对象的 **tree sha**
       （`git rev-parse HEAD^{tree}`），推送侧**自己**重算同一个值并比对。
       第九轮再补一层：回执还要带回调用方给的 `run_id`，把"这一份"绑到"这一次运行"。
+      第十轮再补一层：`mode` —— **只有 `authority` 才被推送侧接受**。
+      这条把"权威性靠调用方自觉"变成了"**推送侧拒绝非权威回执**"（DeepSeek-1 高）。
     """
     payload = {
         "run_id": run_id,
         "tree_sha": tree_sha("HEAD"),
         "files_scanned": int(n_scanned),
         "verdict": verdict,
-        "mode": "worktree",
+        "mode": mode,
         "at": datetime.datetime.now().isoformat(timespec="seconds"),
     }
     Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2),
@@ -989,6 +1134,115 @@ def cmd_selftest() -> int:
     ck("反例配对：有语法错 ⇒ 报失败（守卫没把真判据挤掉）",
        any("解析不了" in x for x in _r2.problems), str(_r2.problems)[:90])
 
+    # ---- 12) 三态判决：**判不定必须传导为"不通过"**，且三态互不相同 ----
+    #   第十轮复检 · DeepSeek-5：取值存在 ≠ 调用端 fail-closed。光有 `unverified`
+    #   这个取值不够，要断言它真的**不会**被读成通过。
+    _vpass, _vunv, _vfail = Report(), Report(), Report()
+    _vunv.unv("示例：扫描面取不到")
+    _vfail.fail("示例：硬失败")
+    _tri = (decide_verdict(_vpass), decide_verdict(_vunv), decide_verdict(_vfail))
+    ck("三态判决各司其职：pass / unverified / fail",
+       _tri == ("pass", "unverified", "fail"), str(_tri))
+    ck("反向自检：**判不定不是通过**（否则 unverified 会被读成放行）",
+       decide_verdict(_vunv) != "pass" and decide_verdict(_vunv) != decide_verdict(_vpass))
+    ck("反向自检：三态**互不相同**（能区分才是真的能区分）", len(set(_tri)) == 3)
+
+    # ---- 13) 枚举面 ⇄ 版本库清单**对账**（只防"全空"不够，要防"部分漏扫"）----
+    _r3 = Report()
+    enum_reconcile(_r3, iter_py(ROOT))
+    ck("对账正例：枚举面覆盖全部入库 `.py` ⇒ 不报失败", not _r3.problems, str(_r3.problems)[:90])
+    _r4 = Report()
+    enum_reconcile(_r4, [])          # 注入：一个都没枚举到
+    ck("反向自检：枚举面漏掉清单里的 `.py` ⇒ 报失败（部分漏扫可判红）",
+       any("对不上" in x for x in _r4.problems), str(_r4.problems)[:90])
+
+    # ---- 14) 已知未闭合项登记表：**读不到 ≠ 没有**；blocking 才是联锁 ----
+    _r5 = Report()
+    _items = open_issues(_r5)
+    ck("登记表：本仓登记表可读且逐条打印（已知未处理的部分每次出站可见）",
+       bool(_items) and not _r5.problems and len(_r5.notes) >= 1,
+       f"条目 {len(_items or [])} / problems {len(_r5.problems)}")
+    with tempfile.TemporaryDirectory() as _td5:
+        _d5 = Path(_td5)
+        _e1 = {"id": "x", "severity": "high", "what": "w",
+               "why_open": "y", "disposition": "d", "blocking": False}
+        _f1 = _d5 / "a.json"
+        _f1.write_text(json.dumps([{**_e1, "blocking": True}]), encoding="utf-8")
+        _r6 = Report()
+        open_issues(_r6, _f1)
+        ck("反向自检：`blocking: true` ⇒ 拒推（这才是与已知违反态的**联锁**）",
+           any("声明为阻断" in x for x in _r6.problems), str(_r6.problems)[:80])
+        _f2 = _d5 / "b.json"
+        _f2.write_text("[]", encoding="utf-8")
+        _r7 = Report()
+        open_issues(_r7, _f2)
+        ck("反向自检：**空数组** ⇒ 拒推（空表会被读成「已知问题都已处理」）",
+           bool(_r7.problems), str(_r7.problems)[:80])
+        _f3 = _d5 / "c.json"
+        _f3.write_text(json.dumps([{"id": "x"}]), encoding="utf-8")
+        _r8 = Report()
+        open_issues(_r8, _f3)
+        ck("反向自检：条目**字段不全** ⇒ 拒推（缺字段的登记不是登记）",
+           bool(_r8.problems), str(_r8.problems)[:80])
+        _r9 = Report()
+        open_issues(_r9, _d5 / "not_there.json")
+        ck("反向自检：登记表**读不到** ⇒ 判不定（不是「没有未闭合项」）",
+           bool(_r9.unverified) and not _r9.problems, str(_r9.unverified)[:80])
+
+    # ---- 15) 权威口径：**可被程序拒绝**（不是靠调用方自觉）----
+    #   第十轮复检 · DeepSeek-1 高：同一命令在不同调用路径下判据不同，且没有断言
+    #   阻止误用非权威根。这里在**临时 git 仓库**上逐条验证三个条件。
+    with tempfile.TemporaryDirectory() as _td6:
+        _repo = Path(_td6)
+
+        def _g(*a: str) -> None:
+            subprocess.run(("git", "-c", "user.name=t", "-c", "user.email=t@e", *a),
+                           cwd=str(_repo), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+
+        _g("init", "-q")
+        (_repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+        _g("add", "-A")
+        _g("commit", "-q", "-m", "init")
+        _t6 = tree_sha("HEAD", root=_repo)
+        _ra = Report()
+        _m1 = authority_check(_ra, _t6, root=_repo)
+        ck("权威口径：干净检出 + 期望树指纹一致 ⇒ 承认（authority）",
+           _m1 == "authority" and not _ra.problems, f"{_m1} / {_ra.problems}")
+        (_repo / "b.py").write_text("y = 2\n", encoding="utf-8")     # 未跟踪 ⇒ 脏
+        _rb2 = Report()
+        _m2 = authority_check(_rb2, _t6, root=_repo)
+        ck("反向自检：有未跟踪文件 ⇒ **不**承认权威（目录与提交树不等价）",
+           _m2 == "worktree" and bool(_rb2.problems), f"{_m2} / {_rb2.problems}")
+        (_repo / "b.py").unlink()
+        _rc3 = Report()
+        _m3 = authority_check(_rc3, "0" * 40, root=_repo)
+        ck("反向自检：期望树指纹不符 ⇒ **不**承认权威（防「把 A 的树当成 B 推」）",
+           _m3 == "worktree" and bool(_rc3.problems), f"{_m3} / {_rc3.problems}")
+        _rd = Report()
+        _m4 = authority_check(_rd, "", root=_repo)
+        ck("反向自检：没给期望树指纹 ⇒ **不**承认权威（缺期望值就无从判断比的是哪一份）",
+           _m4 == "worktree" and bool(_rd.problems), f"{_m4} / {_rd.problems}")
+
+    # ---- 16) 枚举入口：**相对 root 必须被拒**，且结果与 cwd 无关 ----
+    #   第十轮复检 · DeepSeek-4：相对路径方案对 cwd 有隐式依赖，必须变成显式约束。
+    try:
+        iter_py(Path("."))
+        _rel_raised = False
+    except ValueError:
+        _rel_raised = True
+    ck("枚举：**相对** root 被拒（否则结果随 cwd 漂移）", _rel_raised)
+    _sub = subprocess.run(
+        [sys.executable, "-c",
+         "import sys;from pathlib import Path;sys.path.insert(0,sys.argv[1]);"
+         "from _walk import iter_py;print(len(iter_py(Path(sys.argv[2]))))",
+         str(HERE), str(ROOT)],
+        cwd=tempfile.gettempdir(), capture_output=True, text=True,
+        encoding="utf-8", errors="replace")
+    ck("枚举：换个工作目录跑，计数一致（cwd 无关）",
+       _sub.returncode == 0 and _sub.stdout.strip() == str(len(iter_py(ROOT))),
+       f"rc={_sub.returncode} out={_sub.stdout.strip()} err={_sub.stderr.strip()[-70:]}")
+
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0
 
@@ -1003,6 +1257,11 @@ def main(argv: list[str] | None = None) -> int:
                          "供推送侧**独立重算并比对**（防「桩成直接成功」）")
     ap.add_argument("--run-id", default="",
                     help="本次运行的随机串；写进回执，供推送侧核对「这份回执是本次的」")
+    ap.add_argument("--authority", action="store_true",
+                    help="声明本次是**权威扫描**：要求受检目录是一次干净检出，"
+                         "且 `--expect-tree` 与现场重算的树指纹一致；不成立即不承认（拒推）")
+    ap.add_argument("--expect-tree", default="",
+                    help="调用方认为「将要推上去的那棵树」的指纹（40 位）。与 `--authority` 配对。")
     args = ap.parse_args(argv)
 
     if args.selftest:
@@ -1011,6 +1270,14 @@ def main(argv: list[str] | None = None) -> int:
     rep = Report()
     if not args.quiet:
         print(f"═══ 推送前预检 ═══　仓库 {ROOT}")
+
+    # ---- P0 权威口径（可被程序拒绝，而不是靠调用方自觉）----
+    mode = authority_check(rep, args.expect_tree) if args.authority else "worktree"
+    if not args.quiet and not args.authority:
+        print("  · 口径：**工作树**（未声明权威）。推送侧只接受 `mode=authority` 的回执。")
+
+    # ---- P0b 已知未闭合项（登记表随每次出站打印；blocking 条目直接拒推）----
+    open_issues(rep)
 
     # ---- P1 语法 ----
     # ⚠ 全部五项检查都以 `ROOT` 为对象；"权威口径"由调用方把 ROOT 指向提交树来实现。
@@ -1029,6 +1296,8 @@ def main(argv: list[str] | None = None) -> int:
     # ⭐ 结论（含"扫到 0 个即硬失败"的空洞守卫）走 `p1_verdict` —— 抽出来是为了让自检
     #   能直接喂它空清单，否则这条守卫永远没被验证过。
     p1_verdict(rep, py_files, bad_syntax)
+    # ⭐ 与版本库清单**对账**：只防全空不够，还要防**部分漏扫**（第十轮 GLM-3 / DeepSeek-3）。
+    enum_reconcile(rep, py_files)
 
     # ---- P2 断链 ----
     _run_script("tools/check_refs.py", rep, "P2 交叉引用断链")
@@ -1098,9 +1367,7 @@ def main(argv: list[str] | None = None) -> int:
     for p in rep.problems:
         print(f"  ✗ {p}")
 
-    verdict = ("fail" if rep.problems
-               else "unverified" if rep.unverified
-               else "pass")
+    verdict = decide_verdict(rep)
 
     # ---- P6 回执（`--receipt`）：把「我扫的是哪一棵树」变成**可核对的凭据** ----
     # ⭐ 由来（第八轮复检 · GLM#2）：光有"输出里带标记"仍是**自声明** —— 标记没绑定
@@ -1109,7 +1376,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.receipt:
         try:
             write_receipt(args.receipt, run_id=args.run_id,
-                          n_scanned=n_scanned, verdict=verdict)
+                          n_scanned=n_scanned, verdict=verdict, mode=mode)
         except OSError as exc:
             print(f"\n✗ `--receipt` 写不出去（{exc}）⇒ **拒推**"
                   f"（推送侧无法核对被检对象 ⇒ 等同没有权威扫描）")
