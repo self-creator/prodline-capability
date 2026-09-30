@@ -163,6 +163,11 @@ EXPECTED_REMOTE_PATH = f"{OWNER}/{REPO_NAME}.git"
 # 演练需要它（临时裸库当远端），但那是**显式传参**开出来的，不是改这个默认值。
 ALLOW_LOCAL_REMOTE = False
 
+# ⭐ 推送前预检**必须**在输出里带的判据标记（与 `tools/preflight.py` 的 `VERDICT_MARK` 同值）。
+#    ⚠ 同一条事实只允许一处定义、但**跨进程**无法共享常量，故此处是"跨进程的契约值"：
+#      两边都得改才行 —— 所以这条本身也要有断言（见自检里"桩掉预检"那一组）。
+PREFLIGHT_MARK = "PREFLIGHT-VERDICT"
+
 # 能力仓库必须有的标记（缺任一 → 说明 REPO 指错了地方）
 CAPABILITY_MARKERS = ("capability.py", "kernel/context.py", "plugins", "cordis.toml")
 # 一旦出现就说明"这不是能力仓库"的后缀
@@ -451,6 +456,15 @@ def run_preflight() -> tuple[int, str]:
     tail = "\n".join((r.stdout or "").strip().splitlines()[-20:])
     if r.returncode != 0:
         return 7, f"预检未通过（rc={r.returncode}）⇒ 拒推\n{tail}"
+    # ⭐ **判据标记**：出站路径上的预检必须**可被第三方核对"真的跑完了"**。
+    #    由来（第七轮复检 · DeepSeek#2，高）："预检非 0 即拒推"只是一句**声明** ——
+    #    若这个文件被替换成 `sys.exit(0)` 的桩、或被跳过，声明照样成立而检查并未发生。
+    #    这正是本项目反复栽的"声称 vs 实际"。⇒ 要求输出里带固定标记，缺即拒推：
+    #    把"预检被桩掉/被改写"从「看不出来」变成「当场失败」。
+    if PREFLIGHT_MARK not in (r.stdout or ""):
+        return 7, (f"预检**跑完了但输出里没有判据标记**（`{PREFLIGHT_MARK}`）⇒ 拒推。\n"
+                   f"含义：这个脚本可能被替换成了「直接成功返回」的桩，或中途被跳过 ——\n"
+                   f"两种情况都等于**检查没有发生**。\n{tail}")
     return 0, tail
 
 
@@ -729,6 +743,13 @@ def _selftest_guard(ck) -> None:
         # ⭐ 演练需要一个**本地**裸库当远端：这是**显式开出来的演练条件**，
         #   不是把生产判据改宽 —— 生产默认（False）在 ④ 末尾有反向自检兜着。
         ALLOW_LOCAL_REMOTE = True
+        # 预检的三种桩（值从常量派生，不另抄字面量）：
+        #   _STUB_OK       真预检的等价物（带判据标记 + rc=0）→ 主流程继续走推送
+        #   _STUB_BARE_OK  **被桩成"直接成功"**（rc=0 但无标记）→ 必须被拒（这条是本轮新增）
+        #   _STUB_FAIL     rc=1 → 必须被拒
+        _STUB_OK = f"import sys\nprint({PREFLIGHT_MARK!r})\nsys.exit(0)\n"
+        _STUB_BARE_OK = "import sys\nsys.exit(0)\n"
+        _STUB_FAIL = "import sys\nsys.exit(1)\n"
         # 静音副作用：不写真实 push.log、不把远端改回 GitHub（否则演练会真的推到生产远端！
         # ⚠ 这一步是本自检能安全存在的前提，不是"为了好看"）。
         log = lambda *_a, **_k: None
@@ -752,8 +773,9 @@ def _selftest_guard(ck) -> None:
         # （真预检要扫整个仓库，临时仓库里没有它 —— 缺了会走"工具缺失拒推"分支，
         #   那样 ②③ 两条用例就测不到推送路径了。）
         (work / "tools").mkdir(parents=True, exist_ok=True)
-        (work / "tools" / "preflight.py").write_text("import sys\nsys.exit(0)\n",
-                                                     encoding="utf-8")
+        # ⚠ 桩**必须打印判据标记**：标记由常量派生（不另抄一份值），
+        #   否则"桩掉预检"的用例与这里的桩会各自用一份字面量、早晚漂移。
+        (work / "tools" / "preflight.py").write_text(_STUB_OK, encoding="utf-8")
         git("add", "-A")
         git("commit", "-q", "-m", "first")
         git("remote", "add", "origin", str(bare))
@@ -885,8 +907,7 @@ def _selftest_guard(ck) -> None:
                 p.write_text("x\n", encoding="utf-8")
         (work2 / "README.md").write_text("v1\n", encoding="utf-8")
         (work2 / "tools").mkdir(parents=True, exist_ok=True)
-        (work2 / "tools" / "preflight.py").write_text("import sys\nsys.exit(0)\n",
-                                                      encoding="utf-8")
+        (work2 / "tools" / "preflight.py").write_text(_STUB_OK, encoding="utf-8")
         git("add", "-A")
         git("commit", "-q", "-m", "first")
         git("remote", "add", "origin", str(root / "does-not-exist.git"))
@@ -911,7 +932,7 @@ def _selftest_guard(ck) -> None:
         #       光看源码里调用了 preflight 不算数（那正是本项目反复栽的"声称 vs 实际"）。
         REPO = work
         pfp = work / "tools" / "preflight.py"
-        pfp.write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+        pfp.write_text(_STUB_FAIL, encoding="utf-8")
         mm = work / "later.md"
         mm.write_text("v3\n", encoding="utf-8")
         os.utime(mm, (old, old))
@@ -938,6 +959,29 @@ def _selftest_guard(ck) -> None:
         rc_no = main()
         ck("预检工具缺失 → 仍拒推 rc=7（fail-closed，不是静默跳过）",
            rc_no == 7, f"rc={rc_no}")
+
+        # ---- ⑨ 预检被**桩成"直接成功"**：rc=0 但没有判据标记 ⇒ 仍须拒推 ----
+        #     ⭐ 第七轮复检（DeepSeek#2，高）要的正是这条：只声称"预检缺失即拒推"
+        #       是不够的 —— 一个被替换成 `sys.exit(0)` 的桩**不缺**，且"成功"，
+        #       于是"检查没发生"被读成"检查通过"。标记把这种情况变成当场失败。
+        pfp.write_text(_STUB_BARE_OK, encoding="utf-8")
+        mm2 = work / "later2.md"
+        mm2.write_text("v4\n", encoding="utf-8")
+        os.utime(mm2, (old, old))
+        head_b4 = local_head()
+        cnt_b4 = _bare_count(bare)
+        rc_bare = main()
+        ck("预检被桩成「直接成功」（rc=0 但无判据标记）⇒ **拒推 rc=7**",
+           rc_bare == 7, f"rc={rc_bare}")
+        ck("反向自检：标记缺失时**远端与本地都没动**（不是先推了再报错）",
+           remote_head() == head_b4 and local_head() == head_b4
+           and _bare_count(bare) == cnt_b4,
+           f"远端 {remote_head()[:8]} / 本地 {local_head()[:8]}")
+        pfp.write_text(_STUB_OK, encoding="utf-8")
+        rc_ok2, _o2 = run_preflight()
+        ck("反向自检：把**带标记**的桩放回去 → 预检放行"
+           "（证明上一条不是「什么都拒」的恒真守卫）",
+           rc_ok2 == 0, f"rc={rc_ok2}")
     finally:
         REPO, REMOTE, BRANCH, STATE, LOCATED, LOCATE_SOURCE, ALLOW_LOCAL_REMOTE = real
         log, rotate_log, ensure_remote = real_log, real_rotate, real_ensure

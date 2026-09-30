@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+# not-a-test: 停线窗口的一次性补丁执行器 —— 落地即完成，无判据语义
 """停线窗口补丁 —— 统一锁判据与格式（第 1+2 项）。
 
 **为什么必须停线**：本脚本改的是 `run_queue.py`（正在跑）与 `_restart_service.py`

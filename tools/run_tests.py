@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+# regression: selftest
 """全量回归的**唯一入口** —— 判据由仓库自己发现自己，不靠人手维护清单。
 
 为什么要它（2026-10-01 实测踩到）
@@ -51,13 +52,27 @@ ROOT = capability_root()
 HEAD_LINES = 25
 _MARK = re.compile(r"^#\s*regression:\s*(direct|selftest)\s*$")
 _INTERP_MARK = re.compile(r"^#\s*interpreter:\s*([A-Za-z_][A-Za-z0-9_]*)\s*$")
+# `# not-a-test: <理由>` —— 显式声明"这不是判据"。**理由不能为空**：
+# 空的理由就是静默豁免（"我说它不是判据"这句话本身没有任何可核对的内容）。
+_NOT_A_TEST = re.compile(r"^#\s*not-a-test:\s*(.*)$")
 _NAME_CONV = re.compile(r"^(?:_test_.+|selftest_.+)\.py$")
+
+# ⭐ 发现面的**强制声明域**：`tools/` 的**顶层** .py 必须二选一 ——
+#   要么是判据（自声明或命名约定），要么显式写 `# not-a-test: 理由`。
+#   由来（第七轮复检 · DeepSeek #4 / GLM 建议 3）：改成自动发现之后，
+#   发现面自检只覆盖"套件为空 / 关键判据缺席"，**证明不了"新增判据必然被发现"** ——
+#   一个没写声明、名字也不合约定的新判据，会**静默缺席**，而漏跑一个判据的输出
+#   与"全部通过"逐字相同。
+#   ⚠ 边界（如实）：只管 `tools/` 顶层。`plugins/` 下八十余个实现脚本（索引/库/门禁本体）
+#     逐个声明不现实，那里仍只**披露计数**。这是覆盖面与可维护性的取舍，不是"已完备"。
+_ENFORCE_TOP = ("tools",)
 
 # 上线路径上的判据**必须**真的在跑：它们缺席要**响**，不能静默从套件里消失。
 # （这是"下限"不是"定义"——新增判据靠发现，不靠往这里加行。）
 REQUIRED = (
     "tools/preflight.py",
     "tools/check_refs.py",
+    "tools/run_tests.py",
     "plugins/bootstrap/assets/host-tools/repo-backup/push.py",
 )
 
@@ -95,28 +110,47 @@ class Judge:
         self.by_name = by_name
 
 
-def discover() -> tuple[list[Judge], list[str]]:
+def discover(base: Path | None = None) -> tuple[list[Judge], list[str], list[str], list[str]]:
+    """扫仓库发现判据。
+
+    返回 `(判据, 未声明为判据也未声明为非判据的, 声明了非判据但**理由为空**的, 其余非判据)`。
+    后两项都由调用方**当成错误**处理 —— 它们代表"有人没表态"，而不是"我们已确认它不是判据"。
+    """
+    root = base or ROOT
     judges: list[Judge] = []
+    undeclared: list[str] = []
+    empty_reason: list[str] = []
     others: list[str] = []
-    for base in ("tools", "plugins"):
-        for p in sorted((ROOT / base).rglob("*.py")):
+    for base_name in ("tools", "plugins"):
+        d = root / base_name
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*.py")):
             if "__pycache__" in p.parts or ".git" in p.parts:
                 continue
-            rel = p.relative_to(ROOT).as_posix()
+            rel = p.relative_to(root).as_posix()
             comments = _head_comments(p)
             mark = interp = None
+            none_reason: str | None = None
             for c in comments:
                 if (m := _MARK.match(c)):
                     mark = m.group(1)
                 if (mi := _INTERP_MARK.match(c)):
                     interp = mi.group(1)
+                if (mn := _NOT_A_TEST.match(c)):
+                    none_reason = mn.group(1)
             if mark:
                 judges.append(Judge(rel, mark == "selftest", interp, False))
             elif _NAME_CONV.match(p.name):
                 judges.append(Judge(rel, False, interp, True))
+            elif none_reason is not None:
+                # 声明了"非判据"却没写理由 ⇒ 静默豁免，与没声明同样报错
+                (empty_reason if not none_reason.strip() else others).append(rel)
             else:
-                others.append(rel)
-    return judges, others
+                parts = Path(rel).parts
+                (undeclared if (len(parts) == 2 and parts[0] in _ENFORCE_TOP)
+                 else others).append(rel)
+    return judges, undeclared, empty_reason, others
 
 
 def _load_proj() -> tuple[object | None, str]:
@@ -174,14 +208,109 @@ def run_one(j: Judge, py: str, timeout: int) -> tuple[int, str]:
     return r.returncode, " ｜ ".join(tail[-2:])[:160]
 
 
+def cmd_selftest() -> int:
+    """给**发现面**自己做体检 —— 四条分类规则每条都要能证明它会判对，也会判错。
+
+    ⭐ 为什么必须有（第七轮复检 · DeepSeek #4 / GLM 建议 3）：
+      "判据改为自动发现"本身也是一个判据。它若只认自声明，那么**忘了声明**的新判据
+      会静默缺席 —— 而漏跑一个判据的输出与"全部通过"**逐字相同**。
+      ⇒ 这里在**临时目录**里造出四种样本（不碰真实仓库），逐条断言分类结果。
+    """
+    import tempfile
+
+    ok = bad = 0
+
+    def ck(name: str, cond: bool, extra: str = "") -> None:
+        nonlocal ok, bad
+        if cond:
+            ok += 1
+            print(f"  ✓ {name}")
+        else:
+            bad += 1
+            print(f"  ✗ {name}　{extra}")
+
+    print("═══ run_tests 发现面自检 ═══")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "tools").mkdir()
+        (root / "plugins").mkdir()
+
+        def w(rel: str, header_lines: list[str], body: str = "print('hi')\n") -> None:
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("# -*- coding: utf-8 -*-\n" + "".join(
+                ln + "\n" for ln in header_lines) + body, encoding="utf-8")
+
+        w("tools/self_declared.py", ["# regression: direct"])
+        w("tools/self_selftest.py", ["# regression: selftest"])
+        w("tools/_test_by_name.py", [])                       # 命名约定
+        w("tools/selftest_named.py", [])                      # 命名约定
+        w("tools/declared_not.py", ["# not-a-test: 一次性迁移脚本，无判据语义"])
+        w("tools/declared_not_empty.py", ["# not-a-test:"])   # 空理由 ⇒ 必须报
+        w("tools/never_said_anything.py", [])                 # 无声明 ⇒ 必须报
+        w("tools/doc_only.py", [])                            # 只在**文档字符串**里提标记
+        (root / "tools" / "doc_only.py").write_text(
+            '"""示例：本文件如果写 regression: direct 会怎样（这里只是**举例**）。"""\n'
+            "print('hi')\n", encoding="utf-8")
+        w("plugins/whatever.py", [])                          # plugins 下不强制
+
+        judges, undeclared, empty_reason, others = discover(base=root)
+        rels = {j.rel for j in judges}
+
+        ck("① 自声明 direct → 判据、且不走 selftest 模式",
+           "tools/self_declared.py" in rels
+           and not next(j for j in judges if j.rel == "tools/self_declared.py").selftest)
+        ck("② 自声明 selftest → 判据、走 --selftest 模式",
+           next((j for j in judges if j.rel == "tools/self_selftest.py"), None) is not None
+           and next(j for j in judges if j.rel == "tools/self_selftest.py").selftest)
+        ck("③ 命名约定（_test_ / selftest_）→ 判据、并标记为「靠约定进来」",
+           {"tools/_test_by_name.py", "tools/selftest_named.py"} <= rels
+           and all(next(j for j in judges if j.rel == r).by_name
+                   for r in ("tools/_test_by_name.py", "tools/selftest_named.py")))
+        ck("④ `# not-a-test: 理由` → **不是**判据，也不报错",
+           "tools/declared_not.py" in others
+           and "tools/declared_not.py" not in undeclared)
+        ck("⑤ 反向自检：**没声明**的 tools 顶层脚本必须被报出来（否则漏跑无声）",
+           "tools/never_said_anything.py" in undeclared)
+        ck("⑥ 反向自检：`# not-a-test:` **理由为空**必须被报出来（空理由 = 静默豁免）",
+           "tools/declared_not_empty.py" in empty_reason)
+        ck("⑦ 反向自检：**文档字符串里**提标记不算声明"
+           "（用词法记号取真注释，不扫原文）",
+           "tools/doc_only.py" in undeclared)
+        ck("⑧ 边界如实：`plugins/` 下的实现脚本不强制声明（只披露）",
+           "plugins/whatever.py" in others and "plugins/whatever.py" not in undeclared)
+
+        # 反向自检的**反向**：以上每条都依赖 discover 真的在分类，而不是恒定返回同一组
+        ck("⑨ 反向自检：分类结果**非空且分得开**（不是「什么都判成判据」）",
+           len(judges) >= 4 and len(undeclared) == 2 and len(empty_reason) == 1,
+           f"判据 {len(judges)} / 未声明 {len(undeclared)} / 空理由 {len(empty_reason)}")
+
+    # ---- 真实仓库上的两条：套件非空 + 上线路径判据在册 ----
+    real, r_und, r_empty, _ = discover()
+    ck("真实仓库：发现到的判据非空（空套件会让「全绿」变成空话）", len(real) > 0, str(len(real)))
+    ck("真实仓库：上线路径判据全部在册（缺席必须响）",
+       not [r for r in REQUIRED if r not in {j.rel for j in real}],
+       str([r for r in REQUIRED if r not in {j.rel for j in real}]))
+    ck("真实仓库：没有未表态的 tools 顶层脚本", not r_und and not r_empty,
+       "未声明 " + str(r_und) + " / 空理由 " + str(r_empty))
+
+    print(f"\n通过 {ok} ／ 失败 {bad}")
+    return 1 if bad else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="run_tests.py", description="全量回归（自动发现判据）")
     ap.add_argument("--list", action="store_true", help="只列出发现的判据，不运行")
     ap.add_argument("--timeout", type=int, default=900, help="单条判据超时秒数（默认 900）")
     ap.add_argument("--filter", default="", help="只跑路径含该子串的判据（排查用）")
+    ap.add_argument("--selftest", action="store_true",
+                    help="给**发现面**自己做体检（自声明/命名约定/未声明/空理由 是否真的判得对）")
     args = ap.parse_args(argv)
 
-    judges, others = discover()
+    if args.selftest:
+        return cmd_selftest()
+
+    judges, undeclared, empty_reason, others = discover()
     if args.filter:
         judges = [j for j in judges if args.filter in j.rel]
     if args.list:
@@ -189,7 +318,8 @@ def main(argv: list[str] | None = None) -> int:
             how = "selftest" if j.selftest else "direct"
             print(f"  {j.rel}  [{how}{' / ' + j.interp if j.interp else ''}]"
                   f"{'（按文件名约定）' if j.by_name else ''}")
-        print(f"\n共 {len(judges)} 个判据；未纳入回归 {len(others)} 个 .py")
+        print(f"\n共 {len(judges)} 个判据；未纳入回归 {len(others)} 个 .py"
+              f"；**未表态** {len(undeclared)} 个")
         return 0
 
     print("=" * 78)
@@ -197,7 +327,21 @@ def main(argv: list[str] | None = None) -> int:
     print("=" * 78)
     proj, proj_err = _load_proj()
 
-    # ---- 发现面的自检：套件为空 / 必需判据缺席，都必须**响** ----
+    # ---- 发现面的自检一：没人表过态的脚本，必须**响** ----
+    # ⚠ 这是第七轮复检（DeepSeek #4 / GLM 建议 3）指出的漏跑面：
+    #   "自动发现"若只认自声明，那么**忘了声明**的新判据会静默缺席 ——
+    #   而漏跑一个判据的输出与"全部通过"逐字相同。
+    #   ⇒ `tools/` 顶层强制二选一：判据，或 `# not-a-test: <理由>`（理由不得为空）。
+    if undeclared or empty_reason:
+        print("✗ 有脚本**没表态**（既不是判据、也没声明不是判据）：")
+        for r in undeclared:
+            print(f"    {r}   ← 补 `# regression: direct|selftest` 或 `# not-a-test: <理由>`")
+        for r in empty_reason:
+            print(f"    {r}   ← `# not-a-test:` 的理由是**空的**（空理由 = 静默豁免）")
+        print("  ⇒ 拒判：不表态就无法区分「它不是判据」与「我忘了声明」")
+        return 3
+
+    # ---- 发现面的自检二：套件为空 / 必需判据缺席 ----
     if not judges:
         print("✗ 发现到 0 个判据 —— 这不是通过，是发现规则坏了（拒判）")
         return 3

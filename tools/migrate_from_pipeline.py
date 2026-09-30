@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+# not-a-test: 一次性迁移器（留痕用）—— 不产生通过/不通过结论，重复执行会覆盖已重组结果
 """一次性迁移器：把散在 `产线/` 下的 67 个脚本重排成 Cordis 风格的插件树。
 
     python tools/migrate_from_pipeline.py --check     # 只体检：报告会做什么，不动文件

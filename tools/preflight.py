@@ -6,7 +6,7 @@
 它也是"内容泄漏检测"第一次真正被放到**出站路径**上（此前那套检测只是仓库自检，
 不在推送路径上 —— 第六轮复检两家把它当成出站检测，属事实误读，但其关切成立）。
 
-四项检查（都是"能不能判定 + 判定了是什么"两段式，**不把判不定读成通过**）：
+五项检查（都是"能不能判定 + 判定了是什么"两段式，**不把判不定读成通过**）：
 
   P1 **语法**：仓库内所有 `*.py` 必须能 `ast.parse` —— 推上去的代码至少要是代码。
   P2 **断链**：`tools/check_refs.py` —— 插件树里的交叉引用不许断。
@@ -27,8 +27,19 @@
        （⚠ 存摘要**不存字面量**：写下 needle 就等于让这份清单自己变成泄漏源）。
        例外是**逐串逐文件**绑定的：给某个文件开一个串，不等于给别的文件或别的串开。
        每一次运行都会把例外**全量打印**（藏起来的例外等于没有例外）。
+  P5 **远端可见性**（本轮新增）：**只把"确定是公开"当危险**。
+     由来（第七轮复检 · 混元#1 / GLM#5 / DeepSeek#6）：三家都指出"数据外送"
+     在仓库历史含本机路径与旧目录名的前提下**持续有效**，而"如实披露"不等于缓解。
+     审查后的结论：① 阻断含路径的文件 ⇒ 每晚零备份（不可接受，且那些文件正是备份对象）；
+     ② 脱敏后再推 ⇒ 推的不再是真身，异地恢复价值受损，且"脱敏"本身又是个要人维护的判据；
+     ③ 真正能做且**可判定**的一条是：**远端必须是私有库**（公开库 + 含本机路径的历史
+        = 真的对外泄漏；私有库 = 异地备份）。⇒ 因此实现为：
+        **能探到且是公开 ⇒ 硬失败**；探不到 ⇒ **披露不阻断**
+        （本机实测：匿名 HEAD `https://github.com/<owner>/<repo>` 可达，
+         返回 404 = 匿名不可读；公开库返回 200。故这一项在本机**真的会生效**，
+         不是摆设 —— 这一点是跑出来的，不是推断的。）
 
-退出码：`0` 通过（可能带 UNVERIFIED 提示） ｜ `1` 有硬失败 ｜ `3` 关键前置无法判定
+退出码：`0` 通过（可能带披露/UNVERIFIED 提示） ｜ `1` 有硬失败 ｜ `3` 关键前置无法判定
 """
 import argparse
 import ast
@@ -50,6 +61,13 @@ def capability_root() -> Path:
 
 ROOT = capability_root()
 ALLOWLIST = HERE / "leak_allowlist.json"
+
+# ⭐ **判据标记**：把"我这次真的把检查跑完了"变成一个**机读、且难以伪造**的输出。
+#   由来（第七轮复检 · DeepSeek#2）：上面那句"判据缺失即拒推"只是**声明** ——
+#   第三方无法核对"出站路径上的预检真的在跑"，而不是被替换成了一个 `sys.exit(0)` 的桩。
+#   ⇒ 结论行必须带标记；调用方（备份脚本）**要求标记存在**，缺标记即拒推。
+#   这把"预检被桩掉/被改写"从"看不出来"变成"当场失败"。
+VERDICT_MARK = "PREFLIGHT-VERDICT"
 
 # 例外条目的**唯一合法键集**：多一个键就可能藏明文 needle（会被自检 ⑦ 拒绝）。
 _ALLOW_KEYS = {"path", "needle_md5", "why"}
@@ -80,6 +98,14 @@ class Report:
         self.problems: list[str] = []
         self.notes: list[str] = []
         self.unverified: list[str] = []
+        # ⭐ **第三档**：判不定、但**不该因此拒推**的项。
+        #   为什么必须与 `unverified` 分开："判不定 ⇒ 拒推"这条铁律是为
+        #   「内容有没有泄漏」那类**本机本不该判不定**的项设的；
+        #   而有些项的"判不定"是**常态**（本机 github.com 在 443 上不可达），
+        #   把它并进 unverified 会让每晚备份在这台机器上**永久停摆** ——
+        #   那正是本项目反复警惕的"用安全换来每天都失败"，净负收益。
+        #   ⇒ 单开一档：照样**每次打印**（披露），但不改 rc。
+        self.deferred: list[str] = []
 
     def fail(self, msg: str) -> None:
         self.problems.append(msg)
@@ -89,6 +115,9 @@ class Report:
 
     def unv(self, msg: str) -> None:
         self.unverified.append(msg)
+
+    def unv_defer(self, msg: str) -> None:
+        self.deferred.append(msg)
 
 
 def _run_script(rel: str, rep: Report, label: str) -> None:
@@ -142,14 +171,27 @@ def _tier(s: str) -> str:
 
 
 def _tracked_files() -> list[Path] | None:
-    """仓库**已被跟踪**的文件（= 会被推上去的那批）。取不到返回 None（**不猜**）。
+    """`将要被推上去的那批文件`。取不到返回 None（**不猜**）。
 
-    ⚠ 只看已跟踪文件，不看工作树：`host.toml` / `project.txt` / `.workbuddy/`
-      这类本机配置**本来就带项目路径**，但它们被 `.gitignore` 挡住、不会进仓库。
-      拿"目录里有什么"来判，会把这些假红一起报上来，然后所有人学会无视这个判据。
+    ⚠ 枚举口径（2026-10-01 实测修，**这是一个真 fail-open**）：
+      旧实现用 `git ls-files`（= **索引**），于是**尚未 `git add` 的新文件对她隐形**。
+      而推送脚本的次序是 `预检 → git add -A → 守卫 → 提交 → 推送`（`main()` 中
+      预检在暂存之前），所以**一个刚写出来、还没 `add` 的新文件里的内容泄漏
+      会顺利通过预检、然后被 add 并推上去**。
+      实证：本轮新建的 `preflight.py` 在提交前一直"0 处命中"，一旦提交（进入索引）
+      立刻暴露出它自己注释里的 3 处真实内容串 —— 那些串本来会被推上远端。
+      ⇒ 改为 `--cached --others --exclude-standard`：已跟踪 ∪ 已暂存 ∪ 未跟踪但未被忽略。
+        （与 `tools/_test_decouple_paths.py` 同一口径；那边早写过这条教训。）
+
+    ⚠ 同时**不用**"目录里有什么"：`host.toml` / `project.txt` / `.workbuddy/`
+      这类本机配置本来就带项目路径，但它们被 `.gitignore` 挡住、不会进仓库。
+      `--exclude-standard` 负责这一点；拿整个工作树来判会产出假红，
+      然后所有人学会无视这个判据。
     """
-    r = subprocess.run(("git", "ls-files", "-z"), cwd=str(ROOT),
-                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    r = subprocess.run(("git", "ls-files", "-z", "--cached", "--others",
+                        "--exclude-standard"),
+                       cwd=str(ROOT), capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
     if r.returncode != 0:
         return None
     return [ROOT / f for f in (r.stdout or "").split("\0") if f]
@@ -213,7 +255,7 @@ def _project_terms() -> tuple[dict[str, set[str]], str]:
         # ⚠ **两位数字前缀 = 索引式命名约定**（`00-定妆照` / `01-正面特写` / `06-角部形态特写`…）——
         #    那是"参考图一套怎么编号"的**约定**，每个角色都有一份，不是某一部剧的内容。
         #    第一版把它当内容 ⇒ 连 `docs/methodology/` 里讲约定的示例 JSON 都被判泄漏。
-        #    （真正的内容资产是**具体哪一条**，形如 `1-2b_红果规格.mp4`，单位数前缀。）
+        #    （真正的内容资产是**具体哪一条**，形如「集-镜+后缀_红果规格.mp4」，单位数前缀。）
         if _CONVENTION_LEAF.match(leaf):
             return False
         if _SHOT_ASSET.search(leaf):
@@ -247,7 +289,8 @@ def _project_terms() -> tuple[dict[str, set[str]], str]:
                 add(f.name)
     except Exception:                                         # noqa: BLE001
         return tiers, "partial（数据包读取异常）"
-    # 长度闸：中文 2 字已足够特异（`年糕`），ASCII 短串则与通用词碰撞（`gb`/`ng`）。
+    # 长度闸：中文 2 字已足够特异（**角色名就是两个字**这类情形），
+    #         ASCII 短串则与通用词碰撞（本机实测过两个两字母串会满屏假红）。
     for k in tiers:
         tiers[k] = {s for s in tiers[k]
                     if (len(s) >= 2 if _CJK.search(s) else len(s) >= 3)}
@@ -385,6 +428,73 @@ def _scan(rep: Report) -> tuple[int, int, list[str], list[str]]:
     return len(hard), allow_hits, hard, soft
 
 
+def _remote_slug() -> str:
+    """从 git remote 取 `OWNER/REPO`（取不到返回空串）。"""
+    try:
+        r = subprocess.run(("git", "config", "--get", "remote.origin.url"),
+                           cwd=str(ROOT), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    m = re.search(r"[:/]([^/:\s]+/[^/\s]+?)(?:\.git)?$", (r.stdout or "").strip())
+    return m.group(1) if m else ""
+
+
+def classify_visibility(status: int | None) -> str:
+    """HTTP 状态 → 可见性判定。**只把"确定是公开"当危险。**
+
+    · `200` → 匿名可读 = **公开**（危险：本仓库历史里含本机路径与旧目录名）
+    · `404` → 匿名看不到。私有库与"不存在"在匿名视角下**同形**，
+      而我们另有 SSH 推送路径能证明它存在，故按私有处理 ——
+      ⚠ 这是**推断**，报告里如实写明，不写成"已确认为私有"。
+    · 其余（403 / 超时 / 域名不可达 / None）→ **判不定**。
+    """
+    if status == 200:
+        return "PUBLIC"
+    if status == 404:
+        return "PRIVATE_OR_ABSENT"
+    return "INDETERMINATE"
+
+
+def probe_visibility(slug: str, timeout: int = 12) -> tuple[int | None, str]:
+    """匿名探 `https://github.com/<slug>` → (HTTP 状态 或 None, 说明)。"""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(f"https://github.com/{slug}", method="HEAD",
+                                 headers={"User-Agent": "prodline-preflight"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return int(resp.status), ""
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), f"HTTP {exc.code}"
+    except Exception as exc:  # noqa: BLE001 —— 网络类异常统一按"探不到"处理
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def check_visibility(rep: Report, slug: str, probe=probe_visibility) -> str:
+    """P5 分支逻辑（抽出来是为了**能被自检直接注入**三种结果）。→ 判定词。"""
+    if not slug:
+        rep.unv_defer("P5 远端可见性：取不到远端 `OWNER/REPO`（无 remote 或 git 不可用）"
+                      "—— 披露不阻断")
+        return "NO_SLUG"
+    status, why = probe(slug)
+    verdict = classify_visibility(status)
+    if verdict == "PUBLIC":
+        rep.fail(f"P5 远端可见性：`{slug}` **匿名可读（公开库）**！本仓库历史含本机路径与"
+                 f"一个旧目录名 ⇒ 公开就是**真的对外泄漏**。⇒ 拒推"
+                 f"（先把远端改为私有，或按 STOPLINE.md 清除历史）。")
+    elif verdict == "PRIVATE_OR_ABSENT":
+        rep.note(f"P5 远端可见性：`{slug}` 匿名不可读（404）⇒ **按私有处理**"
+                 f"（异地备份，不是对外发布）。⚠ 404 是推断：私有与不存在匿名视角同形，"
+                 f"存在性由 SSH 推送路径另行证明。")
+    else:
+        rep.unv_defer(f"P5 远端可见性：探测不可达（{why}）⇒ **披露不阻断**。"
+                      f"把它当『判不定 ⇒ 拒推』会让这台机器每晚零备份 —— 净负收益。"
+                      f"（注意：**不能**因为一次探测失败就推断「本机永远探不到」——"
+                      f"本机实测过 `curl` 直连 github.com 失败、而经代理的 urllib 成功。）")
+    return verdict
+
+
 def cmd_selftest() -> int:
     """**给采集判据自己做体检** —— 每条规则都要能证明它会报、也会不报。
 
@@ -418,7 +528,10 @@ def cmd_selftest() -> int:
     # ---- 2) 分档规则：三档各给一个正例 ----
     ck("分档 A1：纯中文长串（台词/标题）", _tier("某个纯中文的镜次描述示例") == "A1",
        _tier("某个纯中文的镜次描述示例"))
-    ck("分档 A2：媒体文件名", _tier("1-2b_红果规格.mp4") == "A2", _tier("1-2b_红果规格.mp4"))
+    # ⚠ 自检样例**必须用合成名**，不能拿真实资产名/角色名当例子：
+    #   自检代码也在仓库里，也会被推上去 —— 用真名举例等于把内容带进仓库。
+    #   （这条是本轮被 P4 自己抓出来的：先前的样例用了真实资产名与角色名。）
+    ck("分档 A2：媒体文件名", _tier("9-9z_红果规格.mp4") == "A2", _tier("9-9z_红果规格.mp4"))
     ck("分档 A3：项目侧非媒体文件名（已登记技术债）",
        _tier("产线/示例.json") == "A3", _tier("产线/示例.json"))
 
@@ -463,6 +576,48 @@ def cmd_selftest() -> int:
        "（多一个键就可能藏明文 needle）",
        bool(allow) and all(set(e) == _ALLOW_KEYS for e in allow),
        str([sorted(e) for e in allow][:3]))
+
+    # ---- 6) P5 远端可见性：三态各一条 + **反向自检**（"探不到"不得被读成"安全"）----
+    ck("可见性判定：200 → PUBLIC（危险，必须能报出来）",
+       classify_visibility(200) == "PUBLIC", classify_visibility(200))
+    ck("可见性判定：404 → 按私有处理",
+       classify_visibility(404) == "PRIVATE_OR_ABSENT", classify_visibility(404))
+    for _st in (403, 500, 302, None):
+        ck(f"可见性判定：{_st} → 判不定（不冒充结论）",
+           classify_visibility(_st) == "INDETERMINATE", classify_visibility(_st))
+
+    r_pub = Report()
+    v_pub = check_visibility(r_pub, "own/repo", lambda s: (200, ""))
+    ck("反向自检：**探到公开** → 走硬失败（拒推），不是只提示",
+       v_pub == "PUBLIC" and len(r_pub.problems) == 1 and not r_pub.unverified,
+       f"problems={len(r_pub.problems)}")
+    r_pri = Report()
+    check_visibility(r_pri, "own/repo", lambda s: (404, ""))
+    ck("探到 404 → 记进 note（不影响 rc）",
+       not r_pri.problems and len(r_pri.notes) == 1, f"notes={len(r_pri.notes)}")
+    r_un = Report()
+    check_visibility(r_un, "own/repo", lambda s: (None, "URLError"))
+    ck("反向自检：探不到 → 进**披露档**，**不是** unverified"
+       "（否则本机 github 不可达 ⇒ 每晚备份永久停摆）",
+       not r_un.problems and not r_un.unverified and len(r_un.deferred) == 1,
+       f"unverified={len(r_un.unverified)} deferred={len(r_un.deferred)}")
+    ck("取不到远端 slug → 也是披露档，不是硬失败",
+       (lambda r: (check_visibility(r, "") == "NO_SLUG"
+                   and not r.problems and len(r.deferred) == 1))(Report()))
+
+    # ---- 7) 枚举口径：**未跟踪的新文件必须被扫到** ----
+    # 反向自检要真的造一个文件（不能只断言函数返回非空 —— 那是空洞断言）。
+    probe = ROOT / "tools" / "_probe_untracked_enum.txt"
+    try:
+        probe.write_text("probe\n", encoding="utf-8")
+        seen = {p.name for p in (_tracked_files() or [])}
+        ck("反向自检：**未跟踪但未被忽略**的新文件会被枚举到"
+           "（旧实现只取索引 ⇒ 新文件隐形 ⇒ 内容泄漏可从新文件出站）",
+           probe.name in seen, f"枚举到 {len(seen)} 个文件")
+    finally:
+        probe.unlink(missing_ok=True)
+    ck("反向自检：被 `.gitignore` 挡住的文件**不**进枚举（否则本机配置会产出假红）",
+       not any(p.name in {"host.toml", "project.txt"} for p in (_tracked_files() or [])))
 
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0
@@ -535,9 +690,14 @@ def main(argv: list[str] | None = None) -> int:
     for e in _load_allowlist(Report()):
         print(f"  · 声明例外：{e['path']}　md5:{e['needle_md5'][:8]}　—　{e['why'][:96]}")
 
+    # ---- P5 远端可见性（只把"确定是公开"当危险；见函数头注释的由来）----
+    check_visibility(rep, _remote_slug())
+
     print("== 结论 ==")
     for n in rep.notes:
         print(f"  · {n}")
+    for d in rep.deferred:
+        print(f"  △ 披露（不阻断）：{d}")
     for u in rep.unverified:
         print(f"  △ UNVERIFIED：{u}")
     for p in rep.problems:
@@ -545,14 +705,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if rep.problems:
         print("\n✗ 预检未通过 ⇒ **拒推**")
+        print(f"{VERDICT_MARK} fail")
         return 1
     if rep.unverified:
         # 判不定 ≠ 通过。此处**判不定即拒推**：理由是这一项在本机**本不该**判不定
         # （词表/仓库枚举都是仓库或项目侧应有的资产），出现了就是环境异常，
         # 而"内容有没有泄漏"恰恰是**不能靠猜**的那类结论。
         print("\n△ 存在无法判定的项 ⇒ **拒推**（判不定不得读作通过）")
+        print(f"{VERDICT_MARK} unverified")
         return 3
     print("\n✓ 预检通过")
+    print(f"{VERDICT_MARK} pass")
     return 0
 
 
