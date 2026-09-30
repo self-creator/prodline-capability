@@ -240,10 +240,20 @@ def main():
         if style not in STYLE_VALUES:
             print(f"✗ style 必须是 {STYLE_VALUES} 之一")
             return 1
-        if seg not in segs:
-            print(f"✗ 成片目录里没有段 {seg}（E{a.ep}）")
-            return 1
-        m = md5_of(segs[seg])
+        p = segs.get(seg)
+        if p is None:
+            # ⚠ **实验版/被 scan 规则排除的段**（如 `1-4cond`）：scan_segments 认不出它们，
+            #   而这正是"漏扫自检"要报的 —— 但**偏偏它们最需要登记**：
+            #   漏扫自检靠 `exp = {登记为 experiment 的段}` 豁免已知实验版，
+            #   若这里拒绝登记，实验版就永远无法豁免 → 漏扫自检**永久红灯**。
+            #   （鸡生蛋：要先登记才能不报漏扫；而登记又要求先不报漏扫。）
+            #   ⇒ 兜底按 `<seg>_*.mp4` 在目录里直接找。
+            cands = sorted(d_ep.glob(f"{seg}_*.mp4"))
+            if not cands:
+                print(f"✗ 成片目录里没有段 {seg}（E{a.ep}）")
+                return 1
+            p = cands[0]
+        m = md5_of(p)
         ent = led.setdefault("shots", {}).setdefault(seg, {})
         old = ent.get("style")
         ent["style"] = style
