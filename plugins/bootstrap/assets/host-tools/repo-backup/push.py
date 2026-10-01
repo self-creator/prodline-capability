@@ -361,15 +361,18 @@ def guard_remote_url(url: str, *, hosts=None, aliases=None, want_path=None,
     return None
 
 
-def ssh_config_blocks() -> dict:
-    """解析 `~/.ssh/config` 为 `{别名: {小写键: 值}}`（多别名的 Host 行共享同一块）。"""
-    cfg = Path.home() / ".ssh" / "config"
+def ssh_config_blocks(text: str) -> dict:
+    """把 `~/.ssh/config` 的**正文**解析成 `{别名: {小写键: 值}}`（多别名的 Host 行共享同一块）。
+
+    ⭐ 本函数**只做解析、不负责读文件**（2026-10-01 改）。
+      旧版自己读文件，且把 `OSError` **静默吞掉**返回空字典 ——
+      于是"**读不到**配置"和"配置**里没有**这个别名"在下游**长得一模一样**，
+      守卫报出来的是后者（"没有 Host 块，现有别名：[]"），属**误诊断**：
+      照它去改配置，改半天也不会好，因为真因是权限 / 沙箱 / 杀软拦了读。
+      读到不到与没配置的**处置完全不同**，必须在上游就分开。
+    """
     blocks: dict[str, dict] = {}
     cur: list[str] = []
-    try:
-        text = cfg.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return {}
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -388,7 +391,7 @@ def ssh_config_blocks() -> dict:
     return blocks
 
 
-def guard_ssh_setup(*, hosts=None) -> str | None:
+def guard_ssh_setup(*, hosts=None, cfg_path=None, reader=None) -> str | None:
     """**SSH 通道守卫**：别名、主机、身份、主机密钥是否都落到了实处？
 
     ⭐ 为什么不是"在命令行上加一堆 `-o`"：`~/.ssh/config` 里已经声明了
@@ -397,15 +400,46 @@ def guard_ssh_setup(*, hosts=None) -> str | None:
       **读 config，断言它确实声明了这些**（把"配置里应该有"变成可执行检查）。
       命令行上只补 config 里**没有**、且与"无人值守"直接相关的两项
       （`BatchMode=yes` 禁止任何交互提示、`ConnectTimeout` 禁止无限挂住）。
+
+    ⭐⭐ **"读不到" ≠ "没配置"**（2026-10-01 实测补）：
+      受限运行环境里 `~/.ssh/config` 会被拒读（沙箱 / 杀软 / 权限），
+      此时**绝不能**报成"配置里没有这个别名" —— 那是**误诊断**，
+      会把人送去改一份本来就正确的配置。本函数因此把三条路径分开报：
+        · 文件**看不见**（存在性判断为否，且父目录也不可列举）→ 说"看不见"；
+        · 文件**在但读不到**（OSError）→ 说"读不到"，并点明与"没配置"的处置不同；
+        · 文件**读到了但缺块 / 缺项** → 才是真正的配置问题。
+      三者**都拒绝推送**（fail-closed：判不了不等于配好了），只是诊断不同。
     """
     hosts = ALLOWED_REMOTE_HOSTS if hosts is None else frozenset(hosts)
-    cfg = Path.home() / ".ssh" / "config"
+    cfg = Path(cfg_path) if cfg_path is not None else (Path.home() / ".ssh" / "config")
+    reader = reader or (lambda p: p.read_text(encoding="utf-8", errors="replace"))
+
     if not cfg.exists():
-        return f"{cfg} 不存在 ⇒ SSH 别名无法解析，所有 SSH 操作都会失败（拒绝推送）"
-    blocks = ssh_config_blocks()
+        ssh_dir = cfg.parent
+        try:
+            listable = ssh_dir.exists() and any(ssh_dir.iterdir())
+        except OSError:
+            listable = False
+        if not listable:
+            return (f"看不到 {cfg}，且 `{ssh_dir}` 也读不动 ⇒ **无法确认** SSH 是否配过"
+                    f"（⚠ 这可能是**权限 / 沙箱 / 杀软**挡着，不等于「没配置」）。"
+                    f"⇒ 拒绝推送（判不了不等于配好了）")
+        return (f"{cfg} 不存在（`{ssh_dir}` 可以列举、里面没有 config）"
+                f" ⇒ SSH 别名无法解析，所有 SSH 操作都会失败（拒绝推送）")
+
+    try:
+        text = reader(cfg)
+    except OSError as exc:
+        return (f"{cfg} **读不到**（{type(exc).__name__}）⇒ **无法确认** SSH 别名是否已配置。"
+                f"⚠ 注意这是**读不到**、**不是**「配置里没有」—— 两者处置不同："
+                f"前者查权限 / 沙箱 / 杀软（本机实测会被沙箱拒读），后者才是去补配置。"
+                f"⇒ 拒绝推送（判不了不等于配好了）")
+
+    blocks = ssh_config_blocks(text)
     b = blocks.get(SSH_ALIAS)
     if not b:
-        return (f"`~/.ssh/config` 里没有 `Host {SSH_ALIAS}` 块 ⇒ 远端别名解析不到"
+        return (f"`~/.ssh/config` **已读到**（解析出 {len(blocks)} 个别名），"
+                f"但没有 `Host {SSH_ALIAS}` 块 ⇒ 远端别名解析不到"
                 f"（现有别名：{sorted(blocks)[:6]}）")
     hn = (b.get("hostname") or "").lower()
     if not hn:
@@ -423,11 +457,19 @@ def guard_ssh_setup(*, hosts=None) -> str | None:
     # 等于"第一次连到谁就是谁"，无从发现。
     kh = Path.home() / ".ssh" / "known_hosts"
     if not kh.exists():
+        try:
+            kh_listable = any((Path.home() / ".ssh").iterdir())
+        except OSError:
+            kh_listable = False
+        if not kh_listable:
+            return (f"看不到 {kh}，且 `~/.ssh` 也读不动 ⇒ **无法确认**主机密钥是否已固定"
+                    f"（⚠ 可能是**权限 / 沙箱 / 杀软**挡着，不等于「没固定过」）。拒绝推送")
         return f"{kh} 不存在 ⇒ 从未校验过 {hn} 的主机密钥（拒绝推送）"
     try:
         kh_text = kh.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
-        return f"{kh} 读不动（{exc}）⇒ 无法确认主机密钥已固定"
+        return (f"{kh} **读不到**（{type(exc).__name__}）⇒ **无法确认**主机密钥已固定"
+                f"（⚠ 读不到 ≠ 没固定）。拒绝推送")
     port = (b.get("port") or "").strip()
     wanted = (f"[{hn}]:{port}" if port else hn)
     if wanted not in kh_text and hn not in kh_text:
@@ -1324,6 +1366,50 @@ def _selftest_guard(ck) -> None:
             ck(f"egress 拒绝：{why}", guard_remote_url(bad) is not None)
         ck("SSH 通道守卫：真读 ~/.ssh/config 与 known_hosts 后通过（不是假设它配好了）",
            guard_ssh_setup() is None, str(guard_ssh_setup()))
+
+        # ---- ⭐⭐ 「读不到」≠「没配置」（2026-10-01 实测补）----
+        #   由来：受限于沙箱时 `~/.ssh/config` 被拒读，守卫却报
+        #   「没有 `Host <别名>` 块（现有别名：[]）」—— 把**读不到**说成了**没配**，
+        #   属**误诊断**：照它去改配置，改到天亮也不会好。
+        #   ⚠ 下面四条**全部注入路径/读取器**，不依赖本机 SSH 环境，故在任何环境下都可判。
+        _sd = Path(tempfile.mkdtemp(prefix="sshguard_"))
+        try:
+            _cfg_unread = _sd / "config_unread"
+            _cfg_unread.write_text(f"Host {SSH_ALIAS}\n  HostName github.com\n",
+                                   encoding="utf-8")
+
+            def _boom(_p):
+                raise PermissionError("injected: 沙箱拒读")
+
+            _v = guard_ssh_setup(cfg_path=_cfg_unread, reader=_boom)
+            ck("SSH 守卫：配置**读不到** ⇒ 判词点名「读不到」并**拒绝推送**",
+               _v is not None and "读不到" in _v, str(_v))
+            # ⭐ **元断言**：证明上一条走的**确实是"读不到"分支** ——
+            #   若它走的是"缺块"分支，"读不到"字样也会因为别的理由出现，用例就测偏了。
+            ck("元断言：上一条走的是**读不到**分支（判词里不得出现「没有 `Host」）",
+               _v is not None and "没有 `Host" not in _v, str(_v))
+            ck("读不到的判词里点明与「没配置」处置不同（否则等于没说）",
+               _v is not None and "不是" in _v and "权限" in _v, str(_v))
+
+            # 反例配对：**读得到**但缺别名 ⇒ 判词必须说「已读到」
+            _cfg_other = _sd / "config_other"
+            _cfg_other.write_text("Host somethingelse\n  HostName github.com\n",
+                                  encoding="utf-8")
+            _v2 = guard_ssh_setup(cfg_path=_cfg_other)
+            ck("反例配对：**读到了**但缺别名 ⇒ 判词说「已读到」（与「读不到」区分开）",
+               _v2 is not None and "已读到" in _v2 and "读不到" not in _v2, str(_v2))
+
+            # 反例配对：文件真的不存在、但父目录可列举 ⇒ 说「不存在」
+            _v3 = guard_ssh_setup(cfg_path=_sd / "config_absent")
+            ck("反例配对：文件不存在且父目录可列举 ⇒ 说「不存在」（不是「看不到」）",
+               _v3 is not None and "不存在" in _v3 and "看不到" not in _v3, str(_v3))
+
+            # 反例配对：连父目录都不存在 ⇒ 说「看不到」并点明可能是权限挡着
+            _v4 = guard_ssh_setup(cfg_path=_sd / "no_dir" / "config")
+            ck("反例配对：父目录也不存在 ⇒ 说「看不到」并点明可能是权限挡着",
+               _v4 is not None and "看不到" in _v4 and "权限" in _v4, str(_v4))
+        finally:
+            shutil.rmtree(_sd, ignore_errors=True)
         # ⭐ 反向自检：证明上面那些「放行/拒绝」不是恒真/恒假。
         #    ⚠ 注意断言写的是**源码里的字面量默认值**，不是运行期全局 ——
         #      演练本身把全局改成了 True，拿运行期值判"生产默认"就是在**问被改过的东西**
