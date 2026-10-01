@@ -332,6 +332,11 @@ def cmd_attest(py: str, quiet: bool) -> int:
     print(f"  条目数        : {len(results)}（必需 "
           f"{sum(1 for r in results if not r['optional'])} / 可选 "
           f"{sum(1 for r in results if r['optional'])}）")
+    # ⭐ 把"相符 / 不符"直接给出来：只报条目总数的话，读者无法一眼看出
+    #   12 条里有几条真的过了 —— 而这恰恰是回执最该回答的问题。
+    _ok_n = sum(1 for r in results if r["rc"] in r["expect_rc"])
+    print(f"  期望码相符    : {_ok_n} / {len(results)}"
+          f"（不符 {len(results) - _ok_n}）")
 
     print("\n─── 判决 ───")
     n_hard = 0
