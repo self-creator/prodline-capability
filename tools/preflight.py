@@ -327,7 +327,7 @@ def issue_digest(e: dict) -> str:
         ③ **可审计** —— 每次出站把豁免条目与它的批准来源**一起打印**，不静默。
      声称它能"杜绝发起方单方豁免"是**伪声明** —— 同仓内的记录挡不住同仓内的提交。
     """
-    keys = ("id", "severity", "what", "why_open", "disposition")
+    keys = ("id", "severity", "what", "why_open", "disposition", "review_by")
     return hashlib.sha256(
         "\x1f".join(str(e.get(k, "")) for k in keys).encode("utf-8")
     ).hexdigest()[:16]
@@ -381,9 +381,12 @@ def open_issues(rep: Report, path: Path | None = None) -> list[dict] | None:
         rep.fail(f"已知未闭合项登记表格式不对（应为**非空** JSON 数组）⇒ 拒推"
                  f"（空数组会被读成「一切已知问题都已处理」）")
         return None
-    need = {"id", "severity", "what", "why_open", "disposition", "blocking", "approval"}
+    need = {"id", "severity", "what", "why_open", "disposition", "blocking",
+            "approval", "review_by"}
     items: list[dict] = []
     bad: list[str] = []
+    overdue: list[str] = []
+    _today = datetime.date.today()
     for e in raw:
         if not isinstance(e, dict) or set(e) != need:
             bad.append(str(e)[:80])
@@ -394,14 +397,31 @@ def open_issues(rep: Report, path: Path | None = None) -> list[dict] | None:
         if not str(e["why_open"]).strip() or not str(e["disposition"]).strip():
             bad.append(f"{e.get('id')}: why_open / disposition 不得为空（空话等于没登记）")
             continue
+        # ⭐ **复查期限**（第十二轮复检 · GLM-3 低 / DeepSeek-3 低）：
+        #   "需要停线窗口"可以是不立即做的理由，但**不能没有期限** ——
+        #   没有期限的挂账 = 问题永久留在台账里、没有任何时点会推动它。
+        #   ⇒ 每条必须写明复查日期；**过期仍未闭合 ⇒ 判不定（拒推）**。
+        rb = str(e.get("review_by") or "").strip()
+        try:
+            _due = datetime.date.fromisoformat(rb)
+        except ValueError:
+            bad.append(f"{e.get('id')}: review_by 必须是合法的 `YYYY-MM-DD`（收到 {rb!r}）"
+                       f" —— 「暂缓」必须有复查时点")
+            continue
         why_bad = _approval_verdict(e)
         if why_bad:
             bad.append(f"{e.get('id')}: {why_bad}")
             continue
         items.append(e)
+        if _due < _today:
+            overdue.append(f"[{e['severity']}] `{e['id']}` 应于 {rb} 复查，"
+                           f"已过期 {(_today - _due).days} 天：{e['what']}")
     if bad:
         rep.fail("已知未闭合项登记表有条目不合规 ⇒ 拒推：\n  " + "\n  ".join(bad[:5]))
         return None
+    if overdue:
+        rep.unv(f"登记表里有 **{len(overdue)} 条已过复查期限** ⇒ 判不定（拒推）：\n  "
+                + "\n  ".join(overdue[:5]))
     blockers = [e for e in items if e["blocking"]]
     if blockers:
         rep.fail(f"登记表里有 **{len(blockers)} 条声明为阻断** 的未闭合项 ⇒ 拒推：\n  "
@@ -409,13 +429,16 @@ def open_issues(rep: Report, path: Path | None = None) -> list[dict] | None:
     for e in items:
         if e["blocking"]:
             rep.note(f"已知未闭合项 [{e['severity']}] **阻断** `{e['id']}`：{e['what']}"
-                     f"　｜ 暂缓：{e['why_open']}　｜ 处置：{e['disposition']}")
+                     f"　｜ 暂缓：{e['why_open']}　｜ 处置：{e['disposition']}"
+                     f"　｜ **复查期限 {e['review_by']}**")
         else:
             ap = e["approval"]
             rep.note(f"已知未闭合项 [{e['severity']}] `{e['id']}`：{e['what']}"
                      f"　｜ **豁免**（批准来源 `{ap['ref']}` / 指纹 `{ap['digest']}` /"
                      f" 说明：{ap['note']}）"
-                     f"　｜ 暂缓：{e['why_open']}　｜ 处置：{e['disposition']}")
+                     f"　｜ 暂缓：{e['why_open']}　｜ 处置：{e['disposition']}"
+                     f"　｜ **复查期限 {e['review_by']}**"
+                     f"（剩 {max(0, (datetime.date.fromisoformat(e['review_by']) - _today).days)} 天）")
     return items
 
 
@@ -1368,7 +1391,8 @@ def cmd_selftest() -> int:
         def _mk(name: str, **over) -> Path:
             """造一份单条目登记表；默认是**合规的豁免条目**（approval="auto" 自动算指纹）。"""
             e: dict = {"id": "x", "severity": "high", "what": "w", "why_open": "y",
-                       "disposition": "d", "blocking": False, "approval": None}
+                       "disposition": "d", "blocking": False, "approval": None,
+                       "review_by": "2999-12-31"}
             e.update(over)
             if e["blocking"] is False and e["approval"] == "auto":
                 e["approval"] = {"ref": "r", "digest": issue_digest(e), "note": "n"}
@@ -1420,6 +1444,20 @@ def cmd_selftest() -> int:
         open_issues(_r9, _d5 / "not_there.json")
         ck("反向自检：登记表**读不到** ⇒ 判不定（不是「没有未闭合项」）",
            bool(_r9.unverified) and not _r9.problems, str(_r9.unverified)[:80])
+
+        _r_od = Report()
+        open_issues(_r_od, _mk("overdue", review_by="2000-01-01", approval="auto"))
+        ck("反向自检：条目**过了复查期限** ⇒ 判不定（挂账不许无限期）",
+           bool(_r_od.unverified), str(_r_od.unverified)[:90])
+        _r_od2 = Report()
+        _ok2 = open_issues(_r_od2, _mk("future", review_by="2999-12-31", approval="auto"))
+        ck("反例配对：期限在将来 ⇒ **不**判不定（证明上条不是恒真）",
+           bool(_ok2) and not _r_od2.unverified and not _r_od2.problems,
+           f"{_r_od2.unverified} / {_r_od2.problems}")
+        _r_bd = Report()
+        open_issues(_r_bd, _mk("baddate", review_by="明年"))
+        ck("反向自检：`review_by` 格式非法 ⇒ 拒推（暂缓必须有可解析的复查时点）",
+           any("YYYY-MM-DD" in x for x in _r_bd.problems), str(_r_bd.problems)[:90])
 
     # ---- 15) 权威口径：**可被程序拒绝**（不是靠调用方自觉）----
     #   第十轮复检 · DeepSeek-1 高：同一命令在不同调用路径下判据不同，且没有断言
@@ -1501,6 +1539,31 @@ def cmd_selftest() -> int:
            "（证明该守卫在**生产路径**上真会拦，而不只在注入时）",
            _pr.returncode != 0 and "对不上" in _allout,
            f"rc={_pr.returncode} out={_allout.strip()[-200:]}")
+
+    # ---- 18) ⭐⭐ 判不定 ⇒ 拒推：走**真的 main()**，而不是只断言判决函数 ----
+    #   第十二轮复检 · 混元-2 中 / DeepSeek-2 中：此前只断言"三态互不相同"，
+    #   没有证明"判不定"在**真实出站路径**上会让闸门拒绝（而不是被读成放行）。
+    #   取一个真实存在的判不定通道（登记表读不到），观察**真 main() 的返回码**。
+    import contextlib as _ctx
+    import io as _io2
+
+    _orig_ki = KNOWN_ISSUES
+    _rc_main = None
+    _out_main = ""
+    try:
+        globals()["KNOWN_ISSUES"] = HERE / "__no_such_issues__.json"
+        _buf = _io2.StringIO()
+        try:
+            with _ctx.redirect_stdout(_buf), _ctx.redirect_stderr(_buf):
+                _rc_main = main([])
+        except SystemExit as _se:            # main 正常是 return；兜住意外退出
+            _rc_main = _se.code
+        _out_main = _buf.getvalue()
+    finally:
+        globals()["KNOWN_ISSUES"] = _orig_ki
+    ck("判不定 ⇒ 拒推：**真的 main()** 在登记表读不到时返回 3（不是只断言判决函数）",
+       _rc_main == 3 and "UNVERIFIED" in _out_main,
+       f"rc={_rc_main} out={_out_main.strip()[-160:]}")
 
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0

@@ -8,9 +8,10 @@
     "blocking": false,
     "approval": {
       "ref": "design:缺独立进程施压设施",
-      "digest": "bb1a26686b73c4b1",
+      "digest": "76b9d2979db91227",
       "note": "真并发断言需要可控调度或独立进程施压的基础设施；本轮范围内无窗口，且已有受控失败注入覆盖可替换对象"
-    }
+    },
+    "review_by": "2026-11-30"
   },
   {
     "id": "path-coupling-debt",
@@ -21,9 +22,10 @@
     "blocking": false,
     "approval": {
       "ref": "user-approval:2026-10-01/停线窗口整体通用化",
-      "digest": "891aa3b386b910fe",
+      "digest": "0958143145598953",
       "note": "用户已批准在停线窗口做整体通用化；改动会触及产线门禁本体的指纹与派生新鲜度，不能在出站窗口内做"
-    }
+    },
+    "review_by": "2026-11-30"
   },
   {
     "id": "judge-shape-name-driven",
@@ -34,9 +36,10 @@
     "blocking": false,
     "approval": {
       "ref": "design:改了会让既有脚本一次性全红",
-      "digest": "224bd6117f4c452d",
+      "digest": "9ff1afbabc9b9e2e",
       "note": "把判据形状义务完全交给自声明，会让既有那批脚本集体变成未表态而一次性全红（假红洪水）；已改为自声明优先 + 每次与套件对账"
-    }
+    },
+    "review_by": "2027-03-31"
   },
   {
     "id": "allowlist-entropy-side-channel",
@@ -47,9 +50,10 @@
     "blocking": false,
     "approval": {
       "ref": "design:按行号会让豁免静默失效",
-      "digest": "251326569e4a7aef",
+      "digest": "d3d6e3a2b2f08cad",
       "note": "改成按文件加行号会让行号漂移使豁免静默失效，而假红与本项目列为最坏结果的漏报同级；维持串摘要 + 每条必写理由 + 每次全量打印"
-    }
+    },
+    "review_by": "2027-03-31"
   },
   {
     "id": "fingerprint-blind-spots",
@@ -60,9 +64,10 @@
     "blocking": false,
     "approval": {
       "ref": "design:静态上未必可定",
-      "digest": "cda8f5caff17c521",
+      "digest": "b7b2149c4a284f07",
       "note": "强行纳入会把改一句日志文案也算成判据变更（伪红）；已把声明的强度下调到与实现一致"
-    }
+    },
+    "review_by": "2027-03-31"
   },
   {
     "id": "thresholds-by-hand",
@@ -73,8 +78,9 @@
     "blocking": false,
     "approval": {
       "ref": "design:阈值来自外部观测",
-      "digest": "4faf5a19f4631981",
+      "digest": "ed05c45dc097f178",
       "note": "阈值来源是一次真实备份的耗时量级，属外部观测、无法自动推导；已把两个阈值集中在一处定义并各带注释"
-    }
+    },
+    "review_by": "2027-03-31"
   }
 ]
