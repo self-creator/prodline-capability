@@ -93,7 +93,29 @@ LEDGER = PROJ / "产线" / "_style_baseline.json"
 #   注意：`1-4cond`（无 `-` 分隔后缀）仍**不**匹配 → 按台账 experiment 排除，行为不变。
 VID_RE = re.compile(r"^(?P<seg>\d+-\d+[A-Za-z]?(?:-[A-Za-z]+)*)_(?P<var>红果规格|raw|无原声)\.mp4$")
 
-STYLE_VALUES = ("cartoon", "legacy_realistic", "experiment")
+def _style_values() -> tuple:
+    """合法画风态 —— **项目侧可扩，缺省守恒**。
+
+    优先取项目侧 `<项目根>/产线/_project_data/drama_ext.json` 的 `style_states`；
+    读不到就回落到原来的三态。
+
+    ⚠ 为什么不在本文件里直接加一个态：
+      画风态是**某一部剧的分类**（"写实比例 3D"是一部的，"皮克斯 3D 卡通"是另一部的），
+      是另一部的），写死在能力里 ⇒ 每换一部剧都要改代码。
+    ⚠ 缺省值必须**逐字保持原三态**：既有项目不提供配置 ⇒ 拿到与本次改动前完全相同的行为。
+    """
+    try:
+        p = Path(_proj_mod().PROJECT_DATA) / "drama_ext.json"
+        if p.exists():
+            v = (json.loads(p.read_text(encoding="utf-8")) or {}).get("style_states")
+            if isinstance(v, list) and v:
+                return tuple(str(x) for x in v)
+    except Exception:
+        pass
+    return ("cartoon", "legacy_realistic", "experiment")
+
+
+STYLE_VALUES = _style_values()
 
 
 def _rp(p: str) -> Path:

@@ -40,6 +40,7 @@ def _proj_mod():
     raise RuntimeError("找不到 proj.py（能力仓库根 — 路径真相源缺失）")
 # --- 注入结束 ---
 import argparse
+import re
 import json
 import os
 import shutil
@@ -197,6 +198,70 @@ def boxes_of(polys, pad):
     return boxes
 
 
+# ============================ 预期文字保护 ============================
+def _drama_cfg():
+    """项目侧配置（缺省 {} ⇒ 本保护机制完全不生效）。"""
+    try:
+        p2 = os.path.join(str(_proj_mod().PROJECT_DATA), "drama_ext.json")
+        if os.path.exists(p2):
+            return json.load(open(p2, encoding="utf-8")) or {}
+    except Exception:      # noqa: BLE001
+        pass
+    return {}
+
+
+def shields_for(video_path, W, H):
+    """取该镜的「预期文字」保护框；坐标按成片 1080×1920 声明，自动缩放到实际帧尺寸。
+
+    返回 (rects, declared)：
+      rects   —— [(xmin, xmax, ymin, ymax), ...]；空 = 该镜没登记保护区
+      declared—— 项目侧**是否配置过** text_shields（用于区分"没登记"和"没配这套机制"）
+
+    ⚠ 为什么必须由项目侧声明、机器不得自己猜：擦字是 **big-lama 重绘**，
+    抹错**不可逆**。而"哪些字是剧情本体"只有内容侧知道 ——
+    有的剧画面上所有字都是 AI 幻觉乱码（该全擦），有的剧字就是剧情（该全留）。
+    """
+    ts = (_drama_cfg().get("text_shields") or {})
+    if not isinstance(ts, dict):
+        return [], False
+    base = os.path.basename(str(video_path))
+    stem = re.sub(r"(_红果规格|_口型|_sr[^.]*)?\.mp4$", "", base)
+    sx, sy = W / 1080.0, H / 1920.0
+    rects = []
+    for key, items in ts.items():
+        if str(key) and str(key) in stem:      # 键 = 镜号，出现在文件名里即命中
+            for it in items or []:
+                b = it.get("box") if isinstance(it, dict) else None
+                if isinstance(b, (list, tuple)) and len(b) == 4:
+                    x, y, w, h = [float(v) for v in b]
+                    rects.append((int(x * sx), int((x + w) * sx),
+                                  int(y * sy), int((y + h) * sy)))
+    return rects, bool(ts)
+
+
+def apply_shields(hit, rects):
+    """把落在保护区内的检测框**剔除**（不擦）。返回 (保留的 hit, 被保护的框列表)。
+
+    判定用**检测框中心点是否落入保护区**（比 IoU 更可解释，且不会因检测器
+    轻微外扩就绕过保护 —— 外扩只会让中心更可能仍落在区内）。
+    """
+    if not rects:
+        return hit, []
+    kept, protected = {}, []
+    for idx, boxes in (hit or {}).items():
+        keep = []
+        for b in boxes:
+            xmin, xmax, ymin, ymax = b
+            cx, cy = (xmin + xmax) // 2, (ymin + ymax) // 2
+            if any(x0 <= cx <= x1 and y0 <= cy <= y1 for (x0, x1, y0, y1) in rects):
+                protected.append((idx, b))
+            else:
+                keep.append(b)
+        if keep:
+            kept[idx] = keep
+    return kept, protected
+
+
 def load_inpaint(device="cpu"):
     import torch
     from backend.inpaint.utils.lama_util import prepare_img_and_mask
@@ -288,6 +353,35 @@ def main():
         print("  ✓ 未检出任何文字 → 无需处理")
         print(json.dumps({"video": os.path.basename(a.video), "frames": n, "text_frames": 0}, ensure_ascii=False))
         return
+
+    # ---- 预期文字保护（**不可逆操作的最后一道**）----
+    # 擦字 = 重绘，抹错救不回来。本书那条 P0 风险的根源就在这里：
+    # 画面上的字可能**就是剧情本体**（道具铭文 / 名录人名 / 刻字 / 榜文），
+    # 而 PP-OCRv5 只认"这里有字"，分不清"该擦的乱码"和"该留的剧情字"。
+    # ---- 预期文字保护（不可逆操作的最后一道）----
+    # 擦字 = 重绘，抹错救不回来。PP-OCRv5 只认画面上有字，
+    # 分不清该擦的幻觉乱码与该留的剧情文字（道具铭文 / 名录人名 / 刻字 / 榜文）。
+    rects, declared = shields_for(a.video, W, H)
+    if rects:
+        hit, protected = apply_shields(hit, rects)
+        print(f'  ⛨ 文字保护：本镜声明 {len(rects)} 个保护区，'
+              f'拦下 {len(protected)} 个检测框（保留不擦）')
+        for _idx, _b in protected[:8]:
+            print(f'      帧 {_idx}  框 {_b} —— 命中保护区，保留')
+        if len(protected) > 8:
+            print(f'      … 另有 {len(protected) - 8} 个')
+        if not hit:
+            print('  ✓ 保护区外的检测框已全部拦下 → 本镜无需擦字')
+            print(json.dumps({'video': os.path.basename(a.video), 'frames': n,
+                              'text_frames': 0, 'protected': len(protected)},
+                             ensure_ascii=False))
+            return
+    elif bool(_drama_cfg().get('erase_require_shields')):
+        raise SystemExit(
+            '✗ 本项目要求先登记保护区再擦字（erase_require_shields）'
+            + chr(10) + f'  本镜（{os.path.basename(a.video)}）未登记 ⇒ 无法区分预期文字与幻觉乱码'
+            + chr(10) + '  ⇒ 不得擦（抹错不可逆）。先到 产线/_project_data/drama_ext.json'
+            + chr(10) + '     的 text_shields 里为该镜登记保护区，再重跑。')
     idxs = sorted(hit)
     print(f"        检出文字帧 {len(idxs)} 个，范围 {idxs[0]}–{idxs[-1]}，"
           f"框数合计 {sum(len(v) for v in hit.values())}")

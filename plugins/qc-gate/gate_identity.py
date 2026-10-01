@@ -147,6 +147,58 @@ def load_anchors():
     return anchors
 
 
+# ---------------- 无脸角色（项目侧声明） ----------------
+def faceless_chars() -> set:
+    """项目侧声明的「按设定**不该有可识别人脸**」的角色名单。
+
+    ⭐ **缺省值守恒**：没有该配置 ⇒ 空名单 ⇒ 下面三条改动**全部不生效**，
+    一切行为与本次改造前**逐字一致**（既有的 UNVERIFIED / NOFACE 语义一丝不改）。
+
+    为什么要开这条通道（2026-10-01）：有的剧存在**按设定就不该有可识别人脸**的角色 ——
+      例一：上半张脸不建模（道具阴影常驻 + 逆光 + 焦点打在道具面上）
+      例二：完全不建脸模，只以手 / 袖 / 背影 / 碑等局部资产出现
+    ⚠ 名单由**项目侧配置**给出（见 `faceless_chars`），本仓库**不出现任何角色名** ——
+      角色名是内容，进仓库就变成"换剧要改代码"。
+    而本门禁的 UNVERIFIED 判据是「有效脸帧占比不足 = 判据可能在最差帧失明」。
+    于是**设定上无脸 ⇒ 必然 UNVERIFIED ⇒ 放行总闸（FAIL / UNVERIFIED 任一不放行）
+    把每一个相关镜头全部卡死**。这不是"抓到了问题"，是**判据与设定打架** ——
+    硬跑下去的结果是要么永远红灯，要么被人手动 bypass（那才是真正的假绿）。
+
+    ⚠ 但 **SKIP 不是豁免**：名单内的角色一旦**检出足量人脸**，那是真问题
+    —— "不该有脸的镜头出了脸"说明建模/出图阶段就破了设定，**后期救不回来**。
+    故该情形判 **FAIL**，不是 PASS。SKIP 只发给"确实没脸"的镜头。
+    """
+    try:
+        pd = _proj_mod().PROJECT_DATA
+        p = os.path.join(str(pd), "drama_ext.json")
+        if not os.path.exists(p):
+            return set()
+        obj = json.load(open(p, encoding="utf-8"))
+        v = (obj or {}).get("faceless_chars") or []
+        return set(v) if isinstance(v, list) else set()
+    except Exception:      # noqa: BLE001 —— 读不出 = 没配，走缺省；不得因此炸掉判据
+        return set()
+
+
+def faceless_max_ratio() -> float:
+    """无脸角色**允许的最高脸帧占比**（检测器误检容忍）。缺省 0.25，项目侧可覆盖。
+
+    为什么不是"检出 1 帧就算破设定"：人脸检测器对道具阴影 / 颈部 / 逆光剪影有
+    **稳定的低比例误检**。零容忍 ⇒ 每个相关镜头都红灯 ⇒ 最后一定被人手动 bypass
+    —— 那才是真正的假绿。宁可留 25% 的误检余量，也要让 FAIL 保持**可信**。
+    """
+    def _default() -> float:
+        return 0.25
+    try:
+        p2 = os.path.join(str(_proj_mod().PROJECT_DATA), "drama_ext.json")
+        if not os.path.exists(p2):
+            return _default()
+        v = (json.load(open(p2, encoding="utf-8")) or {}).get("faceless_max_face_ratio")
+        return float(v) if isinstance(v, (int, float)) else _default()
+    except Exception:      # noqa: BLE001
+        return _default()
+
+
 # ---------------- 标定 ----------------
 def calib():
     print("■ 建锚点 …")
@@ -163,7 +215,7 @@ def calib():
         print("  ⚠️ 参考图两两是「同一角色不同角度」，自比恒为 1.000，**不能用来定阈值**。")
     print("\n  ── 阈值只能由「成片实测」定（以下是本机实测标定）──")
     print("     真该角色出现的段：与角色锚点 0.70 ~ 0.79")
-    print("     不该出现的段    ：与角色锚点 0.04 ~ 0.06（那段实为另一只小兽，其锚点 0.507）")
+    print("     不该出现的段    ：与角色锚点 0.04 ~ 0.06（该段实为另一角色，其锚点 0.507）")
     print("     段内一致性（同段逐帧 vs 段内中位）常态 0.92 ~ 0.98")
     print("\n  → 建议：PASS_T = 0.60    IMPOSTOR_T = 0.35    INTRA_T = 0.85")
     print("     分离带清晰（0.70 vs 0.06），且与「最像他人」交叉验证可识别整段换人。")
@@ -252,6 +304,7 @@ def check_shot(path, char, anchors, n=12, pass_t=0.60, impostor_t=0.35, intra_t=
         身份主证仍是与角色锚点的 `sim`，二者职责不可互替。
       · 阈值（0.85 / 0.94 / 0.15）目前只有 4 段实测支撑，属**弱标定**，待多集数据重标。
     """
+    fl = faceless_chars()      # 项目侧「按设定无脸」的角色；空集 = 本通道完全不生效
     frames = sample_frames(path, n)
     embs, keep = [], []
     for i, f in frames:
@@ -263,6 +316,11 @@ def check_shot(path, char, anchors, n=12, pass_t=0.60, impostor_t=0.35, intra_t=
     res = {"video": os.path.basename(path), "frames_sampled": len(frames),
            "frames_with_face": len(embs), "frames_without_face": no_face}
     if not embs:
+        if char in fl:
+            res.update(verdict="SKIP",
+                       note=f"「{char}」按设定**无脸**，检不到脸 = **符合设定**"
+                            f"（不是判据失明），本项按 SKIP 放行")
+            return res
         res.update(verdict="NOFACE", note="抽到的帧里没检到人脸（纯空镜或脸太小）")
         return res
     E = np.stack(embs)
@@ -306,8 +364,28 @@ def check_shot(path, char, anchors, n=12, pass_t=0.60, impostor_t=0.35, intra_t=
                          for i, v, s in zip(keep, intra, sims)},
     })
 
-    # ① 有效脸帧不足 → 盲区（不是 PASS 也不是 FAIL）
+    # ⓪ 无脸角色专用分支（**必须排在 ① 之前**："按设定无脸"与"判据失明"是两回事）
+    #    · 检不到脸 / 只有零星误检 ⇒ **符合设定** → `SKIP`（合法放行，不计入盲区）
+    #    · 检到足量脸 ⇒ **设定被破** → `FAIL`（建模/出图阶段就错了，后期救不回来）
+    #    ⚠ 为什么不能让无脸角色走 ①：① 的语义是"判据可能失明"，而这里判据**没失明** ——
+    #      它就是该没脸。混用会让总闸把每个合规镜头都判成 UNVERIFIED 而卡死。
     ratio = len(embs) / max(1, len(frames))
+    if char in fl:
+        thr = faceless_max_ratio()
+        if ratio > thr:
+            res.update(verdict="FAIL",
+                       reasons=[f"「{char}」按设定**不得出现可识别人脸**，却在 "
+                                f"{len(embs)}/{len(frames)} 帧（{ratio:.0%}）上检出了脸，"
+                                f"超过误检容忍 {thr:.0%} —— 建模/出图阶段就破了设定，"
+                                f"后期救不回来，必须重出"])
+        else:
+            res.update(verdict="SKIP",
+                       note=f"「{char}」按设定**无脸**：有效脸帧 {len(embs)}/{len(frames)}"
+                            f"（{ratio:.0%}）≤ 误检容忍 {thr:.0%} ⇒ **符合设定**，本项按 SKIP 放行"
+                            + (f"（零星命中帧 {keep}，多为误检）" if keep else ""))
+        return res
+
+    # ① 有效脸帧不足 → 盲区（不是 PASS 也不是 FAIL）
     if ratio < min_face_ratio:
         res.update(verdict="UNVERIFIED",
                    reasons=[f"有效人脸帧 {len(embs)}/{len(frames)} < "
@@ -434,7 +512,9 @@ def main():
         r = check_shot(v, ch, anchors, n=a.n, pass_t=a.pass_t,
                        impostor_t=a.impostor_t, intra_t=a.intra_t)
         results.append(r)
-        mark = {"PASS": "✓", "WARN": "!", "FAIL": "✗"}.get(r.get("verdict"), "?")
+        mark = {"PASS": "✓", "WARN": "!", "FAIL": "✗",
+                "SKIP": "⊘", "UNVERIFIED": "?", "NOFACE": "·", "NOANCHOR": "·"}.get(
+                    r.get("verdict"), "?")
         print(f"\n{mark} {r['video']}  [{r.get('verdict')}]  抽{r['frames_sampled']}帧/有脸{r['frames_with_face']}")
         if r.get("frames_with_face"):
             print(f"    与{r['char']}: min {r['sim_min']} / mean {r['sim_mean']}"
@@ -455,9 +535,19 @@ def main():
     bad = [r for r in results if r.get("verdict") == "FAIL"]
     unv = [r for r in results if r.get("verdict") == "UNVERIFIED"]
     warn = [r for r in results if r.get("verdict") == "WARN"]
-    print(f"\n汇总：{len(results)-len(bad)-len(unv)-len(warn)} PASS / {len(warn)} WARN / "
-          f"{len(bad)} FAIL / {len(unv)} UNVERIFIED")
-    # rc 契约：0 PASS（含 WARN）｜2 FAIL｜3 仅有 UNVERIFIED（盲区，不短路）
+    skip = [r for r in results if r.get("verdict") == "SKIP"]
+    other = [r for r in results if r.get("verdict") in ("NOFACE", "NOANCHOR")]
+    npass = len(results) - len(bad) - len(unv) - len(warn) - len(skip) - len(other)
+    print(f"\n汇总：{npass} PASS / {len(warn)} WARN / {len(bad)} FAIL / {len(unv)} UNVERIFIED"
+          f" / {len(skip)} SKIP / {len(other)} 未判（无脸·无锚点）")
+    if skip:
+        print("  SKIP 明细（按设定无脸 ⇒ 合法放行。**必须留痕**："
+              '否则名单会退化成「想免检就加进名单」的暗门）')
+        for r in skip:
+            print(f"      ⊘ {r['video']}  {r.get('note','')}")
+    # rc 契约：0 PASS（含 WARN / **SKIP**）｜2 FAIL｜3 仅有 UNVERIFIED（盲区，不短路）
+    # ⚠ SKIP 归入 rc=0 的理由：它是「判据**不适用**」，判定是明确的（确实没脸），
+    #   不是「没判」。若把 SKIP 算作 UNVERIFIED，无脸角色的每个镜头都会卡死总闸。
     if bad:
         sys.exit(2)
     sys.exit(3 if unv else 0)

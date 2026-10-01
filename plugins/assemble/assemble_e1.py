@@ -781,6 +781,108 @@ def precheck_slots() -> tuple[list, list]:
     return missing, short
 
 
+# ============================ 运动量门禁（第六道） ============================
+def _motion_cfg() -> dict:
+    """读项目侧 `产线/_project_data/drama_ext.json` → `motion_gate`。
+
+    ⭐ **缺省值守恒**：没有该配置的项目拿到 `strict=False`（**只告警不拦**），
+    与本次改造之前的行为**逐字一致** —— 本门禁不会打断任何既有项目的生产。
+
+    为什么新门禁要能关：既有项目（如年兽）走的是全 H3 视频路线，且已交付；
+    一道新硬门禁若在它们身上直接 fail-closed，等于**追溯性地把历史产物判死**。
+    判据对了，但落地方式错了。要 strict 就到项目侧显式开。
+    """
+    d: dict = {"max_still_sec": 2.0, "window_sec": 3.0, "strict": False}
+    try:
+        pd = Path(str(_proj_mod().PROJECT_DATA))
+        p = pd / "drama_ext.json"
+        if p.exists():
+            g = (json.loads(p.read_text(encoding="utf-8")) or {}).get("motion_gate") or {}
+            if isinstance(g, dict):
+                for k in list(d):
+                    if k in g:
+                        d[k] = g[k]
+    except Exception:      # noqa: BLE001 —— 配置读不出 = 没配，走缺省；不得因此炸掉装配
+        pass
+    return d
+
+
+def precheck_motion(cfg: dict | None = None) -> tuple[list, list]:
+    """装配前门禁（第六道）：**结构性静止**。
+
+    为什么必须有这一道：槽位表里早就写着三行判据 ——
+        「红果禁 >2s 静态」「连续 3 秒内必须有真实运动」「Ken Burns 只是预览替身，不计入合格」
+    但那三行**只是打印给人看的**。前五道 fail-closed 门禁（空槽 / 素材过短 /
+    派生物 / 画风 / 口型）**没有一道会碰运动量**。年兽的教训就是"前四道全绿照样
+    把片子交出去了"—— 口型门禁是这么补上的，这道同理。
+
+    判据（按时间轴顺序推进）：
+      ① 静帧槽（kind="still"）：整槽算静止（Ken Burns **不计入合格**）→ 超过阈值即问题
+      ② 视频槽：真实运动只算 `min(源时长, 槽时长)`；**冻结补长部分算静止**
+      ③ 连续静止累计超过 `window_sec` ⇒ 问题（不论分散在几个槽）
+
+    ⚠ 本道只看**时间轴结构**（槽声明 + 素材时长），不做画面识别 ——
+      画面级实测由 `drama-ext` 的 `motion-scan` 在**装配之后**对成片做（帧差 + 网格方差）。
+      两道互补：结构挡"明显超长静止"，画面挡"看起来在动其实只是单层推拉"。
+
+    返回 (problems, warns)。
+    """
+    c = cfg or _motion_cfg()
+    max_still = float(c.get("max_still_sec", 2.0))
+    win = float(c.get("window_sec", 3.0))
+    probs: list = []
+    warns: list = []
+
+    run = 0.0            # 连续静止累计
+    run_from = None      # 这段连续静止从哪个槽开始
+    for (name, kind, d, src, label, note) in T:
+        d = float(d)
+        if kind == "video":
+            sp = resolve_src(name, src)
+            sd = 0.0
+            if sp is None:
+                # 空槽：由空槽门禁负责报错；这里只把它算作静止（占位色确实不动）
+                run += d
+                if run_from is None:
+                    run_from = name
+            else:
+                try:
+                    sd = dur_of(sp)
+                except Exception:      # noqa: BLE001
+                    warns.append(f"{name}：素材时长读不出 → 该槽运动量**未被核验**")
+                    continue
+                motion = max(0.0, min(sd, d))
+                freeze = max(0.0, d - motion)
+                if motion > 0.0:       # 有真实运动 ⇒ 打断连续静止
+                    run = 0.0
+                    run_from = None
+                if freeze > max_still + 1e-6:
+                    probs.append(
+                        f"{name}：冻结补长 {freeze:.2f}s（槽 {d:g}s，源仅 {sd:.2f}s）"
+                        f" —— 该段**画面完全静止**，超过 {max_still:g}s")
+                run += freeze
+                if run_from is None:
+                    run_from = name
+        elif kind == "still":
+            if d > max_still + 1e-6:
+                probs.append(f"{name}：静帧槽 {d:g}s > {max_still:g}s"
+                             f"（**Ken Burns 不计入合格**）")
+            run += d
+            if run_from is None:
+                run_from = name
+        else:                          # pend：待补空槽，占位也是静止的
+            run += d
+            if run_from is None:
+                run_from = name
+
+        if run > win + 1e-6 and run_from:
+            probs.append(f"自 {run_from} 起**连续静止 {run:.2f}s** > {win:g}s"
+                         f"（角色动作 / 环境运动 / 镜头运动三者全无 = 图片轮播，直接否决）")
+            run = 0.0
+            run_from = None
+    return probs, warns
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
     only = next((a for a in args if not a.startswith("--")), None)
@@ -887,6 +989,31 @@ if __name__ == "__main__":
     else:
         print("  ✓ 说话镜口型齐备")
     for w in lwarns:                    # "核不了"只提示，不拦（判不定不报 FAIL）
+        print(f"  ⚠ {w}")
+
+    # ---- 运动量门禁（第六个独立判据）----
+    # 与前五道都不重叠：素材齐、派生物新、画风对、口型齐 —— **全过 ≠ 画面在动**。
+    # 判据原文一直在槽位表里（禁 >2s 静态 / 连续 3s 须有真实运动 / Ken Burns 不计入），
+    # 但从来只是"打印给人看"，没有任何一道会拦 —— 2026-10-01 补为 fail-closed。
+    mcfg = _motion_cfg()
+    mprobs, mwarns = precheck_motion(mcfg)
+    if mprobs:
+        tag = "拒收（strict）" if (mcfg.get("strict") and "--allow-static" not in args) else "告警"
+        print(f"  ✗ {len(mprobs)} 处**结构性静止**（{tag}；红果按图片轮播直接否决）：")
+        for x in mprobs:
+            print(f"      · {x}")
+        if mcfg.get("strict") and "--allow-static" not in args:
+            print("\n  拒收：**静止超过阈值的段不得交付**。")
+            print("  修法：补真实运动（多层视差 / 角色动效 / 镜头轨迹），"
+                  "或重出更长的段以消除冻结补长。")
+            print("  仅看剪辑节奏可加 `--allow-static` 显式接受 —— 该产物**不得交付**。")
+            raise SystemExit(3)
+        print("  ⚠ 本门禁当前为**告警模式**（项目侧 `drama_ext.json` → `motion_gate.strict`"
+              " 未开启，缺省守恒不打断既有项目）—— 该产物**仍不得交付**。")
+    else:
+        print(f"  ✓ 运动量门禁通过（无 >{mcfg.get('max_still_sec', 2):g}s 静止，"
+              f"无 >{mcfg.get('window_sec', 3):g}s 连续无运动）")
+    for w in mwarns:
         print(f"  ⚠ {w}")
     print()
 
