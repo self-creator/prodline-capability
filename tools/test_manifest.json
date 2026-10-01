@@ -20,10 +20,6 @@
     "why": "运行期守卫（在配音/H3 任务不空闲时拒绝抢占 GPU）：由流程内联调用；判的是**当下环境**，不是代码正确性，故不进回归套件。"
   },
   {
-    "path": "plugins/qc-gate/_lip_check.py",
-    "why": "口型检查本体（需视频 + 参考音频/嵌入）：被 gate_lipsync 调用，也可单独以视频路径跑；不是回归判据。"
-  },
-  {
     "path": "plugins/qc-gate/gate_appearance.py",
     "why": "SIT 单项判据本体（需成片/参考图路径）：由 qc_gate 调用；不是回归判据。"
   },

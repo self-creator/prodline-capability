@@ -160,7 +160,7 @@ PLUGINS_SPEC: list[dict] = [
         requires=["stage-gates"],
         files=[
             "qc_gate.py", "gate_identity.py", "gate_beast.py", "gate_lipsync.py",
-            "gate_appearance.py", "_diag_L3.py", "_lip_check.py", "_lip_metric.py",
+            "gate_appearance.py", "_diag_L3.py",
             "_scan_band.py", "_test_L3_swap.py",
         ],
         assets=[],

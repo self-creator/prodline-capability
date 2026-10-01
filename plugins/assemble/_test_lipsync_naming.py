@@ -135,5 +135,44 @@ finally:
         #   清理失败不许把判据带走。详见 tools/preflight.py 的 `_scratch`。
         pass
 
+# ---- 4) `_sr/` 命名契约体检：防「做了，但装配看不见」 ----
+# 2026-10-01 实修的真缺陷：超分脚本产出 `_sr/<镜>_seedvr1080.mp4`，
+# 取用侧认 `_sr/<镜>_红果规格.mp4` ⇒ **超分做了、装配静默回退原片**。
+# 本段把"扫到 0 个合规名 ⇒ 硬失败"这条空洞守卫钉住，并配**反例配对**。
+print("\nT4 `_sr/` 命名契约体检（防『做了但装配看不见』）")
+tmp2 = Path(tempfile.mkdtemp(prefix="sraudit_test_"))
+try:
+    d = tmp2 / "_sr"
+    d.mkdir()
+    wrong = d / f"{ONE}_seedvr1080.mp4"        # 旧脚本的**实际**产出名（真实存在过）
+    wrong.write_bytes(b"x")
+    p3, _ = A.audit_sr_dir(d)
+    ck("反例：只有不合契约的名字 → **硬失败**（合规 0 个 = 空洞守卫）",
+       len(p3) == 1, p3)
+    ck("且判词**点名到文件**（不能只说『有问题』）",
+       f"{ONE}_seedvr1080.mp4" in p3[0], (p3[0][:70] if p3 else ""))
+
+    # 正例配对：补上契约名 → 必须不再硬失败（证明上一条不是"什么都拒"的恒真守卫）
+    right = d / f"{ONE}_红果规格.mp4"
+    right.write_bytes(b"x")
+    p4, w4 = A.audit_sr_dir(d)
+    ck("正例配对：补上契约名后**不再硬失败**", p4 == [], p4)
+    ck("但仍要**看得见**那个无主文件（不静默吞掉）",
+       len(w4) == 1 and "相符 1" in w4[0] and "共 2" in w4[0], w4)
+    # 元断言：确认这一路真的走的是**磁盘扫描**（若哪天改成读缓存/替身，这里会先响）
+    ck("元断言：报告的『共 N』== 磁盘实际文件数（证明真扫了盘）",
+       "共 2" in (w4[0] if w4 else ""),
+       f"磁盘 {len(list(d.rglob('*.mp4')))} 个")
+
+    empty = tmp2 / "_empty"
+    empty.mkdir()
+    ck("对照：空目录返回空 ——『没做后处理』与『做了但认不出』必须分开",
+       A.audit_sr_dir(empty) == ([], []), A.audit_sr_dir(empty))
+finally:
+    try:
+        shutil.rmtree(tmp2, ignore_errors=True)
+    except BaseException:            # 同 T3：删除钩子抛 SystemExit，不许把判据带走
+        pass
+
 print("\n" + ("全部通过 ✅" if _ok else "有失败 ❌"))
 sys.exit(0 if _ok else 1)

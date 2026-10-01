@@ -567,6 +567,47 @@ def sr_variant(c: str, kind: str) -> str:
     return f"_sr/{stem}_口型.mp4" if kind == "lip" else f"_sr/{stem}.mp4"
 
 
+def audit_sr_dir(sr_dir: Path | None = None) -> tuple[list, list]:
+    """`_sr/` 目录的**命名契约体检** —— 防「做了，但装配看不见」。
+
+    背景（2026-10-01 实修的**真缺陷**，非假想）：超分批处理脚本产出的是
+    `_sr/<镜>_seedvr1080.mp4`，而取用侧（`sr_variant` / `_sr_name`）认的是
+    `_sr/<镜>_红果规格.mp4` —— 全库**没有任何改名环节**
+    ⇒ 超分确实做了，装配却**静默回退原片**（`resolve_src` 找不到就返回原路径），
+    一道告警都没有。它与口型链那两处断链（`_stageB_lipsync_regen.py` 指向已搬走的脚本、
+    `_口型` 插错位置）**同型**：**产出方与消费方各写各的名字**。
+
+    ⭐ 判据（方向刻意偏"硬"）：
+      · `_sr/` 不存在 → 正常（本集没做后处理），返回空。
+      · `_sr/` 存在且有 mp4、**却一个都不合契约** ⇒ **硬失败**
+        （"扫到 0 个"正是"做了但看不见"的指纹 —— 空洞守卫）。
+      · 有合规的 → 通过，但把**无主文件**逐条列出（不阻断，必须看得见）。
+
+    返回 (确凿问题, 提示)。
+    """
+    d = Path(sr_dir) if sr_dir is not None else (EP / "_sr")
+    if not d.exists():
+        return [], []
+    files = sorted(p for p in d.rglob("*.mp4") if p.is_file())
+    if not files:
+        return [], []
+    contract = set()
+    for row in T:
+        src = row[3]
+        for one in (src if isinstance(src, (list, tuple)) else [src]):
+            contract.add(Path(sr_variant(one, "plain")).name)
+            contract.add(Path(sr_variant(one, "lip")).name)
+    ok = [p for p in files if p.name in contract]
+    orphan = [p.relative_to(d).as_posix() for p in files if p.name not in contract]
+    if not ok:                          # ⭐ 空洞守卫：有文件、认得出 0 个 ⇒ 硬失败
+        return ([f"`{d.name}/` 下有 {len(files)} 个 mp4，但**按契约一个都认不出** "
+                 f"⇒ 后处理白做（装配会静默用原片）。合规名形如 "
+                 f"`{sorted(contract)[0]}`。无主文件：" + "、".join(orphan[:6])], [])
+    return [], ([] if not orphan else
+                [f"`{d.name}/` 相符 {len(ok)} / 共 {len(files)} —— 有 {len(orphan)} 个"
+                 f"**无主文件**（取名不合契约，装配不会用）：" + "、".join(orphan[:6])])
+
+
 def resolve_slot_names(name, src):
     """**纯解析**：返回该槽实际会用到的文件名列表（**不写任何文件**，无副作用）。
 
@@ -792,6 +833,26 @@ if __name__ == "__main__":
         print("  ⚠ 已按 `--allow-stale-derived` 继续 —— 该产物**用的是旧派生物，不得交付**。")
     else:
         print("  ✓ 派生物与源同步（取用版溯源已核）")
+
+    # ---- `_sr/` 命名契约体检（独立判据；**必须排在口型门禁之前**）----
+    # 与其它几道不同：它不针对某一类**缺陷**，而是核"后处理产物**名字对不对得上**"。
+    # 2026-10-01 实修：超分脚本产出 `_sr/<镜>_seedvr1080.mp4`，取用侧认的是
+    # `_sr/<镜>_红果规格.mp4` ⇒ 超分**做了、装配看不见**（静默回退原片，零告警）。
+    # ⚠ 顺序理由：口型门禁会 `SystemExit(3)` 早退。若本道排在它之后，一旦缺口型版，
+    #   "名字全都不合契约"这种**更根本**的诊断就**永远显示不出来** —— 与闸门"不短路"同源。
+    # ⚠ 本道**不设 bypass**：它不是剪辑/画风那种"可以取舍"的事，只能说明
+    #   产出方与消费方的名字分叉了 —— 改名是唯一正解。
+    srprobs, srwarns = audit_sr_dir()
+    if srprobs:
+        print("  ✗ `_sr/` 命名契约体检 FAIL：")
+        for x in srprobs:
+            print(f"      · {x}")
+        print("\n  拒收：后处理产物**认不出来** = 与没做等价，却会让人以为做了。"
+              "\n  修法：按 `sr_variant()` 的契约改名（生成方与消费方必须同名）。")
+        raise SystemExit(3)
+    print("  ✓ `_sr/` 命名契约体检通过（无后处理目录，或产物全部合契约）")
+    for w in srwarns:
+        print(f"  ⚠ {w}")
 
     # ---- 画风门禁（与"空槽"是**两个独立判据**：素材齐备 ≠ 画风一致）----
     ok_style, why_style = precheck_style()

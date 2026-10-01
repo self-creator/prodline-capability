@@ -21,11 +21,9 @@
 - `qc_gate.py`
 - `gate_identity.py`
 - `gate_beast.py`
-- `gate_lipsync.py`
+- `gate_lipsync.py`（**口型判据唯一真身** —— SyncNet，判据 `|offset| ≤ 1 帧`）
 - `gate_appearance.py`
 - `_diag_L3.py`
-- `_lip_check.py`
-- `_lip_metric.py`（**用例表已外置**到项目侧 `产线/_project_data/lip_metric_cases.json`）
 - `_scan_band.py`
 - `_test_L3_swap.py`
 
@@ -51,5 +49,9 @@
   **DINOv2 整体嵌入判别力弱**（同角色 min 0.263 < 跨角色 max 0.681，两分布重叠）→ 最高只报 WARN；
   且两者维度不同（512/384），**绝不能混 stack**。
 - **拟人小兽角色**的 ArcFace 不适用（0.40–0.51 噪声，常检不出脸）。
+- **口型判据只有一条** = `gate_lipsync.py`（SyncNet）。历史上的手搓「MAR ↔ 音频包络互相关」
+  口径（`_lip_check.py` / `_lip_metric.py` / `lip_metric.py`）**已于 2026-10-01 全部删除**：
+  同一件事三份实现，且都比 SyncNet 弱，留着就是"判据有两个答案"。
+  要复算历史数字请从 git 历史取（`git log --all -- plugins/qc-gate/_lip_metric.py`）。
 - `blackdetect` **抓不到本项目的空槽占位**（占位是深灰蓝底 + 字幕，不是纯黑）→
   靠 L2b 灰度标准差判据才抓得出（实测 E1 预览版含 24.0s 空槽 = 全片 28%）。
