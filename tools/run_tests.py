@@ -63,6 +63,29 @@ _INTERP_MARK = re.compile(r"^#\s*interpreter:\s*([A-Za-z_][A-Za-z0-9_]*)\s*$")
 _NOT_A_TEST = re.compile(r"^#\s*not-a-test:\s*(.*)$")
 _NAME_CONV = re.compile(r"^(?:_test_.+|selftest_.+)\.py$")
 
+# ⭐ **机器可读**的「环境阻断」标记（2026-10-01 补）。
+#   `env_blocked` 那段提示是**散文**，只负责给人看；下游（例如 `tools/review_probe.py`
+#   的评审复跑回执）**不该靠匹配散文**来分类"环境不让干活"还是"判据判红了" ——
+#   散文改一个字就会静默失配（本项目在别处栽过这种"靠措辞对齐"的坑）。
+#   ⇒ 两者配对：这个稳定 token 给机器，散文给人。
+#   ⚠ 语义边界：它**只**表示"这一类失败不是判据结论"，**不**表示通过 ——
+#     退出码仍是 1（fail-closed），下游据此最多降到"判不定"。
+ENV_BLOCKED_MARK = "[env-blocked]"
+
+
+def env_blocked_report(names: list[str]) -> str:
+    """把"环境阻断"汇成一段可打印文本。
+
+    ⭐ 抽成函数是为了**能被自检直接断言** —— 直接写在 `main()` 里就只能靠读源码相信它，
+      而"源码里写了"和"实际跑出来是那样"是本项目反复栽过的两回事。
+    """
+    lines = [f"⚠ 其中 {len(names)} 条是**环境阻断**（沙箱 safe-delete 批量阈值），"
+             f"**不是判据结论**：{ENV_BLOCKED_MARK}"]
+    lines += [f"      {r}" for r in names]
+    lines.append("  处置：**逐条单独重跑**（同一轮累计删除数回落即可）；"
+                 "若单独重跑仍失败，那才是真缺陷。")
+    return "\n".join(lines)
+
 # ⭐ 发现面的**强制声明域**：`tools/` 的**顶层** .py 必须二选一 ——
 #   要么是判据（自声明或命名约定），要么显式写 `# not-a-test: 理由`。
 #   由来（第七轮复检 · DeepSeek #4 / GLM 建议 3）：改成自动发现之后，
@@ -472,6 +495,19 @@ def cmd_selftest() -> int:
            _pr.returncode == 3,
            f"rc={_pr.returncode} / {((_pr.stdout or '') + (_pr.stderr or '')).strip()[-90:]}")
 
+    # ---- ⑱ 环境阻断报告：**机器人可读标记**必须真的出现在那段文本里 ----
+    #   由来（2026-10-01 实测）：下游（评审复跑回执）要区分"环境不让干活"与"判据判红"，
+    #   若靠匹配那句**散文**，改一个字就静默失配。故给一个稳定 token，并在此断言它真在。
+    _rep = env_blocked_report(["tools/x.py", "plugins/y.py"])
+    ck("⑱ 环境阻断报告里带**机器可读标记**（下游不得靠匹配散文分类）",
+       ENV_BLOCKED_MARK in _rep, _rep[:90])
+    ck("⑱ 反例配对：报告里同时**逐条列出**被阻断的判据（点名，不是只说「有 N 条」）",
+       "tools/x.py" in _rep and "plugins/y.py" in _rep, _rep[:120])
+    ck("⑱ 反例配对：报告里写明**处置**（逐条单独重跑），否则读的人无从下手",
+       "单独重跑" in _rep, _rep[-90:])
+    ck("⑱ 反例配对：报告**不得**把这一类说成通过（标记只表示「不是判据结论」）",
+       "通过" not in _rep, _rep[:90])
+
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0
 
@@ -599,12 +635,7 @@ def main(argv: list[str] | None = None) -> int:
     if env_blocked:
         # ⭐ 必须把这一类**单独点名**：它是"环境不让干活"，不是"判据判红了"。
         #   混在失败里报，会让排查方向整体走偏（本项目真栽过这一次）。
-        print(f"⚠ 其中 {len(env_blocked)} 条是**环境阻断**（沙箱 safe-delete 批量阈值），"
-              f"**不是判据结论**：")
-        for r in env_blocked:
-            print(f"      {r}")
-        print("  处置：**逐条单独重跑**（同一轮累计删除数回落即可）；"
-              "若单独重跑仍失败，那才是真缺陷。")
+        print(env_blocked_report(env_blocked))
     if n_fail:
         print("→ rc=1：有判据失败，**不放行**")
         return 1

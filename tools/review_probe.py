@@ -153,9 +153,11 @@ def plan_binding(disk_sha: str, committed_sha: str | None) -> tuple[bool, str]:
 
 
 _ENV_MARKS = (
-    "[safe-delete]",       # 安全删除钩子：同一轮累计删除超阈值后拦截后续删除
+    "[safe-delete]",       # 安全删除钩子：同一轮累计删除超阈值后拦截后续删除（本机阈值 50/轮）
     "[sandbox]",           # 沙箱拦截（本机实测：`~/.ssh/config` 被拒读）
     "命令被沙箱拦截",
+    "[env-blocked]",       # `tools/run_tests.py` 自己的**机器可读**标记（它把子判据的
+                           #   环境阻断汇总后打出；那是散文之外的一层，专供机器分类）
 )
 
 
@@ -175,10 +177,12 @@ def env_block_reason(text: str) -> str | None:
     ⚠ 这里只做"降级到判不定"，**永不**把任何情形升级成通过 —— 宁可判不定。
 
     ⚠⚠ **识别能力的已知局限**（2026-10-01 实测，不夸大）：拦截记录**不保证**出现在
-      **被跑进程自己的 stderr** 里 —— 本机实测的情形是：记录由**外层包装**打出，
-      而子进程的 stderr 是空的（`push.py --selftest` 那次就是空 stderr + rc=1）。
-      因此本函数**只认得见的那部分**：标记落在子进程 stderr 里时能分对，
-      落不到时回执仍会照它看到的报（可能表现为判红）。
+      **被跑进程自己的 stderr** 里 —— 本机实测两种情形都出现过：
+      ① 记录由**外层包装**打出，子进程 stderr 是空的（那次 `push.py --selftest` 就是空 stderr + rc=1）；
+      ② 记录被**更内层**的子判据吃掉，只有外层子工具自己的汇总里还剩一句
+         （`tools/run_tests.py` 把它做成了 `[env-blocked]` 标记）。
+      故本函数读**合并流**并认三类标记，覆盖上述两种；但**仍不保证穷尽** ——
+      标记落不到任何被捕获的输出里时，回执仍会照它看到的报（可能表现为判红）。
       ⇒ 本函数**不是**"环境问题的通用消解"，正确的处置仍是**在不受限的环境里复跑**；
       "回执判红"与"环境受限"之间的最终区分，仍要由人来判断。
     """
@@ -230,7 +234,10 @@ def _keep_lines(out: str, pats: list[str], n: int = 8) -> str:
 def _run(argv: list[str], py: str) -> tuple[int, str, str]:
     """返回 (退出码, stdout+stderr, stderr)。
 
-    ⭐ stderr **单独**回传：环境阻断的标记只出现在 stderr 上，混在一起判会漏。
+    ⭐ 三样都回传，各有用途：**合并流**给人看（关键行过滤），
+      **stderr** 单独留作环境标记的原始出处（`[sandbox]` 那类只出现在 stderr）。
+      ⚠ 但环境标记**不只在 stderr** —— `tools/run_tests.py` 的汇总标记走 stdout，
+        故分类时读的是**合并流**（见 `cmd_attest`），stderr 只作补充。
     """
     real = [py if a == "{PY}" else a for a in argv]
     try:
@@ -280,8 +287,10 @@ def cmd_attest(py: str, quiet: bool) -> int:
     results: list[dict] = []
     for c in plan:
         rc, out, err = _run(c["argv"], py)
+        # ⭐ 在**合并流**上找标记（run_tests 的汇总标记走 stdout），stderr 作补充。
+        reasons = [x for x in (env_block_reason(out), env_block_reason(err)) if x]
         results.append({**c, "rc": rc, "out": out,
-                        "env_reason": env_block_reason(err)})
+                        "env_reason": reasons[0] if reasons else None})
         results[-1]["env_blocked"] = results[-1]["env_reason"] is not None
 
     inner = compute_verdict(results)
@@ -468,6 +477,10 @@ def selftest() -> int:
                          "  - C:\\Users\\x\\.ssh\\config (file-read)")
     ck("环境标记：沙箱拒读 `~/.ssh/config` ⇒ 识别为环境阻断（本轮实测的那一类）",
        r is not None and "sandbox" in r)
+    r = env_block_reason("⚠ 其中 2 条是**环境阻断**（沙箱 safe-delete 批量阈值），"
+                         "**不是判据结论**：[env-blocked]\n      tools/a.py")
+    ck("环境标记：子工具自己汇总的 `[env-blocked]` 标记 ⇒ 也认（标记走 stdout 的情形）",
+       r is not None and "env-blocked" in r, str(r))
     r = env_block_reason("  - C:\\Users\\x\\.ssh\\config (file-read)")
     ck("环境标记：只有被拒条目、没有标记行 ⇒ **不**误判（反例配对：形状像不等于有标记）",
        r is None)
