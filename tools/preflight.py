@@ -909,7 +909,31 @@ def probe_visibility(slug: str, timeout: int = 12,
     return None, last
 
 
-def check_visibility(rep: Report, slug: str, probe=probe_visibility) -> str:
+def _remote_exists(remote: str = "origin") -> tuple[bool, str]:
+    """本机是否**够得到**远端（**读路径**证据）。返回 `(是否可达, 说明)`。
+
+    ⭐ 由来（第十三轮复检 · GLM-3 中 / DeepSeek-1 高）：匿名 404 有**两种**含义 ——
+      「私有」与「不存在」，单看 404 分不出来。旧实现写成"按私有处理"，
+      等于用一条**推断**当结论。⇒ 补一条**独立**的存在性证据：
+      本机读路径能通 ⇒ 仓库存在（且我们有权限）；两者合起来才成立「存在 + 匿名不可见」。
+    ⚠ 这条证据来自**读路径**，它**不**证明"此前的推送都经过本闸门" —— 不得外推。
+    """
+    try:
+        r = subprocess.run(("git", "ls-remote", "--exit-code", remote), cwd=str(ROOT),
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"`git ls-remote {remote}` 未能执行（{type(exc).__name__}）"
+    if r.returncode == 0:
+        n = len([x for x in (r.stdout or "").splitlines() if x.strip()])
+        return True, f"`git ls-remote {remote}` 成功（{n} 个 ref）"
+    if r.returncode == 2:      # ls-remote --exit-code：可达但**没有任何 ref**（空仓库）
+        return True, f"`git ls-remote {remote}` 可达但无 ref（空仓库）"
+    return False, f"`git ls-remote {remote}` 失败（rc={r.returncode}）"
+
+
+def check_visibility(rep: Report, slug: str, probe=probe_visibility,
+                     exists_probe=_remote_exists) -> str:
     """P5 分支逻辑（抽出来是为了**能被自检直接注入**三种结果）。→ 判定词。
 
     ⭐⭐ **fail-closed**（第八轮复检 · 混元 / DeepSeek#3 / GLM#1 三家一致）：
@@ -950,9 +974,22 @@ def check_visibility(rep: Report, slug: str, probe=probe_visibility) -> str:
                  f"一个旧目录名 ⇒ 公开就是**真的对外泄漏**。⇒ 拒推"
                  f"（先把远端改为私有，或按 STOPLINE.md 清除历史）。")
     elif verdict == "PRIVATE_OR_ABSENT":
-        rep.note(f"P5 远端可见性：`{slug}` 匿名不可读（404）⇒ **按私有处理**"
-                 f"（异地备份，不是对外发布）。⚠ 404 是推断：私有与不存在匿名视角同形，"
-                 f"存在性由 SSH 推送路径另行证明。")
+        # ⭐⭐ 第十三轮复检 · GLM-3 中 / DeepSeek-1 高：404 **不能**"按私有处理"了事 ——
+        #    它在匿名视角下同时覆盖「私有」与「不存在」两种含义。
+        #    ⇒ 取一条**独立**的存在性证据，把「私有」从推断变成**两条证据的合取**。
+        try:
+            exists, ev = exists_probe()
+        except BaseException as exc:  # noqa: BLE001 —— 存在性探不到同样不能放行
+            exists, ev = False, f"存在性探测自身抛错（{type(exc).__name__}: {exc}）"
+        if not exists:
+            rep.fail(f"P5 远端可见性：匿名 404 **且**本机也够不到该远端（{ev}）⇒ 拒推。\n"
+                     f"    含义：404 的两种含义此时**都无法排除**（私有 / 不存在）；\n"
+                     f"    「够不到」可能是地址写错、仓库被删、或凭据失效 —— 三者都不该放行。")
+        else:
+            rep.note(f"P5 远端可见性：`{slug}` **匿名不可读（404）＋ 本机读路径可达** ⇒ "
+                     f"两者合取才成立「存在且匿名不可见」（异地备份，不是对外发布）。\n"
+                     f"    · 匿名 404 ⇒ 排除「匿名可读」；· {ev} ⇒ 排除「不存在」。\n"
+                     f"    ⚠ 这条证据来自**读路径**，不证明「此前的推送都经过本闸门」。")
     else:
         kind = indeterminate_kind(status)
         rep.fail(f"P5 远端可见性：**探测不可达**（{kind}；{why}）⇒ **拒推**（fail-closed）。\n"
@@ -1165,10 +1202,27 @@ def cmd_selftest() -> int:
     ck("反向自检 ⑧：**探到公开** → 走硬失败（拒推），不是只提示",
        v_pub == "PUBLIC" and len(r_pub.problems) == 1, f"problems={len(r_pub.problems)}")
     r_pri = Report()
-    check_visibility(r_pri, "own/repo", lambda s: (404, ""))
-    ck("探到 404 → 记进 note（**放行**）",
+    check_visibility(r_pri, "own/repo", lambda s: (404, ""),
+                     lambda: (True, "演练：本机读路径可达"))
+    ck("探到 404 + 本机读路径可达 → 记进 note（**放行**）",
        not r_pri.problems and not r_pri.unverified and len(r_pri.notes) == 1,
        f"notes={len(r_pri.notes)}")
+    # ⭐⭐ 第十三轮复检 · GLM-3 / DeepSeek-1：404 有**两种**含义（私有 / 不存在），
+    #    单看 404 分不出来 ⇒ 必须再取一条**独立**的存在性证据。
+    _r_pri_no = Report()
+    check_visibility(_r_pri_no, "own/repo", lambda s: (404, ""),
+                     lambda: (False, "演练：本机也够不到"))
+    ck("反向自检：404 **且本机也够不到** ⇒ 拒推"
+       "（404 的两种含义此时都无法排除）",
+       bool(_r_pri_no.problems), str(_r_pri_no.problems)[:90])
+
+    def _raising_exists():
+        raise OSError("演练：存在性探测抛错")
+
+    _r_pri_ex = Report()
+    check_visibility(_r_pri_ex, "own/repo", lambda s: (404, ""), _raising_exists)
+    ck("反向自检：存在性探测**抛错** ⇒ 拒推（探不到不等于安全）",
+       bool(_r_pri_ex.problems), str(_r_pri_ex.problems)[:90])
     # ⭐⭐ 第八轮复检核心（三家一致）：**"探不到"必须是硬失败**（fail-closed）。
     r_un = Report()
     check_visibility(r_un, "own/repo", lambda s: (None, "URLError"))
@@ -1447,8 +1501,12 @@ def cmd_selftest() -> int:
 
         _r_od = Report()
         open_issues(_r_od, _mk("overdue", review_by="2000-01-01", approval="auto"))
-        ck("反向自检：条目**过了复查期限** ⇒ 判不定（挂账不许无限期）",
-           bool(_r_od.unverified), str(_r_od.unverified)[:90])
+        # ⭐ **元断言**（第十三轮复检 · DeepSeek-3 中）：不仅断言"有判不定"，
+        #   还要断言判词**正是本条规则**发出的 —— 否则用例可能被别的规则先拦下，
+        #   看起来红了、其实没在测它自己那条（本轮已出现过一次同型问题）。
+        ck("反向自检：条目**过了复查期限** ⇒ 判不定，且判词出自本条规则（元断言）",
+           bool(_r_od.unverified) and any("复查期限" in x for x in _r_od.unverified),
+           str(_r_od.unverified)[:90])
         _r_od2 = Report()
         _ok2 = open_issues(_r_od2, _mk("future", review_by="2999-12-31", approval="auto"))
         ck("反例配对：期限在将来 ⇒ **不**判不定（证明上条不是恒真）",

@@ -76,6 +76,49 @@ def _git(*args: str) -> subprocess.CompletedProcess:
                           text=True, encoding="utf-8", errors="replace")
 
 
+# 单条规则的**影响面上限**（占历史文件基数的比例）。
+# ⭐ 由来（第十三轮复检 · DeepSeek-5 中）：结构校验只能挡住"形状不对"的行，
+#   挡不住"形状合法但语义错误"的行 —— 例如把规则左侧误写成 `code` 这类常见词，
+#   它会命中几乎整个仓库，而门禁从形状上看不出任何异常。⇒ 补一道**语义侧**预检：
+#   真正改写之前先量出每条规则会命中多少文件，越限即拒绝（除非显式放宽）。
+_IMPACT_LIMIT = 0.5
+
+
+def _impact(lefts: list[str]) -> tuple[list[tuple[str, int]], int]:
+    """各规则在**全部历史**上的命中文件数（去重）+ 历史文件基数（按 `HEAD` 近似）。"""
+    import tempfile
+    shas = (_git("rev-list", "--all").stdout or "").split()
+    base = len([ln for ln in
+                (_git("ls-tree", "-r", "--name-only", "HEAD").stdout or "").splitlines()
+                if ln.strip()]) or 1
+    hits: list[tuple[str, int]] = []
+    for lit in lefts:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".p",
+                                         delete=False) as fh:
+            fh.write(lit + "\n")
+            pf = fh.name
+        try:
+            r = _git(*(("grep", "-l", "-F", "-f", pf) + tuple(shas)))
+            n = len({ln.split(":", 1)[1] for ln in (r.stdout or "").splitlines()
+                     if ":" in ln})
+        finally:
+            Path(pf).unlink(missing_ok=True)
+        hits.append((lit, n))
+    return hits, base
+
+
+def over_limit(hits: list[tuple[str, int]], base: int,
+               limit: float = _IMPACT_LIMIT) -> list[str]:
+    """返回**影响面越限**的规则左侧串（`limit` 为包含边界的上限）。
+
+    ⚠ 抽成纯函数：真仓库上每条规则的影响面都很小，**越限分支永远走不到** ——
+      不抽出来就没法证明这条判据真的会响（本项目反复强调：没被验证过的守卫等于没有）。
+    """
+    if base <= 0:
+        return []
+    return [lit for lit, n in hits if n / base > limit]
+
+
 def tree_sha(rev: str = "HEAD") -> str:
     r = _git("rev-parse", f"{rev}^{{tree}}")
     return (r.stdout or "").strip() if r.returncode == 0 else ""
@@ -142,9 +185,15 @@ def cmd_audit(rules_path: Path, bundle: str) -> int:
             return 2
         old = (_git("rev-list", "--reverse", ref).stdout or "").split()
         new = (_git("rev-list", "--reverse", "HEAD").stdout or "").split()
-        if not old or len(old) != len(new):
+        if not old or len(new) < len(old):
             print(f"✗ 提交数对不上（对照 {len(old)} / 当前 {len(new)}）⇒ 拒绝判定")
             return 2
+        if len(new) > len(old):
+            # ⚠ 配对假设：历史是**线性**的，且改写之后新增的提交都排在末尾。
+            #   若中间被插入过提交，配对会错位 —— 那时长度虽对得上，内容却对不上，
+            #   审计会以"多改/漏改"的形式报出来（而不是静默通过）。
+            print(f"· 当前历史比对照多 {len(new) - len(old)} 个提交（按末尾追加配对）")
+            new = new[:len(old)]
         bad: list[str] = []
         n_changed = 0
         for i, (o, n) in enumerate(zip(old, new), 1):
@@ -152,18 +201,22 @@ def cmd_audit(rules_path: Path, bundle: str) -> int:
             changed = {p for p in set(ot) | set(nt) if ot.get(p) != nt.get(p)}
             n_changed += len(changed)
             expect = _files_with_rules(o, lefts)
-            extra = sorted(changed - expect)
+            extra = sorted(changed - expect)      # 多改：变了，但旧内容里没有规则串
+            missed = sorted(expect - changed)     # 漏改：旧内容里有规则串，却没变
             if extra:
-                bad.append(f"#{i} 变了但旧内容不含任何规则串：{extra[:5]}"
+                bad.append(f"#{i} **多改**（变了但旧内容不含规则串）：{extra[:5]}"
                            + (f"（另 {len(extra) - 5} 个）" if len(extra) > 5 else ""))
+            if missed:
+                bad.append(f"#{i} **漏改**（旧内容含规则串却没变）：{missed[:5]}"
+                           + (f"（另 {len(missed) - 5} 个）" if len(missed) > 5 else ""))
         print(f"· 对照 {len(old)} 个提交，共 {n_changed} 个文件发生变化")
         if bad:
-            print(f"✗ 审计不通过（{len(bad)} 个提交有多改的文件）⇒ 怀疑改写动到了不该动的内容：")
+            print(f"✗ 审计不通过（{len(bad)} 项）⇒ 改写与规则不符：")
             for b in bad[:10]:
                 print(f"    {b}")
             return 1
-        print("✓ 审计通过：每个提交里**变化的文件都含规则串**"
-              "（即改写只动了它该动的地方）")
+        print("✓ 审计通过：**双向一致** —— 变化的文件都含规则串（无多改），"
+              "含规则串的文件都变了（无漏改）")
         return 0
     finally:
         _git("branch", "-D", ref)
@@ -205,6 +258,14 @@ def cmd_selftest() -> int:
     ck("反例配对：合规文件的问题清单为**空**（证明上面几条不是恒真）",
        check_rules(good)[1] == [])
 
+    ck("影响面：**越限**的规则被识别出来（形状合法但语义危险的规则只有这道挡得住）",
+       over_limit([("常见词", 60), ("特征串", 5)], 100) == ["常见词"],
+       str(over_limit([("常见词", 60), ("特征串", 5)], 100)))
+    ck("反例配对：**恰好等于**上限 ⇒ 不算越限（边界为包含）",
+       over_limit([("x", 50)], 100) == [], str(over_limit([("x", 50)], 100)))
+    ck("反例配对：基数取不到（0）⇒ 不误报（判不了不等于有问题）",
+       over_limit([("x", 10)], 0) == [], str(over_limit([("x", 10)], 0)))
+
     # 树指纹读取：真仓库里必须拿得到（拿不到则"执行后核对"这条纪律无从谈起）
     ck("能在本仓库读到 `HEAD` 的树指纹（执行后核对纪律的前提）",
        len(tree_sha()) == 40, tree_sha())
@@ -224,6 +285,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="逐提交审计：给出**改写前**的 `git bundle` 路径，"
                          "断言「实际变化的文件」⊆「内容含规则串的文件」")
     ap.add_argument("--selftest", action="store_true", help="给本工具的校验逻辑做体检")
+    ap.add_argument("--allow-wide", action="store_true",
+                    help="显式接受「单条规则影响面超过上限」—— 仅在确认规则确实是特征串时使用")
     args = ap.parse_args(argv)
 
     if args.selftest:
@@ -260,9 +323,23 @@ def main(argv: list[str] | None = None) -> int:
     bundle = ROOT.parent / "_gitbackup"
     if not args.apply:
         print("· 未加 `--apply` ⇒ 只校验不执行。")
-        print(f"· 若执行，将先写备份到 {bundle}，再调用历史重写工具，"
-              f"最后核对树指纹仍为 {before[:12]}。")
+        print(f"· 若执行，将先做**影响面预检**，再写备份到 {bundle}，"
+              f"然后调用历史重写工具，最后核对树指纹仍为 {before[:12]}。")
         return 0
+
+    # ⭐ 语义侧预检：单条规则的影响面（形状合法但语义错误的规则只有这里挡得住）。
+    hits, base = _impact([r.split("==>", 1)[0] for r in rules])
+    print(f"· 影响面预检（按 `HEAD` 文件基数 {base} 计）：")
+    for lit, n in hits:
+        ratio = n / base
+        mark = "　⚠ **越限**" if ratio > _IMPACT_LIMIT else ""
+        print(f"    {n:>5} 个文件（{ratio:5.1%}）  {lit[:40]}{mark}")
+    wide = over_limit(hits, base)
+    if wide and not args.allow_wide:
+        print(f"\n✗ 有 {len(wide)} 条规则**影响面越限**（>{_IMPACT_LIMIT:.0%}）⇒ 拒绝执行。")
+        print("  含义：影响面过大的规则即使形状合法，也极可能误伤（例如把常见词当成特征串）。")
+        print("  处置：先确认这些规则确实是本项目的**特征串**；确认无误后再加 `--allow-wide`。")
+        return 2
 
     bundle.mkdir(parents=True, exist_ok=True)
     bak = bundle / "scrub-pre-apply.bundle"
