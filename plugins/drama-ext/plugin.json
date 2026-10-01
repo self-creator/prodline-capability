@@ -1,0 +1,49 @@
+{
+  "name": "drama-ext",
+  "version": "0.1.0",
+  "title": "漫剧/动画形态适配扩展（反PPT · 无脸豁免 · 文字保护 · 画风态 · 显存守卫）",
+  "description": "让一条为真人短剧建的产线接得住动画/漫剧形态：运动量（反图片轮播）、无脸角色豁免、剧情文字保护、画风态注册、全局显存守卫。全部走项目侧数据驱动 + 缺省值守恒，对既有项目零影响。",
+  "stage": 41,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [],
+  "commands": [
+    {
+      "name": "gpu-mem",
+      "summary": "全局显存守卫：只读 nvidia-smi，判「能不能投队列」（例：run gpu-mem）",
+      "script": "gpumem.py"
+    },
+    {
+      "name": "motion-scan",
+      "summary": "运动量判据（反图片轮播）：连续静止 / 3 秒窗口 / 疑似单层推拉（例：run motion-scan -- --video x.mp4）",
+      "script": "motion_scan.py"
+    },
+    {
+      "name": "faceless",
+      "summary": "无脸角色豁免：包一层 L3 身份门，把声明段的 UNVERIFIED 改判 SKIP（例：run faceless -- --ep 1）",
+      "script": "faceless_rule.py"
+    },
+    {
+      "name": "text-shield",
+      "summary": "剧情文字保护：核对/导出保护区，防止擦字流水线抹掉必须存在的字（例：run text-shield -- --ep 1）",
+      "script": "textshield.py"
+    },
+    {
+      "name": "style-state",
+      "summary": "画风态注册与台账校验（例：run style-state -- --ep 1）",
+      "script": "stylestate.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "drama",
+    "animation",
+    "qc",
+    "extension"
+  ]
+}
