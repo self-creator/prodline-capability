@@ -90,5 +90,17 @@
   {
     "path": "plugins/watermark/wm_check.py",
     "why": "水印检查库（无 `__main__` 入口，被 watermark 插件 import）；不是回归判据。"
+  },
+  {
+    "path": "plugins/upscale/sr_check.py",
+    "why": "画质判据本体（空放大检测）：入口需要**原始片 + 交付片**两条真实素材路径才能跑，由产线按段调用；不是「零参数、自判成败」的回归判据。回归侧另有 tools/preflight.py 覆盖其内容解耦与泄漏面。"
+  },
+  {
+    "path": "plugins/upscale/flicker.py",
+    "why": "画质判据本体（超分闪烁检测）：需要待检片与基准片路径，且阈值本机尚未标定（默认只报告）；不是回归判据。"
+  },
+  {
+    "path": "plugins/upscale/upscale.py",
+    "why": "生成式超分工具（需 provider 与模型，provider 缺失即退出码 3）：是**生产工具**不是判据；不进回归套件。"
   }
 ]

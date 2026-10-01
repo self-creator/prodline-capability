@@ -43,6 +43,7 @@ def _proj_mod():
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -60,12 +61,17 @@ WORKSPACE_IMG = ROOT / ".h3-workbench" / "cond_in"  # 首帧条件图的 workspa
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 # ---- 红果规格常量 ----
-GEN_W, GEN_H = 360, 640          # H3 原生竖屏（9:16）
+GEN_W, GEN_H = 360, 640          # H3 原生竖屏（9:16）—— **缺省值**，可被项目侧/参数覆盖
 TARGET_W, TARGET_H = 1080, 1920  # 红果交付分辨率
 TARGET_FPS = 30                  # >=25fps
 TARGET_BITRATE = "12M"           # >=5500kbps，红果建议 8000-15000kbps
 MAX_SIDE = 2048                  # 超分接口上限
 MAX_MP = 4.0                     # 超分接口 4MP 上限
+MAX_GEN_SIDE = 1024              # H3 直出上限（skill 实测）：单边 px 不得超过
+# ⚠ 生成尺寸为什么值得调：H3 直出越大 ⇒ 原始信息越多 ⇒ 交付前要放大的倍数越小。
+#   360x640 → 1080x1920 是 **x3 空放大**（实测回缩 PSNR 45.67 dB，等于没补细节）；
+#   用满 1024 边的 576x1024 原始像素量 x2.56，放大倍数降到 x1.875。**零额外依赖**。
+#   别的项目不给配置 ⇒ 仍是 360x640（缺省值守恒）。
 
 
 def api(path: str, payload: dict | None = None, timeout: int = 60) -> dict:
@@ -201,6 +207,70 @@ def ensure_image_in_workspace(src: Path) -> Path:
     return dst
 
 
+def _project_gen_size() -> tuple[int, int] | None:
+    """项目侧出片尺寸（内容外置）：`<项目根>/产线/_project_data/drama_ext.json` 的 `h3_gen`。
+
+    例：{"h3_gen": {"w": 576, "h": 1024}}
+    **缺省值守恒**：没有这个键 ⇒ None ⇒ 走 360x640，与今天一模一样。
+    """
+    try:
+        p = Path(str(_proj_mod().PROJECT_DATA)) / "drama_ext.json"
+        if not p.exists():
+            return None
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        g = (obj or {}).get("h3_gen")
+        if isinstance(g, dict) and g.get("w") and g.get("h"):
+            return int(g["w"]), int(g["h"])
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_gen(args) -> tuple[int, int]:
+    """出片尺寸优先级：`--gen-w/h` > 环境变量 `H3_GEN_W/H` > 项目侧 `h3_gen` > 360x640。"""
+    w = h = None
+    if getattr(args, "gen_w", None) and getattr(args, "gen_h", None):
+        w, h = int(args.gen_w), int(args.gen_h)
+    else:
+        ew, eh = os.environ.get("H3_GEN_W"), os.environ.get("H3_GEN_H")
+        if ew and eh:
+            w, h = int(ew), int(eh)
+        else:
+            pr = _project_gen_size()
+            if pr:
+                w, h = pr
+    if w is None:
+        return GEN_W, GEN_H
+    ow, oh = w, h
+    w -= w % 2                     # 编码器要求偶数边
+    h -= h % 2
+    if (w, h) != (ow, oh):
+        print(f"[WARN] 出片尺寸取偶：{ow}x{oh} -> {w}x{h}", file=sys.stderr)
+    if max(w, h) > MAX_GEN_SIDE:
+        # fail-closed：宁可不出片，也不拿一个必然被接口拒/必然 OOM 的尺寸去排队
+        print(f"[ERR] 出片尺寸 {w}x{h} 单边超过 H3 直出上限 {MAX_GEN_SIDE}px", file=sys.stderr)
+        raise SystemExit(2)
+    if abs(w / h - GEN_W / GEN_H) > 0.01:
+        print(f"[WARN] 出片尺寸 {w}x{h} 不是 9:16（交付阶段仍会强制缩放到 1080x1920）",
+              file=sys.stderr)
+    return w, h
+
+
+def _fit_sr_scale(w: int, h: int, want: float) -> tuple[float, int, int]:
+    """把超分倍数降到接口合法档（MAX_SIDE / MAX_MP）。
+
+    ⚠ **这是修 bug**：原实现算出超限尺寸后只 `print WARN` 就照样提交 ——
+    出片尺寸一旦调大（如 576x1024 x3 = 1728x3072 已超 MAX_SIDE）必然 422 或显存爆。
+    现在**向下取合法整数档**，并把实际生效的倍数打印出来（可追溯）。
+    """
+    top = max(1, int(float(want)))
+    for cand in range(top, 0, -1):
+        tw, th = int(w * cand), int(h * cand)
+        if tw <= MAX_SIDE and th <= MAX_SIDE and (tw * th) / 1e6 <= MAX_MP:
+            return float(cand), tw, th
+    return 1.0, w, h
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="H3 竖屏出片（红果规格）")
     ap.add_argument("--prompt")
@@ -211,6 +281,10 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--duration", type=float, default=17 / 24, help="秒；默认 17/24=0.708s")
     ap.add_argument("--sr-scale", type=float, default=3.0)
+    ap.add_argument("--gen-w", type=int, default=None,
+                    help=f"出片宽（覆盖缺省 {GEN_W}）。单边 <= {MAX_GEN_SIDE}px。"
+                         f"调大 = 原始信息更多、放大倍数更小（**零成本画质改进**）")
+    ap.add_argument("--gen-h", type=int, default=None, help=f"出片高（覆盖缺省 {GEN_H}）")
     ap.add_argument("--sr-only", metavar="RAW_MP4", help="跳过生成，对已有 mp4 直接走放大+规整")
     ap.add_argument("--h3-sr", action="store_true",
                     help="改用 H3 生成式超分（画质上限高，但实测约 50 分钟/段，一般不用）")
@@ -223,6 +297,9 @@ def main() -> int:
                     help="参考图（Ref2VA，可重复最多 9 张）。启用后自动切 native 模式 + 5s 时长——"
                          "用于锁角色形态（定妆照/角部特写）；与 --start-image 互斥")
     args = ap.parse_args()
+    gw, gh = _resolve_gen(args)   # 出片尺寸（缺省守恒；缺省即 360x640）
+    if (gw, gh) != (360, 640):
+        print(f"[GEN] 出片尺寸 {gw}x{gh}（非缺省 360x640，来源：参数/环境/项目侧配置）", flush=True)
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -246,9 +323,10 @@ def main() -> int:
             print("[ERR] prompt 为空", file=sys.stderr)
             return 2
 
-        tw, th = GEN_W * args.sr_scale, GEN_H * args.sr_scale
-        if tw > MAX_SIDE or th > MAX_SIDE or (tw * th) / 1e6 > MAX_MP:
-            print(f"[WARN] 超分目标 {int(tw)}x{int(th)} 超出接口上限，请调 --sr-scale", file=sys.stderr)
+        sr_scale, tw, th = _fit_sr_scale(gw, gh, args.sr_scale)
+        if abs(sr_scale - float(args.sr_scale)) > 1e-6:
+            print(f"[WARN] --sr-scale {args.sr_scale} 超接口上限（MAX_SIDE {MAX_SIDE}px / "
+                  f"{MAX_MP}MP），自动降到 x{sr_scale:g}（目标 {tw}x{th}）", file=sys.stderr)
 
         # ---- Ref2VA 参考图模式（锁角色形态）----
         # 接口硬约束（app.py InferenceRequest 校验）：
@@ -264,11 +342,11 @@ def main() -> int:
             duration = 5.0
             print("      [Ref2VA] 参考图模式：时长自动提到 5.0s（接口要求 5-15s）", flush=True)
 
-        print(f"[1/3] H3 生成 {GEN_W}x{GEN_H} steps={args.steps} seed={args.seed} "
+        print(f"[1/3] H3 生成 {gw}x{gh} steps={args.steps} seed={args.seed} "
               f"dur={duration:.3f}s {'(Ref2VA native)' if use_ref else ''}", flush=True)
         payload = {
             "prompt": prompt, "steps": args.steps, "seed": args.seed,
-            "width": GEN_W, "height": GEN_H,
+            "width": gw, "height": gh,
             "duration_seconds": duration,
             "temporal_mode": "native" if use_ref else "segmented",
             "conditioning_mode": "text",
@@ -304,12 +382,12 @@ def main() -> int:
 
     # ---------- 2) 可选：H3 生成式超分（默认跳过——实测约 50 分钟/段，产能不可行） ----------
     if args.h3_sr:
-        tw, th = GEN_W * args.sr_scale, GEN_H * args.sr_scale
-        print(f"[2/3] H3 生成式超分 x{args.sr_scale} -> {int(tw)}x{int(th)}", flush=True)
+        sr_scale, tw, th = _fit_sr_scale(gw, gh, args.sr_scale)
+        print(f"[2/3] H3 生成式超分 x{sr_scale:g} -> {tw}x{th}", flush=True)
         t1 = time.time()
         sr = api("/api/jobs/super-resolution", {
             "source_path": str(raw_ws),
-            "scale": args.sr_scale,
+            "scale": sr_scale,
             "interpolation": "bicubic",
             "noise_strength": 0.35,
             "processing_mode": "segmented",

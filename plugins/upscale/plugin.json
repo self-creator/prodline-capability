@@ -1,0 +1,38 @@
+{
+  "name": "upscale",
+  "version": "0.1.0",
+  "title": "画质链路（空放大检测 · 闪烁检测 · 生成式超分）",
+  "description": "把「画面糊」从主观感受变成可判的数字：交付片回缩比对 PSNR 判空放大、超分闪烁检测、生成式超分 provider（未配置即 fail-closed，不静默退回插值）。全部为新增命令与新增目录，对既有项目零影响。",
+  "stage": 42,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [],
+  "commands": [
+    {
+      "name": "sr-check",
+      "summary": "空放大检测：交付片缩回原始分辨率比 PSNR（例：run sr-check -- --raw a.mp4 --delivered b.mp4）",
+      "script": "sr_check.py"
+    },
+    {
+      "name": "flicker",
+      "summary": "超分闪烁检测：与超分前对照看抖动增幅（例：run flicker -- --video sr.mp4 --ref raw.mp4）",
+      "script": "flicker.py"
+    },
+    {
+      "name": "upscale",
+      "summary": "生成式超分（provider 未配置即 fail-closed，例：run upscale -- --in a.mp4 --out b.mp4）",
+      "script": "upscale.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "upscale",
+    "quality",
+    "qc"
+  ]
+}
