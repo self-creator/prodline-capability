@@ -68,6 +68,7 @@ TARGET_BITRATE = "12M"           # >=5500kbps，红果建议 8000-15000kbps
 MAX_SIDE = 2048                  # 超分接口上限
 MAX_MP = 4.0                     # 超分接口 4MP 上限
 MAX_GEN_SIDE = 1024              # H3 直出上限（skill 实测）：单边 px 不得超过
+MAX_GEN_SIDE_HARD = 4096         # 环境变量 `H3_MAX_GEN_SIDE` 的绝对硬上限（防护栏被放成摆设）
 # ⚠ 生成尺寸为什么值得调：H3 直出越大 ⇒ 原始信息越多 ⇒ 交付前要放大的倍数越小。
 #   360x640 → 1080x1920 是 **x3 空放大**（实测回缩 PSNR 45.67 dB，等于没补细节）；
 #   用满 1024 边的 576x1024 原始像素量 x2.56，放大倍数降到 x1.875。**零额外依赖**。
@@ -247,6 +248,12 @@ def _max_gen_side() -> int:
     v = _as_int(raw, "H3_MAX_GEN_SIDE")
     if v <= 0:
         print(f"[ERR] H3_MAX_GEN_SIDE 必须为正整数：{v}", file=sys.stderr)
+        raise SystemExit(2)
+    if v > MAX_GEN_SIDE_HARD:
+        # 复核 r3（DeepSeek）：环境变量也是配置注入面，"超大值"会让这道护栏形同虚设
+        #   ⇒ 超过绝对硬上限一律拒收（缺省 1024 不受影响）。
+        print(f"[ERR] H3_MAX_GEN_SIDE={v} 超过绝对硬上限 {MAX_GEN_SIDE_HARD}px："
+              f"护栏被放到这个尺寸已失去意义，如确需请改代码并留痕", file=sys.stderr)
         raise SystemExit(2)
     return v
 

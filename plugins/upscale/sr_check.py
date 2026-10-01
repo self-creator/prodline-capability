@@ -67,6 +67,8 @@ DELTA_DB = 3.0           # 真超分相对「纯插值对照」至少要低这�
 SHARP_GAIN_MIN = 1.05    # 回缩后清晰度相对原始至少提升 5% 才算"补出东西"
 SHARP_FLOOR = 1e-6       # 原片清晰度近零时比值失稳 ⇒ 该判据旁路并明示
 FRAME_WARN_RATIO = 0.8   # 实际比对帧数 < 预期的 80% ⇒ 警告
+DURATION_WARN_SEC = 0.1  # 两片时长差 > 此值 ⇒ 警告（尾部可能错配）
+DURATION_FAIL_SEC = 0.5  # 两片时长差 > 此值 ⇒ UNVERIFIED（大概率丢帧/音画错位，第 i 帧已不是同一帧）
 FRAME_FAIL_RATIO = 0.5   # < 50% ⇒ **UNVERIFIED（退出码 4）**：没比对够，不能算通过
 
 # 红果交付硬规范（**缺省值**，可用 --spec-* 覆盖；交付规格与出片尺寸是两件事）
@@ -179,6 +181,14 @@ def main() -> int:
     if args.spec_fps_min < 0 or args.spec_kbps_min < 0:
         print("[ERR] --spec-fps-min / --spec-kbps-min 不得为负", file=sys.stderr)
         return 2
+    # 复核 r3（混元）：数值参数只判负数不够，非正整数同样会穿透到 ffmpeg
+    if args.max_frames < 3:
+        print(f"[ERR] --max-frames 必须 >= 3（当前 {args.max_frames}）", file=sys.stderr)
+        return 2
+    if args.max_psnr <= 0 or args.delta_db <= 0:
+        print(f"[ERR] --max-psnr / --delta-db 必须为正（当前 "
+              f"{args.max_psnr} / {args.delta_db}）", file=sys.stderr)
+        return 2
 
     raw_p, del_p = Path(args.raw), Path(args.delivered)
     for p in (raw_p, del_p):
@@ -203,9 +213,18 @@ def main() -> int:
     #   两片都过 fps 滤镜由 ffmpeg 按时间轴重采样 ⇒ 第 i 帧配第 i 帧，不是按序号硬配。
     cands = [f for f in (ri["fps"], di["fps"]) if f > 0]
     fps = min(cands) if cands else 30.0
-    if ri["duration"] and di["duration"] and abs(ri["duration"] - di["duration"]) > 0.1:
-        print(f"[WARN] 两片时长差 {abs(ri['duration'] - di['duration']):.2f}s（>"
-              f"0.1s）：尾部可能错配，比对帧数以较短者为准", file=sys.stderr)
+    # 复核 r3（DeepSeek 分级建议 / 混元 fail-closed 要求）：时长差**分级**——
+    #   小差异只警告；大到「第 i 帧已不是同一帧」时，比对结果没有意义 ⇒ UNVERIFIED。
+    if ri["duration"] and di["duration"]:
+        gap = abs(ri["duration"] - di["duration"])
+        if gap > DURATION_FAIL_SEC:
+            print(f"[ERR] 两片时长差 {gap:.2f}s > {DURATION_FAIL_SEC}s ⇒ UNVERIFIED："
+                  f"大概率丢帧或音画错位，此时配对的第 i 帧不是同一帧，结论不可信",
+                  file=sys.stderr)
+            return 4
+        if gap > DURATION_WARN_SEC:
+            print(f"[WARN] 两片时长差 {gap:.2f}s（>{DURATION_WARN_SEC}s）："
+                  f"尾部可能错配，比对帧数以较短者为准", file=sys.stderr)
     pr, _, _ = open_frames(raw_p, ffmpeg, ri["w"], ri["h"], fps)
     pd, _, _ = open_frames(del_p, ffmpeg, ri["w"], ri["h"], fps)
 
@@ -275,13 +294,26 @@ def main() -> int:
                         pass
             if len(bs) >= 3:
                 baseline = float(np.mean(bs))
-            else:
-                print("[WARN] 插值对照基线帧数不足 ⇒ 退回绝对阈值，结论可信度下降", file=sys.stderr)
-        except Exception as exc:      # 解码失败/素材异常 —— 兜底而不是崩掉或静默放行
-            print(f"[WARN] 插值对照基线算不出来（{type(exc).__name__}: {exc}）⇒ "
-                  f"退回绝对阈值 {args.max_psnr} dB，**结论可信度下降**", file=sys.stderr)
+        except (OSError, ValueError, RuntimeError, cv2.error) as exc:
+            # 复核 r3：except **收窄**到「解码/管道/数值」类，其余异常让它炸（fail-fast），
+            # 不把权限错误、逻辑错误伪装成"基线算不出来"静默吞掉。
+            print(f"[ERR] 插值对照基线算不出来（{type(exc).__name__}: {exc}）", file=sys.stderr)
+        # 复核 r3（混元 + DeepSeek 一致命中）：基线不可用时**退回绝对阈值 = 把阈值放宽**
+        #   （43 dB → 35 dB），是**放行倾向**，与 fail-closed 冲突 ⇒ 一律 UNVERIFIED。
+        #   同时这里也统一了「基线帧数 <3」与「比对帧数 <3」两个分支（r3 指出二者动作矛盾）。
+        if baseline is None and args.baseline == "auto":
+            print("[ERR] 插值对照基线不可用 ⇒ UNVERIFIED："
+                  "没有对照就没有判据，此时出 PASS/FAIL 都是猜", file=sys.stderr)
+            return 4
 
     threshold = max(args.max_psnr, baseline - args.delta_db) if baseline else args.max_psnr
+    # 复核 r3（DeepSeek 情形③）：原片极糊时 baseline 本身就低，max() 会退化为绝对阈值 35，
+    #   此时「>=35」已不代表"像原片"，绝对下限与基线语义脱钩 ⇒ 判据失效，UNVERIFIED。
+    if baseline is not None and baseline < args.max_psnr + args.delta_db:
+        print(f"[ERR] 纯插值对照基线仅 {baseline:.2f} dB < "
+              f"{args.max_psnr + args.delta_db:.2f} dB（原片本身极糊或放大倍数过小）⇒ "
+              f"UNVERIFIED：阈值退化为绝对下限，判据已失去语义", file=sys.stderr)
+        return 4
     print("\n— 回缩比对（交付片缩回原始分辨率后与原始逐帧比）—")
     print(f"  比对帧数: {n}   对齐帧率: {fps:g}fps")
     print(f"  交付片回缩 PSNR: {psnr:.2f} dB")
