@@ -1606,10 +1606,27 @@ def cmd_selftest() -> int:
     import io as _io2
 
     _orig_ki = KNOWN_ISSUES
+    _orig_cv = globals()["check_visibility"]
+    _cv_calls: list[str] = []
+
+    def _cv_stub(_rep, _slug, *_a, **_kw):
+        """受控替身：**把 P5 的环境依赖摘出去**。
+
+        ⭐ 为什么必须替：本用例要证的是"登记表读不到 ⇒ 判不定 ⇒ 拒推"。
+          但 `main()` 同时会跑 P5，而 P5 要访问远端 —— 在**受限环境**里
+          （本机实测：沙箱拒读 `~/.ssh/config`）`git ls-remote` 直接失败，
+          于是整体判红（rc=1）而**不是**判不定（rc=3），用例测到的就不是它自己那条
+          —— 那正是 3.2 记下的同型缺陷（用例被别的规则先拦下）。
+          故把 P5 固定成"匿名不可见"，让本用例只测它声称的那条通道。
+        """
+        _cv_calls.append(_slug)
+        return "private"
+
     _rc_main = None
     _out_main = ""
     try:
         globals()["KNOWN_ISSUES"] = HERE / "__no_such_issues__.json"
+        globals()["check_visibility"] = _cv_stub
         _buf = _io2.StringIO()
         try:
             with _ctx.redirect_stdout(_buf), _ctx.redirect_stderr(_buf):
@@ -1619,9 +1636,14 @@ def cmd_selftest() -> int:
         _out_main = _buf.getvalue()
     finally:
         globals()["KNOWN_ISSUES"] = _orig_ki
+        globals()["check_visibility"] = _orig_cv
     ck("判不定 ⇒ 拒推：**真的 main()** 在登记表读不到时返回 3（不是只断言判决函数）",
        _rc_main == 3 and "UNVERIFIED" in _out_main,
        f"rc={_rc_main} out={_out_main.strip()[-160:]}")
+    # ⭐ **元断言**：断言替身确实被调用过 —— 否则"返回 3"可能来自别的通道，
+    #   这条用例就没在测它自己那条（3.2 同型）。缺了这一步，替身失效会静默。
+    ck("元断言：上一条用例**确实走过了 P5 替身**（否则它测的是别的通道）",
+       len(_cv_calls) == 1, f"替身被调用 {len(_cv_calls)} 次")
 
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0

@@ -26,6 +26,14 @@
     "从未成功运行过"）**摆到台面上并写明理由**，而不是让它把整份回执染红、
     也不是偷偷按 0 处理。
 
+第四条（本轮实测补的）：**环境阻断 ≠ 判据判红**。
+  本机沙箱的安全删除钩子在**同一轮内累计删除超过阈值**后会拦住后续删除，
+  需要清临时文件的判据会被拦在半路 ⇒ 表现成"判据失败"，而**单独跑却是通过的**。
+  若不分开，回执会给出**假红**，把人送去追一个不存在的缺陷（本项目已栽过一次）。
+  故：这类条目标 `⊘` 并降为**判不定**（仍拒推，但诊断不同）；
+  **真判红**（不符且无该标记）仍是 `fail`，且 `fail` 优先 —— 环境不得稀释真缺陷。
+  同一条教训的参考实现在 `tools/run_tests.py` 的 `env_blocked` 分档。
+
 ⚠ 本工具**不消除**"整份材料的构成仍由发起方决定"这一结构性事实 ——
   清单是发起方写的，只是现在它入库、可被逐提交核对、且可被评审方独立触发。
 """
@@ -142,18 +150,56 @@ def plan_binding(disk_sha: str, committed_sha: str | None) -> tuple[bool, str]:
     return True, f"清单指纹与 HEAD 一致（{disk_sha[:12]}…）"
 
 
+_ENV_MARKS = (
+    "[safe-delete]",       # 安全删除钩子：同一轮累计删除超阈值后拦截后续删除
+    "[sandbox]",           # 沙箱拦截（本机实测：`~/.ssh/config` 被拒读）
+    "命令被沙箱拦截",
+)
+
+
+def env_block_reason(text: str) -> str | None:
+    """本例是否被**运行环境**拦住；拦住则回传那一行原文。
+
+    两类已知的**环境阻断**（都不是判据的结论）：
+      · 本机沙箱的**安全删除钩子**：同一轮内累计删除超过阈值后会拦截后续删除，
+        判据若需要清临时文件就会被拦在半路 ⇒ 表现成"判据失败"。
+      · 沙箱的**文件/网络拒绝**：本机实测 `C:\\Users\\<用户>\\.ssh\\config` 被拒绝读取，
+        于是任何要访问远端的命令（`git ls-remote`）直接 rc=128 失败。
+    两者共同点：**单独跑通过、连着跑失败**，症状极具误导性 —— 对回执的后果是**假红**，
+    评审方会去追一个不存在的缺陷（本项目已栽过一次，同一个教训也写在
+    `tools/run_tests.py` 的 `env_blocked` 分档里）。
+
+    故：把这一类**单独点名并附原文**，判决降为判不定（仍拒推，但诊断不同）。
+    ⚠ 这里只做"降级到判不定"，**永不**把任何情形升级成通过 —— 宁可判不定。
+    """
+    for ln in (text or "").splitlines():
+        if any(m in ln for m in _ENV_MARKS):
+            return ln.strip()[:180]
+    return None
+
+
 def compute_verdict(results: list[dict]) -> str:
     """`fail` > `unverified` > `pass`。
 
-    · 必需项期望码不符 ⇒ **fail**；
-    · 可选项期望码不符（例如需要网络却拿不到）⇒ **unverified** ——
-      判不定不得读成通过，也不该冒充"确定有问题"；
+    · 必需项期望码不符、且**不是**环境阻断 ⇒ **fail**（判据的结论）；
+    · 期望码不符但被环境拦住 ⇒ **unverified** ——
+      "环境不让干活"不是"判据判红了"，报 fail 会把人送去追假缺陷；
+      报 pass 更糟。判不定同样**拒推**，只是诊断不同。
+    · 可选项期望码不符（例如需要网络却拿不到）⇒ **unverified**；
     · 全符 ⇒ pass。
+
+    ⚠ `fail` 优先：只要有一条是**真判红**，整体就是 fail ——
+      环境阻断不得把真缺陷稀释掉。
     """
-    bad = [r for r in results if r["rc"] not in r["expect_rc"] and not r["optional"]]
-    if bad:
+    def mismatch(r):
+        return r["rc"] not in r["expect_rc"]
+
+    hard = [r for r in results
+            if mismatch(r) and not r["optional"] and not r.get("env_blocked", False)]
+    if hard:
         return "fail"
-    soft = [r for r in results if r["rc"] not in r["expect_rc"] and r["optional"]]
+    soft = [r for r in results
+            if mismatch(r) and (r["optional"] or r.get("env_blocked", False))]
     return "unverified" if soft else "pass"
 
 
@@ -171,14 +217,19 @@ def _keep_lines(out: str, pats: list[str], n: int = 8) -> str:
     return "\n".join(lines[-n:])
 
 
-def _run(argv: list[str], py: str) -> tuple[int, str]:
+def _run(argv: list[str], py: str) -> tuple[int, str, str]:
+    """返回 (退出码, stdout+stderr, stderr)。
+
+    ⭐ stderr **单独**回传：环境阻断的标记只出现在 stderr 上，混在一起判会漏。
+    """
     real = [py if a == "{PY}" else a for a in argv]
     try:
         r = subprocess.run(real, cwd=str(ROOT), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=900)
     except (OSError, subprocess.SubprocessError) as exc:
-        return 127, f"(跑不动：{exc})"
-    return r.returncode, (r.stdout or "") + (r.stderr or "")
+        return 127, f"(跑不动：{exc})", str(exc)
+    err = r.stderr or ""
+    return r.returncode, (r.stdout or "") + err, err
 
 
 def _git(args: list[str]) -> tuple[int, str]:
@@ -218,8 +269,10 @@ def cmd_attest(py: str, quiet: bool) -> int:
 
     results: list[dict] = []
     for c in plan:
-        rc, out = _run(c["argv"], py)
-        results.append({**c, "rc": rc, "out": out})
+        rc, out, err = _run(c["argv"], py)
+        results.append({**c, "rc": rc, "out": out,
+                        "env_reason": env_block_reason(err)})
+        results[-1]["env_blocked"] = results[-1]["env_reason"] is not None
 
     inner = compute_verdict(results)
     verdict = inner
@@ -231,7 +284,13 @@ def cmd_attest(py: str, quiet: bool) -> int:
         print("═══ 评审复跑回执（每条：命令 / 退出码 / 关键行）═══")
         for r in results:
             shown = " ".join(r["argv"])
-            mark = "✓" if r["rc"] in r["expect_rc"] else ("△" if r["optional"] else "✗")
+            blocked = r["env_blocked"] and r["rc"] not in r["expect_rc"]
+            if r["rc"] in r["expect_rc"]:
+                mark = "✓"
+            elif blocked:
+                mark = "⊘"
+            else:
+                mark = "△" if r["optional"] else "✗"
             exp = "/".join(str(e) for e in r["expect_rc"])
             print(f"\n{mark} [{r['id']}] 期望码 {exp} · 实得 {r['rc']}"
                   f"{'（可选项）' if r['optional'] else ''}")
@@ -239,6 +298,9 @@ def cmd_attest(py: str, quiet: bool) -> int:
             print(f"    命令：`{shown}`")
             for ln in _keep_lines(r["out"], r["keep"]).splitlines():
                 print(f"      {ln}")
+            if blocked:
+                print(f"    ⊘ **环境阻断**（不是判据的结论）—— 处置：单独重跑本条")
+                print(f"      拦截原文：{r.get('env_reason')}")
 
     print("\n─── 回执锚点 ───")
     rc_c, commit = _git(["rev-parse", "HEAD"])
@@ -253,12 +315,26 @@ def cmd_attest(py: str, quiet: bool) -> int:
           f"{sum(1 for r in results if r['optional'])}）")
 
     print("\n─── 判决 ───")
+    n_hard = 0
     for r in results:
-        if r["rc"] not in r["expect_rc"]:
-            tag = "可选项未跑成 ⇒ 判不定" if r["optional"] else "期望码不符 ⇒ 判红"
-            print(f"  · {r['id']}：期望 {r['expect_rc']}，实得 {r['rc']} —— {tag}")
-    if bound and not any(r["rc"] not in r["expect_rc"] for r in results):
+        if r["rc"] in r["expect_rc"]:
+            continue
+        if r["optional"]:
+            print(f"  · {r['id']}：期望 {r['expect_rc']}，实得 {r['rc']}"
+                  f" —— 可选项未跑成 ⇒ 判不定")
+        elif r["env_blocked"]:
+            print(f"  · {r['id']}：期望 {r['expect_rc']}，实得 {r['rc']}"
+                  f" —— **环境阻断**（非判据结论）⇒ 判不定；处置：单独重跑本条")
+            print(f"      拦截原文：{r.get('env_reason')}")
+        else:
+            n_hard += 1
+            print(f"  · {r['id']}：期望 {r['expect_rc']}，实得 {r['rc']} —— 期望码不符 ⇒ 判红")
+    if bound and all(r["rc"] in r["expect_rc"] for r in results):
         print("  · 全部条目期望码相符，且清单与 HEAD 一致")
+    if not bound:
+        print("  · 清单绑定不成立 ⇒ 判决以下界为准（不得报 pass）")
+    if n_hard:
+        print(f"  · 其中 {n_hard} 条为**真判红**（未被环境阻断遮掉）")
     print(f"\n{VERDICT_MARK} {verdict}")
     return {"pass": 0, "unverified": 3, "fail": 1}[verdict]
 
@@ -360,8 +436,9 @@ def selftest() -> int:
     ck("绑定：取不到 HEAD 里那份 ⇒ 不 ok（不得读成通过）", (not b) and "取不到" in note)
 
     # ---- 5) 判决（含反例配对）----
-    def R(rc, exp, opt=False):
-        return {"id": "x", "rc": rc, "expect_rc": exp, "optional": opt}
+    def R(rc, exp, opt=False, env=False):
+        return {"id": "x", "rc": rc, "expect_rc": exp, "optional": opt,
+                "env_blocked": env}
 
     ck("判决：全符 ⇒ pass", compute_verdict([R(0, [0]), R(0, [0])]) == "pass")
     ck("判决：必需项不符 ⇒ fail", compute_verdict([R(0, [0]), R(2, [0])]) == "fail")
@@ -373,6 +450,32 @@ def selftest() -> int:
        compute_verdict([R(1, [1])]) == "pass")
     ck("反例配对：期望码写 1 而实得 0 ⇒ 不符（「期望」不是「容忍范围」）",
        compute_verdict([R(0, [1])]) == "fail")
+
+    # ---- 5b) 环境阻断 ≠ 判据判红（本轮实测补的一条）----
+    r = env_block_reason("... [safe-delete][SAFE_DELETE_BULK_CONFIRM_REQUIRED] ...")
+    ck("环境标记：安全删除钩子 ⇒ 识别为环境阻断", r is not None and "safe-delete" in r)
+    r = env_block_reason("[sandbox] 命令被沙箱拦截，以下操作被拒绝：\n"
+                         "  - C:\\Users\\x\\.ssh\\config (file-read)")
+    ck("环境标记：沙箱拒读 `~/.ssh/config` ⇒ 识别为环境阻断（本轮实测的那一类）",
+       r is not None and "sandbox" in r)
+    r = env_block_reason("  - C:\\Users\\x\\.ssh\\config (file-read)")
+    ck("环境标记：只有被拒条目、没有标记行 ⇒ **不**误判（反例配对：形状像不等于有标记）",
+       r is None)
+    ck("环境标记：stderr 不含标记 ⇒ 不误判（反例配对）",
+       env_block_reason("Traceback ... 真错误 ...") is None)
+    ck("环境标记：stderr 为空 ⇒ 不误判", env_block_reason("") is None)
+    ck("环境标记：回传的是**那一行原文**（回执要能自解释，不能只说「环境问题」）",
+       "safe-delete" in (env_block_reason("x [safe-delete] y") or ""))
+    ck("判决：不符**且**环境阻断 ⇒ unverified（不是 fail —— 报 fail 会把人送去追假缺陷）",
+       compute_verdict([R(1, [0], env=True)]) == "unverified")
+    ck("反例配对：不符但**没有**环境标记 ⇒ 仍是 fail（不得拿环境当挡箭牌）",
+       compute_verdict([R(1, [0], env=False)]) == "fail")
+    ck("反例配对：**期望码相符**且带环境标记 ⇒ pass（进程成功即成功，标记不该反过来染红）",
+       compute_verdict([R(0, [0], env=True)]) == "pass")
+    ck("fail 优先：一条真判红 + 一条环境阻断 ⇒ fail（环境不得稀释真缺陷）",
+       compute_verdict([R(2, [0]), R(1, [0], env=True)]) == "fail")
+    ck("环境阻断**永不**升级成通过：全部条目都环境阻断 ⇒ 也只是 unverified",
+       compute_verdict([R(1, [0], env=True), R(1, [0], env=True)]) == "unverified")
 
     # ---- 6) 本条规则自身：真实清单必须合法且脚本齐全 ----
     try:
