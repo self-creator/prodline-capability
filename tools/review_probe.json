@@ -1,0 +1,90 @@
+{
+  "note": "评审方独立复跑的固定命令清单。它随提交一起入库 ⇒ 「验什么」由版本库这份文件决定，而不是由发起方在会话里临时挑选；评审方 clone 到同一提交后自行执行 `python tools/review_probe.py --attest` 即可得到同一份回执，无需采信任何由发起方贴出的输出。清单里引用的每个脚本都必须在仓库里真实存在（否则判红），以防清单随代码演进悄悄腐烂。",
+  "commands": [
+    {
+      "id": "obj-commit",
+      "why": "被检提交（回执锚点之一）",
+      "argv": ["git", "rev-parse", "HEAD"],
+      "expect_rc": [0],
+      "keep": []
+    },
+    {
+      "id": "obj-tree",
+      "why": "被检对象的树指纹（判据锚点；复跑到同一指纹才是在复核同一份内容）",
+      "argv": ["git", "rev-parse", "HEAD^{tree}"],
+      "expect_rc": [0],
+      "keep": []
+    },
+    {
+      "id": "obj-count",
+      "why": "提交总数（与历史审计的对照基数）",
+      "argv": ["git", "rev-list", "--count", "HEAD"],
+      "expect_rc": [0],
+      "keep": []
+    },
+    {
+      "id": "gate-selftest",
+      "why": "出站闸门自身的判据体检（含判不定端到端、远端存在性证据、登记表期限）",
+      "argv": ["{PY}", "tools/preflight.py", "--selftest"],
+      "expect_rc": [0],
+      "keep": ["通过", "失败"]
+    },
+    {
+      "id": "gate-repo",
+      "why": "出站闸门在本仓的实跑（逐条打印登记表条目与复查期限）",
+      "argv": ["{PY}", "tools/preflight.py", "--quiet"],
+      "expect_rc": [0],
+      "keep": ["通过", "失败", "VERDICT", "对账", "复查", "期限", "P5", "远端"]
+    },
+    {
+      "id": "regress-face",
+      "why": "回归**发现面**的体检（空洞守卫：一个判据都没枚举到必须判红，而不是打印「通过 0／失败 0」）",
+      "argv": ["{PY}", "tools/run_tests.py", "--selftest"],
+      "expect_rc": [0],
+      "keep": ["通过", "失败"]
+    },
+    {
+      "id": "regress-all",
+      "why": "全量回归实跑",
+      "argv": ["{PY}", "tools/run_tests.py"],
+      "expect_rc": [0],
+      "keep": ["通过", "失败", "rc="]
+    },
+    {
+      "id": "decouple",
+      "why": "内容解耦判据（含**全历史**扫描：特征不得只在新提交里被清理）",
+      "argv": ["{PY}", "tools/_test_decouple_paths.py"],
+      "expect_rc": [0],
+      "keep": ["通过", "失败", "提交"]
+    },
+    {
+      "id": "scrub-gate",
+      "why": "破坏性历史操作的前置门禁 + 影响面预检（规则文件合法性、越限拒绝执行）",
+      "argv": ["{PY}", "tools/scrub_history.py", "--selftest"],
+      "expect_rc": [0],
+      "keep": ["通过", "失败"]
+    },
+    {
+      "id": "push-selftest",
+      "why": "备份脚本自身的判据体检（含真造裸库的端到端演练、失败注入、权威口径/回执拒推）",
+      "argv": ["{PY}", "plugins/bootstrap/assets/host-tools/repo-backup/push.py", "--selftest"],
+      "expect_rc": [0],
+      "keep": ["通过", "失败", "权威", "回执", "注入"]
+    },
+    {
+      "id": "push-health",
+      "why": "备份链路的**生产**健康档位。当前返回非 0 是**已登记的已知状态**（状态文件不存在 = 本机从未成功完成过一次真实备份），故本清单把它记为期望码 1 —— 不是把它洗成通过，而是把「从未成功运行」这件事本身摆到回执里",
+      "argv": ["{PY}", "plugins/bootstrap/assets/host-tools/repo-backup/push.py", "--health"],
+      "expect_rc": [1],
+      "keep": ["从未", "健康", "状态文件"]
+    },
+    {
+      "id": "remote-refs",
+      "why": "远端当前引用（需网络；跑不动即判不定，不得读成通过）",
+      "argv": ["git", "ls-remote", "origin"],
+      "expect_rc": [0],
+      "keep": [],
+      "optional": true
+    }
+  ]
+}
