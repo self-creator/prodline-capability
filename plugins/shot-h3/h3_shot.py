@@ -235,6 +235,22 @@ def _project_gen_size() -> tuple[int, int] | None:
     return None
 
 
+def _max_gen_side() -> int:
+    """模型直出上限：缺省 1024（实测值），可用 `H3_MAX_GEN_SIDE` 覆盖。
+
+    换模型时不必改代码（三家复核建议把这类"魔法数"外置）；**缺省值守恒**：
+    不设环境变量 ⇒ 与今天完全一样是 1024。
+    """
+    raw = os.environ.get("H3_MAX_GEN_SIDE")
+    if not raw:
+        return MAX_GEN_SIDE
+    v = _as_int(raw, "H3_MAX_GEN_SIDE")
+    if v <= 0:
+        print(f"[ERR] H3_MAX_GEN_SIDE 必须为正整数：{v}", file=sys.stderr)
+        raise SystemExit(2)
+    return v
+
+
 def _resolve_gen(args) -> tuple[int, int]:
     """出片尺寸优先级：`--gen-w/h` > 环境变量 `H3_GEN_W/H` > 项目侧 `h3_gen` > 360x640。"""
     w = h = None
@@ -259,9 +275,10 @@ def _resolve_gen(args) -> tuple[int, int]:
     h -= h % 2
     if (w, h) != (ow, oh):
         print(f"[WARN] 出片尺寸取偶：{ow}x{oh} -> {w}x{h}", file=sys.stderr)
-    if max(w, h) > MAX_GEN_SIDE:
+    if max(w, h) > _max_gen_side():
         # fail-closed：宁可不出片，也不拿一个必然被接口拒/必然 OOM 的尺寸去排队
-        print(f"[ERR] 出片尺寸 {w}x{h} 单边超过 H3 直出上限 {MAX_GEN_SIDE}px", file=sys.stderr)
+        print(f"[ERR] 出片尺寸 {w}x{h} 单边超过 H3 直出上限 {_max_gen_side()}px",
+              file=sys.stderr)
         raise SystemExit(2)
     if abs(w / h - GEN_W / GEN_H) > 0.01:
         print(f"[WARN] 出片尺寸 {w}x{h} 不是 9:16（交付阶段仍会强制缩放到 1080x1920）",

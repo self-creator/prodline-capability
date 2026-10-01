@@ -64,6 +64,16 @@ INSTALL_HINT = """\
    再跑 `flicker` 看有没有引入逐帧闪烁。**没验收不许进成片。**"""
 
 
+def _duration(path: Path, ffprobe: Path) -> float:
+    r = subprocess.run([str(ffprobe), "-v", "error", "-show_entries", "format=duration",
+                        "-of", "default=nw=1:nk=1", str(path)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        return float((r.stdout or "0").strip())
+    except ValueError:
+        return 0.0
+
+
 def _ffmpeg() -> Path:
     p = Path(str(_proj_mod().FFMPEG))
     if p.exists():
@@ -196,6 +206,20 @@ def main() -> int:
             print(f"[ERR] 合帧失败：{r.stderr.strip()[:300]}", file=sys.stderr)
             return 2
     print(f"[3/3] 输出 {out}（{out.stat().st_size / 1024 / 1024:.2f} MB）", flush=True)
+    # 帧数校验只覆盖"抽帧→超分"是**半条链**（复核意见）：合帧后仍要核对时长，
+    # 否则丢帧会一路静默到成片才暴露为音画错位。
+    ffp = Path(str(_proj_mod().FFPROBE))
+    if ffp.exists():
+        ds, do = _duration(src, ffp), _duration(out, ffp)
+        if ds > 0 and do > 0:
+            if abs(ds - do) > 0.2:
+                print(f"[WARN] 合帧后时长 {do:.2f}s 与源 {ds:.2f}s 相差 "
+                      f"{abs(ds - do):.2f}s（>0.2s）⇒ 可能丢帧/音画错位，请核对",
+                      file=sys.stderr)
+            else:
+                print(f"      时长核对：源 {ds:.2f}s → 输出 {do:.2f}s ✓", flush=True)
+        else:
+            print("[WARN] 读不到时长，跳过合帧后核对", file=sys.stderr)
     print("\n⚠ 下一步**必须**验收：")
     print(f"   sr-check --raw {src.name} --delivered {out.name}   （回缩 PSNR 要 < 35 dB）")
     print(f"   flicker  --video {out.name} --ref {src.name}        （看抖动增幅）")

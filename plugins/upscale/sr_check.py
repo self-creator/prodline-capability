@@ -66,7 +66,8 @@ PSNR_EMPTY = 35.0        # 绝对兜底阈值（与 baseline 取 min，见模块
 DELTA_DB = 3.0           # 真超分相对「纯插值对照」至少要低这么多 dB
 SHARP_GAIN_MIN = 1.05    # 回缩后清晰度相对原始至少提升 5% 才算"补出东西"
 SHARP_FLOOR = 1e-6       # 原片清晰度近零时比值失稳 ⇒ 该判据旁路并明示
-FRAME_WARN_RATIO = 0.8   # 实际比对帧数 < 预期的 80% ⇒ 警告（不静默少比）
+FRAME_WARN_RATIO = 0.8   # 实际比对帧数 < 预期的 80% ⇒ 警告
+FRAME_FAIL_RATIO = 0.5   # < 50% ⇒ **UNVERIFIED（退出码 4）**：没比对够，不能算通过
 
 # 红果交付硬规范（**缺省值**，可用 --spec-* 覆盖；交付规格与出片尺寸是两件事）
 SPEC_W, SPEC_H = 1080, 1920
@@ -170,6 +171,14 @@ def main() -> int:
     ap.add_argument("--spec-kbps-min", type=float, default=SPEC_KBPS_MIN)
     ap.add_argument("--json", default=None, help="机器可读结果落盘路径")
     args = ap.parse_args()
+    # 交付规格参数也要校验：非法值会一路穿透到 ffmpeg，异常或资源耗尽时才炸就晚了
+    for label, v in (("--spec-w", args.spec_w), ("--spec-h", args.spec_h)):
+        if v <= 0:
+            print(f"[ERR] {label} 必须为正整数：{v}", file=sys.stderr)
+            return 2
+    if args.spec_fps_min < 0 or args.spec_kbps_min < 0:
+        print("[ERR] --spec-fps-min / --spec-kbps-min 不得为负", file=sys.stderr)
+        return 2
 
     raw_p, del_p = Path(args.raw), Path(args.delivered)
     for p in (raw_p, del_p):
@@ -225,6 +234,12 @@ def main() -> int:
         return 2
     durs = [d for d in (ri["duration"], di["duration"]) if d > 0]
     expect = int(min(durs) * fps) if durs else 0
+    # 与 flicker 的 UNVERIFIED 保持一致：比对帧数严重不足 ⇒ **没判定**，不是通过
+    if expect and n < expect * FRAME_FAIL_RATIO:
+        print(f"[ERR] 实际只比对 {n} 帧，不足预期 {expect} 帧的 "
+              f"{FRAME_FAIL_RATIO:.0%} ⇒ UNVERIFIED（有一路提前结束，结论不可信）",
+              file=sys.stderr)
+        return 4
     if expect and n < expect * FRAME_WARN_RATIO:
         print(f"[WARN] 实际比对 {n} 帧，少于预期 {expect} 帧的 "
               f"{FRAME_WARN_RATIO:.0%}（有一路提前结束）", file=sys.stderr)
@@ -239,37 +254,45 @@ def main() -> int:
     # 它的 PSNR 就是"什么都不补"应有的样子；真超分必须明显低于它。
     baseline = None
     if args.baseline == "auto" and di["w"] and di["h"]:
-        pr2, _, _ = open_frames(raw_p, ffmpeg, ri["w"], ri["h"], fps)
-        pb, _, _ = open_frames(raw_p, ffmpeg, ri["w"], ri["h"], fps,
-                               pre_vf=[f"scale={di['w']}:{di['h']}:flags=lanczos"])
-        bs: list[float] = []
         try:
-            for _ in range(n):
-                a = read_frame(pr2, ri["w"], ri["h"])
-                b = read_frame(pb, ri["w"], ri["h"])
-                if a is None or b is None:
-                    break
-                bs.append(float(cv2.PSNR(a, b)))
-        finally:
-            for p in (pr2, pb):
-                try:
-                    p.stdout.close()
-                    p.terminate()
-                except Exception:
-                    pass
-        if len(bs) >= 3:
-            baseline = float(np.mean(bs))
-        else:
-            print("[WARN] 插值对照基线没算出来（帧数不足），本轮退回绝对阈值", file=sys.stderr)
+            pr2, _, _ = open_frames(raw_p, ffmpeg, ri["w"], ri["h"], fps)
+            pb, _, _ = open_frames(raw_p, ffmpeg, ri["w"], ri["h"], fps,
+                                   pre_vf=[f"scale={di['w']}:{di['h']}:flags=lanczos"])
+            bs: list[float] = []
+            try:
+                for _ in range(n):
+                    a = read_frame(pr2, ri["w"], ri["h"])
+                    b = read_frame(pb, ri["w"], ri["h"])
+                    if a is None or b is None:
+                        break
+                    bs.append(float(cv2.PSNR(a, b)))
+            finally:
+                for p in (pr2, pb):
+                    try:
+                        p.stdout.close()
+                        p.terminate()
+                    except Exception:
+                        pass
+            if len(bs) >= 3:
+                baseline = float(np.mean(bs))
+            else:
+                print("[WARN] 插值对照基线帧数不足 ⇒ 退回绝对阈值，结论可信度下降", file=sys.stderr)
+        except Exception as exc:      # 解码失败/素材异常 —— 兜底而不是崩掉或静默放行
+            print(f"[WARN] 插值对照基线算不出来（{type(exc).__name__}: {exc}）⇒ "
+                  f"退回绝对阈值 {args.max_psnr} dB，**结论可信度下降**", file=sys.stderr)
 
-    threshold = min(args.max_psnr, baseline - args.delta_db) if baseline else args.max_psnr
+    threshold = max(args.max_psnr, baseline - args.delta_db) if baseline else args.max_psnr
     print("\n— 回缩比对（交付片缩回原始分辨率后与原始逐帧比）—")
     print(f"  比对帧数: {n}   对齐帧率: {fps:g}fps")
     print(f"  交付片回缩 PSNR: {psnr:.2f} dB")
     if baseline is not None:
         print(f"  纯插值对照基线: {baseline:.2f} dB  （原片放大到 {di['w']}x{di['h']} 再缩回）")
-    print(f"  空放大阈值: {threshold:.2f} dB = min(绝对 {args.max_psnr}, "
-          f"基线-{args.delta_db})  **PSNR 越高 = 越没补出东西**")
+    # ⚠ 是 **max** 不是 min（2026-10-01 r2 复核抓出的方向错误）：
+    #   用 min 时，正常基线（≈46 dB）下 baseline-3 恒大于 35 ⇒ 阈值恒为 35 ⇒ 基线形同虚设。
+    #   max 的语义是「两条都满足才判空放大」：既明显像原片（≥35），
+    #   又不比纯插值对照更好（≥baseline-δ）⇒ 才判它没补出东西。
+    print(f"  空放大阈值: {threshold:.2f} dB = max(绝对 {args.max_psnr}, "
+          f"基线-{args.delta_db})  **两条都满足才判空放大**")
     print(f"  清晰度(拉普拉斯方差): 原始 {sr:.1f} → 回缩后 {sb:.1f}  （x{gain:.2f}）")
 
     reasons = []
