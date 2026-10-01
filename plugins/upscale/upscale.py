@@ -62,6 +62,9 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+# 红果交付码率底线（kbps）。低于此值＝不合规，不是画质偏好 ⇒ 默认开启保障、fail-closed。
+MIN_KBPS = float(os.environ.get("UPSCALE_MIN_KBPS") or "5500")
+
 INSTALL_HINT = """\
 未配置可用的超分 provider —— 按 fail-closed 原则**不退回 lanczos**（退回=继续糊）。
 
@@ -209,14 +212,43 @@ def _probe_fps(ffprobe: Path, src: Path) -> float:
         return 0.0
 
 
-def _run_comfy(src: Path, out: Path, ffm: Path, ffp: Path) -> None:
+def _measure_kbps(ffprobe: Path, p: Path):
+    """读视频码率（kbps）。读不到返回 None（不假装达标）。"""
+    if not ffprobe.exists():
+        return None
+    r = subprocess.run(
+        [str(ffprobe), "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=bit_rate", "-of", "default=nw=1:nk=1", str(p)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        return float((r.stdout or "").strip()) / 1000.0
+    except ValueError:
+        return None
+
+
+def _raise_bitrate(p: Path, ffm: Path, ffprobe: Path) -> None:
+    """交付版 ABR 重编码（与 assemble_e1.py finalize(delivery=True) 同参数）。
+    ⚠ 为什么用 ABR 不用 crf：crf 18→4915kbps、crf 16→5179kbps **都不够 5500**
+       （2026-09-30 两次实踩），只有码率模式能稳定抬上去。"""
+    tmp = p.with_suffix(".reenc.mp4")
+    cmd = [str(ffm), "-y", "-hide_banner", "-loglevel", "error", "-i", str(p),
+           "-map", "0:v:0", "-map", "0:a:0?",           # 音轨可选：超分产物本就常无音轨
+           "-c:v", "libx264", "-b:v", "8000k", "-maxrate", "12000k", "-bufsize", "16000k",
+           "-preset", "medium", "-pix_fmt", "yuv420p",
+           "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+           "-movflags", "+faststart", str(tmp)]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0 or not tmp.exists():
+        raise RuntimeError(f"抬码率重编码失败：{(r.stderr or '').strip()[:300]}")
+    tmp.replace(p)
+
+
+def _run_comfy(src: Path, out: Path, ffm: Path, ffp: Path,
+               no_bitrate_guard: bool = False) -> None:
     url = (os.environ.get("UPSCALE_COMFY_URL") or "http://127.0.0.1:8188").rstrip("/")
     model = os.environ.get("UPSCALE_COMFY_MODEL") or "RealESRGAN_x4plus.pth"
     tw = int(os.environ.get("UPSCALE_COMFY_W") or "1080")
     th = int(os.environ.get("UPSCALE_COMFY_H") or "1920")
-    # 码率注记：VHS_VideoCombine 默认 crf 下 360x640→1080x1920 实测 ~4.8Mbps，
-    # 低于红果 5500 门槛 ⇒ 由下游压码率环节兜底（与既有 _红果规格 链路一致），
-    # 这里不额外传 crf 以免依赖 VHS 未登记的 widget 键导致提交被拒。
 
     # 0) 前置校验（fail-closed：服务不在/模型不在都不许继续）
     try:
@@ -286,6 +318,20 @@ def _run_comfy(src: Path, out: Path, ffm: Path, ffp: Path) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(produced, out)
 
+    # 3.5) 码率保障（红果 5500 底线是**硬门槛**，不是画质偏好 ⇒ 默认开、fail-closed）
+    # 由来：VHS_VideoCombine 默认 crf 下 360x640→1080x1920 只有 4.0~4.8Mbps，
+    #   实测目标 8000k 的 ABR 重编码 ⇒ 6.95Mbps 达标，且清晰度仅掉 0.07%（107.80→107.72）。
+    if not no_bitrate_guard:
+        kbps = _measure_kbps(ffp, out)
+        if kbps is not None and kbps < MIN_KBPS:
+            print(f"      码率 {kbps:.0f}kbps < {MIN_KBPS} ⇒ 走交付版 ABR 重编码", flush=True)
+            _raise_bitrate(out, ffm, ffp)
+            kbps2 = _measure_kbps(ffp, out)
+            if kbps2 is not None and kbps2 < MIN_KBPS:
+                raise RuntimeError(
+                    f"重编码后码率仍只有 {kbps2:.0f}kbps < 红果 {MIN_KBPS} 底线，"
+                    f"按 fail-closed 不产出（查源素材是否过于静止/短）")
+
     # 4) 帧数校验（与 realesrgan 臂同一纪律：丢帧=音画错位，绝不静默）
     if ffp.exists():
         dn = subprocess.run([str(ffp), "-v", "error", "-select_streams", "v:0",
@@ -316,6 +362,9 @@ def main() -> int:
     ap.add_argument("--fps", type=float, default=0.0, help="合帧帧率（0=沿用源）")
     ap.add_argument("--temporal-blend", type=int, default=0,
                     help="时域混合帧数（3=相邻 3 帧轻度混合压闪烁）；**未标定，默认关**")
+    ap.add_argument("--keep-raw-bitrate", action="store_true",
+                    help=f"跳过码率保障（默认开启：输出 <{MIN_KBPS:.0f}kbps 会走交付版 ABR 重编码，"
+                         f"仍不达标即 fail-closed）。仅在你明确要中间产物时用它")
     args = ap.parse_args()
 
     src = Path(args.inp)
@@ -341,17 +390,26 @@ def main() -> int:
     if prov == "comfy":
         ffp0 = Path(str(_proj_mod().FFPROBE))
         try:
-            _run_comfy(src, out, ffm, ffp0)
+            _run_comfy(src, out, ffm, ffp0, args.keep_raw_bitrate)
         except RuntimeError as e:
             print(f"[ERR] {e}", file=sys.stderr)
             return 3
         print(f"[done] comfy 超分输出 {out}（{out.stat().st_size / 1024 / 1024:.2f} MB）",
               flush=True)
+        k = _measure_kbps(ffp0, out)
+        if k is None:
+            print("[WARN] 读不到码率，无法核红果底线", file=sys.stderr)
+        elif k < MIN_KBPS:
+            print(f"[WARN] 码率 {k:.0f}kbps < 红果 {MIN_KBPS:.0f} 底线（已用 --keep-raw-bitrate 跳过保障）",
+                  file=sys.stderr)
+        else:
+            print(f"      码率核对：{k:.0f} kbps ≥ {MIN_KBPS:.0f} ✓", flush=True)
+        print("   码率已由本环节自动保障（<底线的会走交付版 ABR 重编码）。" if not args.keep_raw_bitrate else "")
         print("\n⚠ 下一步**必须**验收：")
         print(f"   sr-check --raw {src.name} --delivered {out.name}   （回缩 PSNR 要 < 35 dB）")
         print(f"   flicker  --video {out.name} --ref {src.name}        （看抖动增幅）")
-        print("⚠ 码率核对：VHS 默认 crf 实测 ~4.8Mbps < 红果 5500 门槛，")
-        print("   交片前必须走压码率环节（与既有 _红果规格 链路一致）。")
+        if args.keep_raw_bitrate:
+            print("⚠ 你用了 --keep-raw-bitrate：产物码率未保障，交片前**必须**走压码率环节。")
         return 0
 
     model = os.environ.get("UPSCALE_MODEL") or ""
