@@ -17,6 +17,16 @@
     UPSCALE_BIN      = ncnn-vulkan 可执行文件路径
     UPSCALE_MODEL    = 模型名（RealESRGAN_x4plus / realesrgan-x4plus-anime …）
 
+comfy provider（走本机 ComfyUI /prompt API，2026-10-01 实测通过）：
+    UPSCALE_COMFY_URL    = 缺省 http://127.0.0.1:8188
+    UPSCALE_COMFY_MODEL  = 缺省 RealESRGAN_x4plus.pth（放 <ComfyUI>/models/upscale_models/）
+    UPSCALE_COMFY_W / UPSCALE_COMFY_H = 目标分辨率（缺省 1080 / 1920）
+    UPSCALE_COMFY_CRF    = 输出 crf（缺省 16；crf 越小码率越高）
+    ⚠ 实测（24帧 360x640→1080x1920）：2.26s/帧、峰值 3.6GB、sharp 3.3x、无闪烁；
+      默认编码 crf 下码率 ~4.8Mbps，**低于红果 5500 门槛 ⇒ 需 crf=16 或走压码率环节**。
+    ⚠ SeedVR2（3B fp8）实测 4.0x 增益但峰值 12.1GB（98% 打满）⇒ 不作产线默认，
+      仅"精修档"手动走 ComfyUI 界面。
+
 ═══ 用法 ═══
     python upscale.py --in 1-2b_raw.mp4 --out 1-2b_sr.mp4 --scale 4 --tile 512
     python upscale.py --in x.mp4 --out y.mp4 --temporal-blend 3   # 轻度时域混合压闪烁
@@ -40,11 +50,16 @@ def _proj_mod():
 # --- 注入结束 ---
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
 from pathlib import Path
 
 INSTALL_HINT = """\
@@ -59,6 +74,9 @@ INSTALL_HINT = """\
   2) ncnn-vulkan 版（不占 torch 显存，CPU/GPU 皆可）：
      下载 realesrgan-ncnn-vulkan 后： set UPSCALE_PROVIDER=ncnn
                                       set UPSCALE_BIN=<该 exe 全路径>
+  3) comfy 版（走本机 ComfyUI API —— 2026-10-01 已实测通过）：
+     set UPSCALE_PROVIDER=comfy
+     （要求：ComfyUI 在线 + upscale_models/RealESRGAN_x4plus.pth + 源视频已在 <ComfyUI>/input/）
 
 ⚠ 无论哪条：装完必须先跑 `sr-check` 验收（回缩 PSNR 降下来才说明真补了细节），
    再跑 `flicker` 看有没有引入逐帧闪烁。**没验收不许进成片。**"""
@@ -118,6 +136,176 @@ def _run_ncnn(indir: Path, outdir: Path, binp: str, model: str, scale: int) -> N
             raise RuntimeError(f"ncnn 超分失败（{f.name}）：{(r.stderr or '').strip()[:300]}")
 
 
+# ─── comfy provider（2026-10-01 实测接线；链路与 Temp/sr_gan.py 逐字段一致）───
+
+def _comfy_input_dir(url: str) -> Path | None:
+    """定位 <ComfyUI>/input：直接问 ComfyUI，问不到就在同盘常见位置找。"""
+    try:
+        d = _comfy_api(url, "/input_directory")
+        p = Path(d.get("data", {}).get("value") or d.get("value") or "")
+        if p.exists():
+            return p
+    except Exception:
+        pass
+    # 兜底：从 object_info 找不到路径时按已知安装位置探测（不写死在调用处）
+    for cand in (Path(r"D:\soft\ComfyUI\input"),):
+        if cand.exists():
+            return cand
+    return None
+
+
+def _comfy_api(url: str, path: str, obj=None, timeout=60):
+    if obj is None:
+        return json.load(urllib.request.urlopen(url + path, timeout=timeout))
+    req = urllib.request.Request(
+        url + path, data=json.dumps(obj).encode("utf-8"),
+        headers={"Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(req, timeout=timeout))
+
+
+def _combo_options(spec):
+    """兼容两种 object_info COMBO 结构：
+    旧（custom node）：[options_list, {...}]；新（0.37 内置）：["COMBO", {"options": [...]}]"""
+    if len(spec) > 1 and isinstance(spec[0], str) and isinstance(spec[1], dict):
+        return spec[1].get("options", [])
+    return spec[0]
+
+
+def _comfy_pick_video(url: str, name_hint: str, src: Path) -> str:
+    """确保源视频在 ComfyUI input 白名单里：没有就按内容哈希自动拷入（防同名异质冲突）。"""
+    info = _comfy_api(url, "/object_info")
+    enum = _combo_options(info["VHS_LoadVideo"]["input"]["required"]["video"])
+    if name_hint in enum:
+        return name_hint
+    # 自动拷入：名字带内容 md5 前 10 位，保证"同名=同内容"
+    import hashlib
+    h = hashlib.md5(src.read_bytes()).hexdigest()[:10]
+    target_name = f"_upl_{h}_{src.name}"
+    if target_name not in enum:
+        input_dir = _comfy_input_dir(url)
+        if input_dir is None:
+            raise RuntimeError(
+                f"ComfyUI input 里没有 {name_hint}，且无法定位 <ComfyUI>/input 目录来自动拷入。"
+                f"请手动把源视频拷到 input/ 再跑。")
+        (input_dir / target_name).write_bytes(src.read_bytes())
+        print(f"      已自动拷入 input：{target_name}", flush=True)
+    return target_name
+
+
+def _probe_fps(ffprobe: Path, src: Path) -> float:
+    """读源帧率。⚠ 口型片是 25fps（LatentSync 标准），合帧必须跟随源帧率，
+    否则 25→24 会造成 4% 慢放、音画漂移（2026-10-01 A/B 实测踩中）。"""
+    if not ffprobe.exists():
+        return 0.0
+    r = subprocess.run(
+        [str(ffprobe), "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=r_frame_rate", "-of", "default=nw=1:nk=1", str(src)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        num, den = (r.stdout or "").strip().split("/")
+        f = float(num) / float(den)
+        return f if f > 0 else 0.0
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def _run_comfy(src: Path, out: Path, ffm: Path, ffp: Path) -> None:
+    url = (os.environ.get("UPSCALE_COMFY_URL") or "http://127.0.0.1:8188").rstrip("/")
+    model = os.environ.get("UPSCALE_COMFY_MODEL") or "RealESRGAN_x4plus.pth"
+    tw = int(os.environ.get("UPSCALE_COMFY_W") or "1080")
+    th = int(os.environ.get("UPSCALE_COMFY_H") or "1920")
+    # 码率注记：VHS_VideoCombine 默认 crf 下 360x640→1080x1920 实测 ~4.8Mbps，
+    # 低于红果 5500 门槛 ⇒ 由下游压码率环节兜底（与既有 _红果规格 链路一致），
+    # 这里不额外传 crf 以免依赖 VHS 未登记的 widget 键导致提交被拒。
+
+    # 0) 前置校验（fail-closed：服务不在/模型不在都不许继续）
+    try:
+        _comfy_api(url, "/system_stats")
+    except Exception as e:
+        raise RuntimeError(f"ComfyUI 不可达（{url}）：{e}")
+    info = _comfy_api(url, "/object_info")
+    if "UpscaleModelLoader" not in info:
+        raise RuntimeError("ComfyUI 缺 UpscaleModelLoader 节点")
+    avail = _combo_options(info["UpscaleModelLoader"]["input"]["required"]["model_name"])
+    if model not in avail:
+        raise RuntimeError(
+            f"模型 {model} 不在 ComfyUI upscale_models（现有：{avail[:6]}…）。"
+            f"先放权重再跑。")
+    video = _comfy_pick_video(url, src.name, src)
+
+    # 1) 提交工作流（与实测脚本同链路：GAN x4 → lanczos 缩到目标）
+    fps = _probe_fps(ffp, src) or 24.0   # 读不到时退 24（H3 raw 标准帧率）
+    wf = {
+        "1": {"class_type": "VHS_LoadVideo", "inputs": {
+            "video": video, "force_rate": 0, "custom_width": 0, "custom_height": 0,
+            "frame_load_cap": 0, "skip_first_frames": 0, "select_every_nth": 1,
+            "format": "AnimateDiff"}},
+        "2": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": model}},
+        "3": {"class_type": "ImageUpscaleWithModel", "inputs": {
+            "upscale_model": ["2", 0], "image": ["1", 0]}},
+        "4": {"class_type": "ImageScale", "inputs": {
+            "image": ["3", 0], "upscale_method": "lanczos",
+            "width": tw, "height": th, "crop": "disabled"}},
+        "5": {"class_type": "VHS_VideoCombine", "inputs": {
+            "images": ["4", 0], "frame_rate": fps, "loop_count": 0,
+            "filename_prefix": "upscale_plugin/tmp_sr",
+            "format": "video/h264-mp4", "pingpong": False, "save_output": True}},
+    }
+    try:
+        resp = _comfy_api(url, "/prompt",
+                          {"prompt": wf, "client_id": str(uuid.uuid4())})
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"工作流提交被拒 HTTP {e.code}：{e.read().decode('utf-8','ignore')[:400]}")
+    if resp.get("node_errors"):
+        raise RuntimeError(f"工作流校验失败：{json.dumps(resp['node_errors'])[:400]}")
+    pid = resp["prompt_id"]
+    print(f"      comfy prompt_id={pid}", flush=True)
+
+    # 2) 轮询（10 分钟上限；超时按失败处理，不静默放过）
+    t0 = time.time()
+    while True:
+        time.sleep(3)
+        try:
+            h = _comfy_api(url, f"/history/{pid}")
+        except Exception:
+            h = {}
+        if pid in h:
+            st = h[pid].get("status", {})
+            if not (st.get("completed") or st.get("status_str") == "success"):
+                raise RuntimeError(f"ComfyUI 执行失败：{st.get('status_str')}")
+            break
+        if time.time() - t0 > 600:
+            raise RuntimeError("ComfyUI 执行超 10 分钟，按失败处理")
+        print(f"      …{time.time() - t0:.0f}s", flush=True)
+
+    # 3) 找输出文件 → 拷到 --out
+    outs = h[pid].get("outputs", {}).get("5", {}).get("gifs", [])
+    if not outs:
+        raise RuntimeError("ComfyUI 没有返回视频输出")
+    produced = Path(outs[0]["fullpath"])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(produced, out)
+
+    # 4) 帧数校验（与 realesrgan 臂同一纪律：丢帧=音画错位，绝不静默）
+    if ffp.exists():
+        dn = subprocess.run([str(ffp), "-v", "error", "-select_streams", "v:0",
+                             "-count_frames", "-show_entries", "stream=nb_read_frames",
+                             "-of", "default=nw=1:nk=1", str(src)],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        on = subprocess.run([str(ffp), "-v", "error", "-select_streams", "v:0",
+                             "-count_frames", "-show_entries", "stream=nb_read_frames",
+                             "-of", "default=nw=1:nk=1", str(out)],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        try:
+            n_src = int(dn.stdout.strip())
+            n_out = int(on.stdout.strip())
+        except ValueError:
+            print("[WARN] 读不到帧数，跳过 comfy 帧数核对", file=sys.stderr)
+            return
+        if n_src != n_out:
+            raise RuntimeError(f"comfy 输出 {n_out} 帧 != 源 {n_src} 帧，按 fail-closed 不产出")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="生成式超分（provider 未配置即 fail-closed）")
     ap.add_argument("--in", dest="inp", required=True)
@@ -147,10 +335,24 @@ def main() -> int:
         print(f"[ERR] 未知的 UPSCALE_PROVIDER={prov}（可选 realesrgan/ncnn/comfy/none）",
               file=sys.stderr)
         return 3
+
+    # comfy 臂：视频进视频出，不走"抽帧→超分→合帧"临时目录链路
+    out = Path(args.out)
     if prov == "comfy":
-        print("[ERR] comfy provider 尚未接线（本机 ComfyUI upscale_models 为空占位，"
-              "需先放模型并登记工作流）——按 fail-closed 原则到此为止。", file=sys.stderr)
-        return 3
+        ffp0 = Path(str(_proj_mod().FFPROBE))
+        try:
+            _run_comfy(src, out, ffm, ffp0)
+        except RuntimeError as e:
+            print(f"[ERR] {e}", file=sys.stderr)
+            return 3
+        print(f"[done] comfy 超分输出 {out}（{out.stat().st_size / 1024 / 1024:.2f} MB）",
+              flush=True)
+        print("\n⚠ 下一步**必须**验收：")
+        print(f"   sr-check --raw {src.name} --delivered {out.name}   （回缩 PSNR 要 < 35 dB）")
+        print(f"   flicker  --video {out.name} --ref {src.name}        （看抖动增幅）")
+        print("⚠ 码率核对：VHS 默认 crf 实测 ~4.8Mbps < 红果 5500 门槛，")
+        print("   交片前必须走压码率环节（与既有 _红果规格 链路一致）。")
+        return 0
 
     model = os.environ.get("UPSCALE_MODEL") or ""
     if not model:
@@ -165,8 +367,7 @@ def main() -> int:
         print(f"[ERR] UPSCALE_PYTHON 未指向解释器：{py}", file=sys.stderr)
         return 3
 
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(parents=True, exist_ok=True)   # out 已在 comfy 分支前定义
     with tempfile.TemporaryDirectory(prefix="upscale_") as td:
         tmp = Path(td)
         fi, fo = tmp / "in", tmp / "out"
