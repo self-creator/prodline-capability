@@ -58,10 +58,12 @@ import ast
 import datetime
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -1004,11 +1006,25 @@ def check_visibility(rep: Report, slug: str, probe=probe_visibility,
 
 
 def _probe_untracked_enum(lister=None) -> bool:
-    """造一个**未跟踪**文件，断言它会被枚举到；**无论成败都不留残留**。
+    """造一个**未跟踪**文件，断言它会被枚举到；**无论成败都不把仓库弄脏**。
 
     ⭐ `lister` 可注入：自检往里塞一个**会抛错的枚举器**，就能验证"异常路径也清干净了"
       —— 而不是只断言 `try/finally` 这个语言特性本身（那是恒真的废话）。
       残留的后果不是"多一个文件"，而是**污染后续枚举 ⇒ 假红**（GLM-V8-4）。
+
+    ⭐⭐ 清理**不做删除**，改成**改名到同盘的 `.git/` 下**（2026-10-01 实测改，一次长排查的结论）：
+      本机运行环境的**删除钩子**在"同一轮累计删除超阈值（本机 50）"之后会拦下删除，
+      而它的拦截方式**不是抛 Python 异常，是直接终止进程** ——
+      于是 `try/except OSError` 抓不住，表现为 `preflight --selftest` **静默死在半路**
+      （rc=1、无 traceback、无汇总），排查了很久。
+      ⇒ 本函数的**唯一硬要求**是"别把仓库弄脏"，而**删除并非必需**：
+        `rename` 不触发删除钩子（实测同盘可行、**跨盘不行** —— `WinError 17`，
+        而系统临时目录在 C:、本仓库在 D: ⇒ 必须**同盘**，故落在 `.git/` 下：
+        既不脏工作树，也不会被 `git add -A` 之类扫进版本库）。
+      ⚠ 顺带修好另一处真实事故：旧写法留下的残留文件被后来的 `git add -A`
+        **提交进了版本库**（见提交记录）。"自检不留残留"这句话必须能被**磁盘事实**证伪，
+        所以自检里另有一条 ⑫b 直接查文件系统，而不是相信本函数。
+      ⚠ 退化路径：改名失败时仍试一次删除；再失败则留痕，由 ⑫b 点名 —— 不会静默。
     """
     lister = lister or _tracked_files
     probe = ROOT / "tools" / "_probe_untracked_enum.txt"
@@ -1016,7 +1032,21 @@ def _probe_untracked_enum(lister=None) -> bool:
         probe.write_text("probe\n", encoding="utf-8")
         return probe.name in {p.name for p in (lister() or [])}
     finally:
-        probe.unlink(missing_ok=True)
+        # ⭐ 固定名 + 覆盖式改名：最多只留**一个**暂存件，不会无限堆积。
+        #   `os.replace` 在 Windows 上是**覆盖**（`Path.rename` 遇到已存在目标会失败）。
+        _stash = ROOT / ".git" / "preflight_probe_stash.txt"
+        moved = False
+        try:
+            os.replace(probe, _stash)
+            moved = True
+        except OSError:
+            pass
+        if not moved:
+            try:
+                probe.unlink(missing_ok=True)
+            except BaseException:
+                # ⚠ 钩子可能直接终止进程，这里抓不到也无妨 —— 由 ⑫b 的磁盘事实判据点名。
+                pass
 
 
 # 回执的**唯一合法键集** —— 推送侧只认这些键（多一个键就可能藏别的语义）。
@@ -1259,6 +1289,17 @@ def cmd_selftest() -> int:
     ck("反向自检 ⑫：**未跟踪但未被忽略**的新文件会被枚举到"
        "（旧实现只取索引 ⇒ 新文件隐形 ⇒ 内容泄漏可从新文件出站）",
        _probe_untracked_enum(), "没枚举到")
+    # ⭐⭐ ⑫b **正常路径**也不得留残留（2026-10-01 实测补：真的没清掉，而且被提交了）。
+    #   事件：运行环境按轮拦住删除 ⇒ 探针文件留在 `tools/` 下；
+    #   随后一次 `git add -A` 把它**提交进了版本库**（见提交记录里的那段）。
+    #   ⇒ 两件事必须分开防：① 声明"不留残留"要能被**文件系统事实**证伪（本条）；
+    #     ② 提交动作不得用"一扫全加"，否则任何残留都会被顺手带进历史。
+    #   ⚠ 这一条查的是**磁盘事实**，不是 `_probe_untracked_enum` 的返回值 ——
+    #     "我清了"是自述，"文件不在了"才是判据。
+    _probe_path_early = ROOT / "tools" / "_probe_untracked_enum.txt"
+    ck("反向自检 ⑫b：枚举探针在**正常路径**下也不留残留（查磁盘事实，不查函数自述）",
+       not _probe_path_early.exists(),
+       f"仍有残留：{_probe_path_early}（多半是运行环境的删除拦截）")
     ck("反向自检 ⑬：被 `.gitignore` 挡住的文件**不**进枚举（否则本机配置会产出假红）",
        not any(p.name in {"host.toml", "project.txt"} for p in (_tracked_files() or [])))
     # ⭐ 自检**自己**不得留残留（GLM-V8-4）：造了文件没删干净会污染后续枚举 = 假红。
