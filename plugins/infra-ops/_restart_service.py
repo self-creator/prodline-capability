@@ -225,8 +225,13 @@ def read_lock(path: Path) -> tuple[int, str | None]:
 
 
 def write_lock(path: Path, pid: int) -> None:
-    """写锁：pid + 出生时刻。出生时刻取不到时写 "-"，读回视为"无法校验"。"""
-    tok = proc_start_token(pid)
+    """写锁：pid + 出生时刻。出生时刻取不到时写 "-"，读回视为"无法校验"。
+
+    ⚠ 调用的是本模块自备的 `_legacy_proc_start_token`（2026-10-01 stopline_patches.py
+      把 keeper 自备的 `proc_start_token` 改名为 `_legacy_*`、判据真源迁到 services/process.py）。
+      此处必须用改名后的名字，否则 NameError 让整个 --ensure 崩在写锁之前。
+    """
+    tok = _legacy_proc_start_token(pid)
     path.write_text(f"{pid}\n{tok if tok is not None else '-'}\n", encoding="utf-8")
 
 
@@ -239,11 +244,11 @@ def lock_holder_is_same(path: Path) -> tuple[bool, str]:
     pid, tok = read_lock(path)
     if not pid:
         return False, "锁内容为空或不可解析"
-    if not _pid_alive_any(pid):
+    if not _legacy_pid_alive_any(pid):
         return False, f"pid={pid} 已不存活"
     if tok in (None, "-"):
         return False, f"pid={pid} 存活但锁内无出生时刻（旧格式）→ 无法确认身份"
-    now = proc_start_token(pid)
+    now = _legacy_proc_start_token(pid)
     if now is None:
         return False, f"pid={pid} 存活但读不到其出生时刻 → 无法确认身份"
     if str(now) == tok:
