@@ -19,7 +19,8 @@
 
 超分只是"补细节"，不该让抖动翻倍。`--max-gain` 给了才判 FAIL，不给只报告。
 
-退出码：0 = PASS / 未给阈值仅报告｜3 = FAIL（抖动增幅超阈值）｜2 = 用法或文件错
+退出码：0 = PASS｜3 = FAIL（抖动增幅超阈值）｜**4 = UNVERIFIED（未标定，只报告、没判定）**｜2 = 用法或文件错
+⚠ 4 与 0 必须分开：把"没判"当"过了"，门禁就等于没有。
 """
 from __future__ import annotations
 
@@ -156,14 +157,24 @@ def main() -> int:
     if args.max_gain and not args.ref:
         print("[WARN] 给了 --max-gain 却没有 --ref：无法算增幅，只报告不判定", file=sys.stderr)
 
+    # ⚠ 没给阈值 = **没判定**，不是通过。退出码单独给 4（UNVERIFIED），
+    #   否则调用方会把"没判"当"过了" —— 那正是门禁形同虚设的成因。
     ok = not reasons
-    print(f"\n结论：{'PASS' if ok else 'FAIL'}" + ("（未给阈值，仅报告）" if not args.max_gain else ""))
+    judged = bool(args.max_gain and args.ref)
+    if judged:
+        print(f"\n结论：{'PASS' if ok else 'FAIL'}")
+    else:
+        print("\n结论：UNVERIFIED（未标定：缺 --max-gain 或 --ref ⇒ **只报告，不作门禁**）")
+        print("      退出码 4，调用方不得把它当通过。")
     if args.json:
         Path(args.json).write_text(json.dumps(
             {"video": str(v), "metrics": m, "ref": args.ref, "gains": gains,
-             "reasons": reasons, "verdict": "PASS" if ok else "FAIL"},
+             "reasons": reasons,
+             "verdict": "PASS" if ok else "FAIL" if judged else "UNVERIFIED"},
             ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"JSON: {args.json}")
+    if not judged:
+        return 4
     return 0 if ok else 3
 
 

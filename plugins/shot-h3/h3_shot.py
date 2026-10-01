@@ -207,6 +207,15 @@ def ensure_image_in_workspace(src: Path) -> Path:
     return dst
 
 
+def _as_int(v, label: str) -> int:
+    """参数/环境变量的类型校验：非数字直接 fail-closed，别让 int() 抛裸 ValueError。"""
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        print(f"[ERR] {label} 不是整数：{v!r}", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def _project_gen_size() -> tuple[int, int] | None:
     """项目侧出片尺寸（内容外置）：`<项目根>/产线/_project_data/drama_ext.json` 的 `h3_gen`。
 
@@ -230,17 +239,21 @@ def _resolve_gen(args) -> tuple[int, int]:
     """出片尺寸优先级：`--gen-w/h` > 环境变量 `H3_GEN_W/H` > 项目侧 `h3_gen` > 360x640。"""
     w = h = None
     if getattr(args, "gen_w", None) and getattr(args, "gen_h", None):
-        w, h = int(args.gen_w), int(args.gen_h)
+        w, h = _as_int(args.gen_w, "--gen-w"), _as_int(args.gen_h, "--gen-h")
     else:
         ew, eh = os.environ.get("H3_GEN_W"), os.environ.get("H3_GEN_H")
         if ew and eh:
-            w, h = int(ew), int(eh)
+            w, h = _as_int(ew, "H3_GEN_W"), _as_int(eh, "H3_GEN_H")
         else:
             pr = _project_gen_size()
             if pr:
                 w, h = pr
     if w is None:
         return GEN_W, GEN_H
+    if w <= 0 or h <= 0:
+        # 下界也要守：0/负数会在下面取偶与算宽高比时除零
+        print(f"[ERR] 出片尺寸非法：{w}x{h}（必须为正整数）", file=sys.stderr)
+        raise SystemExit(2)
     ow, oh = w, h
     w -= w % 2                     # 编码器要求偶数边
     h -= h % 2
@@ -262,12 +275,28 @@ def _fit_sr_scale(w: int, h: int, want: float) -> tuple[float, int, int]:
     ⚠ **这是修 bug**：原实现算出超限尺寸后只 `print WARN` 就照样提交 ——
     出片尺寸一旦调大（如 576x1024 x3 = 1728x3072 已超 MAX_SIDE）必然 422 或显存爆。
     现在**向下取合法整数档**，并把实际生效的倍数打印出来（可追溯）。
+
+    ⚠ **降档必须出声**（2026-10-01 三家复核一致命中）：本文件另一处原则是
+    "绝不静默降级"，若这里降到 x1（等于不超分）却一声不吭，就是自相矛盾。
     """
-    top = max(1, int(float(want)))
+    try:
+        want_f = float(want)
+    except (TypeError, ValueError):
+        print(f"[ERR] --sr-scale 不是数字：{want!r}", file=sys.stderr)
+        raise SystemExit(2)
+    if want_f < 1.0:
+        print(f"[ERR] --sr-scale {want} < 1 没有意义（要【不放大】请用 --no-upscale）",
+              file=sys.stderr)
+        raise SystemExit(2)
+    top = max(1, int(want_f))
+    if abs(top - want_f) > 1e-6:
+        print(f"[WARN] --sr-scale {want} 非整数，按 x{top} 处理", file=sys.stderr)
     for cand in range(top, 0, -1):
         tw, th = int(w * cand), int(h * cand)
         if tw <= MAX_SIDE and th <= MAX_SIDE and (tw * th) / 1e6 <= MAX_MP:
             return float(cand), tw, th
+    print(f"[WARN] 任何整数倍都超接口上限（MAX_SIDE {MAX_SIDE}px / {MAX_MP}MP）⇒ 退回 x1："
+          f"**这不是超分**，交付阶段仍会 lanczos 放大到 1080x1920", file=sys.stderr)
     return 1.0, w, h
 
 

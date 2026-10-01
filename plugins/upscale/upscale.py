@@ -167,7 +167,14 @@ def main() -> int:
             _run_realesrgan(fi, fo, py, model, args.scale, args.tile, args.denoise)
         else:
             _run_ncnn(fi, fo, binp, model, args.scale)
-        print(f"[2/3] 超分完成：{len(list(fo.glob('*.png')))}/{n}", flush=True)
+        got = len(list(fo.glob("f_*.png")))
+        print(f"[2/3] 超分完成：{got}/{n}", flush=True)
+        # ⚠ 帧数必须校验（三家复核一致命中）：超分若丢帧 ⇒ f_%06d.png 序列断裂，
+        #   ffmpeg 按序读图会在缺口处**静默**截断/错位 ⇒ 出一段时长与音画都错的片子。
+        if got != n:
+            print(f"[ERR] 超分输出 {got} 帧 != 抽帧 {n} 帧：编号不连续会让合帧静默短帧/错位，"
+                  f"按 fail-closed 不产出", file=sys.stderr)
+            return 3
 
         chain = []
         if args.temporal_blend and args.temporal_blend > 1:

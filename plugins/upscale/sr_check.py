@@ -14,13 +14,21 @@
     · PSNR 很高  ⇒ 缩回来几乎一样 ⇒ 放大没创造任何新细节 = **空放大**
     · PSNR 较低  ⇒ 缩回来明显不同 ⇒ 超分真的补出了高频
 
-判据（**保守、只判"没补出东西"这一件事**）：
-    PSNR >= 35 dB ⇒ 肉眼无差 ⇒ 判 FAIL（放大白做，体积涨 30 倍信息没涨）
+═══ 判据：为什么不能用"绝对 35 dB"═══
+2026-10-01 三家复核一致指出（**三家独立命中同一处**）：**绝对阈值站不住**。
 
-═══ 为什么阈值是 35 dB ═══
-图像质量评价通例：PSNR > 35 dB 视为「肉眼难以分辨差异」。
-**注意方向**：别的门禁都是"越高越好"，**这里 PSNR 越高越坏**——
-因为这里的 PSNR 比的是"缩回去像不像原片"，越像 = 越没加东西。
+  · 原片本身很糊 ⇒ 回缩比对天然高 PSNR ⇒ 合格素材被误判"空放大"
+  · 优质超分回缩后低频结构主导 ⇒ PSNR 也可能 >35 ⇒ 真超分被误判"空放大"
+
+⇒ 改用**相对基线**：脚本自己造一条「纯插值对照」——把原片用 lanczos 放大到交付尺寸
+  再缩回原尺寸，算它与原片的 PSNR（这就是"什么都不补"应有的样子），记为 `baseline`。
+  **真超分必须比"纯插值"明显更不像原片**（至少低 `DELTA_DB`，默认 3 dB）才算补出了东西。
+
+    empty_threshold = min(35 dB 兜底, baseline - 3 dB)
+    psnr >= empty_threshold  ⇒ 空放大 ⇒ FAIL
+
+  `min()` 的两头各有分工：`baseline-3` 防"原片糊就误判"（baseline 低 ⇒ 阈值跟着低），
+  35 dB 兜底防"baseline 异常低时把什么都放行"。
 
 ═══ 用法 ═══
     python sr_check.py --raw <原始片> --delivered <交付片> [--json out.json]
@@ -54,10 +62,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-PSNR_EMPTY = 35.0        # >= 此值 = 空放大（**越高越坏**，见模块 docstring）
+PSNR_EMPTY = 35.0        # 绝对兜底阈值（与 baseline 取 min，见模块 docstring）
+DELTA_DB = 3.0           # 真超分相对「纯插值对照」至少要低这么多 dB
 SHARP_GAIN_MIN = 1.05    # 回缩后清晰度相对原始至少提升 5% 才算"补出东西"
+SHARP_FLOOR = 1e-6       # 原片清晰度近零时比值失稳 ⇒ 该判据旁路并明示
+FRAME_WARN_RATIO = 0.8   # 实际比对帧数 < 预期的 80% ⇒ 警告（不静默少比）
 
-# 红果交付硬规范
+# 红果交付硬规范（**缺省值**，可用 --spec-* 覆盖；交付规格与出片尺寸是两件事）
 SPEC_W, SPEC_H = 1080, 1920
 SPEC_FPS_MIN = 25
 SPEC_KBPS_MIN = 5500
@@ -104,9 +115,18 @@ def probe(path: Path, ffprobe: Path) -> dict:
     }
 
 
-def open_frames(path: Path, ffmpeg: Path, w: int, h: int, fps: float):
-    """以 rawvideo bgr24 逐帧吐出（缩放/重采样交给 ffmpeg，比 Python 循环快）。"""
-    vf = []
+def open_frames(path: Path, ffmpeg: Path, w: int, h: int, fps: float,
+                pre_vf: list[str] | None = None):
+    """以 rawvideo bgr24 逐帧吐出（缩放/重采样交给 ffmpeg，比 Python 循环快）。
+
+    `pre_vf` 用来造对照链路：例 `["scale=1080:1920:flags=lanczos"]` 表示
+    "先按纯插值放大到交付尺寸"，随后本函数仍会缩回 `w x h` ⇒ 得到插值对照帧。
+
+    ⚠ 帧对齐约定（三家复核指出必须有显式策略）：
+    两片**都**过 `fps=` 滤镜 ⇒ 由 ffmpeg 按**时间轴**重采样到同一帧率，
+    且都从第 0 秒起算 ⇒ 第 i 帧配第 i 帧。不做"按序号硬配"。
+    """
+    vf = list(pre_vf or [])
     if w and h:
         vf.append(f"scale={w}:{h}:flags=lanczos")
     if fps:
@@ -137,8 +157,17 @@ def main() -> int:
     ap.add_argument("--raw", required=True, help="原始片（未放大的那一版）")
     ap.add_argument("--delivered", required=True, help="交付片（放大/超分后的那一版）")
     ap.add_argument("--max-psnr", type=float, default=PSNR_EMPTY,
-                    help=f"回缩 PSNR 阈值，>= 此值判空放大（默认 {PSNR_EMPTY}）")
+                    help=f"绝对兜底阈值：与「基线-{DELTA_DB}dB」取 min（默认 {PSNR_EMPTY}）")
+    ap.add_argument("--delta-db", type=float, default=DELTA_DB,
+                    help=f"真超分相对插值基线至少要低多少 dB（默认 {DELTA_DB}）")
+    ap.add_argument("--baseline", choices=["auto", "none"], default="auto",
+                    help="插值对照基线：auto=脚本自己造一条纯插值对照（默认，推荐）；"
+                         "none=只用绝对阈值（**不推荐**：原片糊时会误判）")
     ap.add_argument("--max-frames", type=int, default=300, help="最多比对帧数（默认 300）")
+    ap.add_argument("--spec-w", type=int, default=SPEC_W, help="交付宽（缺省红果 1080）")
+    ap.add_argument("--spec-h", type=int, default=SPEC_H, help="交付高（缺省红果 1920）")
+    ap.add_argument("--spec-fps-min", type=float, default=SPEC_FPS_MIN)
+    ap.add_argument("--spec-kbps-min", type=float, default=SPEC_KBPS_MIN)
     ap.add_argument("--json", default=None, help="机器可读结果落盘路径")
     args = ap.parse_args()
 
@@ -160,8 +189,14 @@ def main() -> int:
     scale_x = (di["w"] / ri["w"]) if ri["w"] else 0
     print(f"  放大倍数: x{scale_x:.3f}（面积 x{scale_x * scale_x:.2f}）")
 
-    # 统一到「原始分辨率 + 原始帧率」比对：交付片缩回，与 raw 逐帧对
-    fps = ri["fps"] or di["fps"] or 30.0
+    # 统一到「原始分辨率 + 同一帧率」比对：交付片缩回，与 raw 逐帧对
+    # ⚠ 对齐策略（三家复核要求显式定义）：取**两片较低的帧率**（少造复制帧），
+    #   两片都过 fps 滤镜由 ffmpeg 按时间轴重采样 ⇒ 第 i 帧配第 i 帧，不是按序号硬配。
+    cands = [f for f in (ri["fps"], di["fps"]) if f > 0]
+    fps = min(cands) if cands else 30.0
+    if ri["duration"] and di["duration"] and abs(ri["duration"] - di["duration"]) > 0.1:
+        print(f"[WARN] 两片时长差 {abs(ri['duration'] - di['duration']):.2f}s（>"
+              f"0.1s）：尾部可能错配，比对帧数以较短者为准", file=sys.stderr)
     pr, _, _ = open_frames(raw_p, ffmpeg, ri["w"], ri["h"], fps)
     pd, _, _ = open_frames(del_p, ffmpeg, ri["w"], ri["h"], fps)
 
@@ -185,32 +220,76 @@ def main() -> int:
             except Exception:
                 pass
 
-    if n == 0:
-        print("[ERR] 没有比对到任何帧（素材可能损坏或帧率异常）", file=sys.stderr)
+    if n < 3:
+        print(f"[ERR] 只比对到 {n} 帧（<3）：素材损坏 / 帧率异常 / 两片无法对齐", file=sys.stderr)
         return 2
+    durs = [d for d in (ri["duration"], di["duration"]) if d > 0]
+    expect = int(min(durs) * fps) if durs else 0
+    if expect and n < expect * FRAME_WARN_RATIO:
+        print(f"[WARN] 实际比对 {n} 帧，少于预期 {expect} 帧的 "
+              f"{FRAME_WARN_RATIO:.0%}（有一路提前结束）", file=sys.stderr)
 
     psnr = float(np.mean(psnrs))
     sr, sb = float(np.mean(sharp_raw)), float(np.mean(sharp_back))
-    gain = (sb / sr) if sr > 0 else 0.0
+    gain = (sb / sr) if sr > SHARP_FLOOR else 0.0
+
+    # ---- 插值对照基线 ----
+    # 三家复核一致指出：绝对阈值在原片糊 / 优质超分两种情况下都会误判。
+    # 这里**自己造一条纯插值对照**（原片 lanczos 放大到交付尺寸 → 再缩回），
+    # 它的 PSNR 就是"什么都不补"应有的样子；真超分必须明显低于它。
+    baseline = None
+    if args.baseline == "auto" and di["w"] and di["h"]:
+        pr2, _, _ = open_frames(raw_p, ffmpeg, ri["w"], ri["h"], fps)
+        pb, _, _ = open_frames(raw_p, ffmpeg, ri["w"], ri["h"], fps,
+                               pre_vf=[f"scale={di['w']}:{di['h']}:flags=lanczos"])
+        bs: list[float] = []
+        try:
+            for _ in range(n):
+                a = read_frame(pr2, ri["w"], ri["h"])
+                b = read_frame(pb, ri["w"], ri["h"])
+                if a is None or b is None:
+                    break
+                bs.append(float(cv2.PSNR(a, b)))
+        finally:
+            for p in (pr2, pb):
+                try:
+                    p.stdout.close()
+                    p.terminate()
+                except Exception:
+                    pass
+        if len(bs) >= 3:
+            baseline = float(np.mean(bs))
+        else:
+            print("[WARN] 插值对照基线没算出来（帧数不足），本轮退回绝对阈值", file=sys.stderr)
+
+    threshold = min(args.max_psnr, baseline - args.delta_db) if baseline else args.max_psnr
     print("\n— 回缩比对（交付片缩回原始分辨率后与原始逐帧比）—")
-    print(f"  比对帧数: {n}")
-    print(f"  PSNR: {psnr:.2f} dB   （阈值 {args.max_psnr} dB；**越高 = 越没补出东西**）")
+    print(f"  比对帧数: {n}   对齐帧率: {fps:g}fps")
+    print(f"  交付片回缩 PSNR: {psnr:.2f} dB")
+    if baseline is not None:
+        print(f"  纯插值对照基线: {baseline:.2f} dB  （原片放大到 {di['w']}x{di['h']} 再缩回）")
+    print(f"  空放大阈值: {threshold:.2f} dB = min(绝对 {args.max_psnr}, "
+          f"基线-{args.delta_db})  **PSNR 越高 = 越没补出东西**")
     print(f"  清晰度(拉普拉斯方差): 原始 {sr:.1f} → 回缩后 {sb:.1f}  （x{gain:.2f}）")
 
     reasons = []
-    if psnr >= args.max_psnr:
-        reasons.append(f"空放大：回缩 PSNR {psnr:.2f} dB >= {args.max_psnr} dB，"
+    if psnr >= threshold:
+        tail = (f"，且不低于纯插值对照（{baseline:.2f} dB）" if baseline is not None else "")
+        reasons.append(f"空放大：回缩 PSNR {psnr:.2f} dB >= 阈值 {threshold:.2f} dB{tail}，"
                        f"放大的 {di['w']}x{di['h']} 里装的信息量 = {ri['w']}x{ri['h']}")
-    if gain < SHARP_GAIN_MIN:
+    if sr < SHARP_FLOOR:
+        print("  [WARN] 原片清晰度近零 ⇒ 清晰度比值判据**旁路**（比值在此失稳）", file=sys.stderr)
+    elif gain < SHARP_GAIN_MIN:
         reasons.append(f"回缩后清晰度仅 x{gain:.2f}（< {SHARP_GAIN_MIN}），未补出高频细节")
 
+    # 交付规格体检（**缺省红果硬规范**；可用 --spec-* 覆盖 —— 交付规格与出片尺寸是两件事）
     spec = []
-    if (di["w"], di["h"]) != (SPEC_W, SPEC_H):
-        spec.append(f"分辨率 {di['w']}x{di['h']} ≠ {SPEC_W}x{SPEC_H}")
-    if 0 < di["fps"] < SPEC_FPS_MIN:
-        spec.append(f"帧率 {di['fps']}fps < {SPEC_FPS_MIN}fps")
-    if 0 < di["kbps"] < SPEC_KBPS_MIN:
-        spec.append(f"码率 {di['kbps']}kbps < {SPEC_KBPS_MIN}kbps")
+    if (di["w"], di["h"]) != (args.spec_w, args.spec_h):
+        spec.append(f"分辨率 {di['w']}x{di['h']} ≠ {args.spec_w}x{args.spec_h}")
+    if 0 < di["fps"] < args.spec_fps_min:
+        spec.append(f"帧率 {di['fps']}fps < {args.spec_fps_min}fps")
+    if 0 < di["kbps"] < args.spec_kbps_min:
+        spec.append(f"码率 {di['kbps']}kbps < {args.spec_kbps_min}kbps")
 
     ok = not reasons and not spec
     print("\n— 判定 —")
@@ -224,8 +303,12 @@ def main() -> int:
         print("  画质：✓ 放大确实补出了新细节")
     print(f"  结论：{'PASS' if ok else 'FAIL'}")
 
-    out = {"raw": ri, "delivered": di, "frames": n, "scale_x": round(scale_x, 4),
-           "psnr_db": round(psnr, 2), "sharp_raw": round(sr, 2), "sharp_back": round(sb, 2),
+    out = {"raw": ri, "delivered": di, "frames": n, "fps_aligned": fps,
+           "scale_x": round(scale_x, 4),
+           "psnr_db": round(psnr, 2),
+           "baseline_psnr_db": None if baseline is None else round(baseline, 2),
+           "empty_threshold_db": round(threshold, 2),
+           "sharp_raw": round(sr, 2), "sharp_back": round(sb, 2),
            "sharp_gain": round(gain, 3), "spec_problems": spec, "reasons": reasons,
            "verdict": "PASS" if ok else "FAIL"}
     if args.json:
