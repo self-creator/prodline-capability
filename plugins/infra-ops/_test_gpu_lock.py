@@ -135,7 +135,12 @@ def main():
         print("\n全部通过。")
         return 0
     finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        try:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        except BaseException:
+            # ⚠ 运行环境的删除钩子抛 `SystemExit`（`ignore_errors` 只接 OSError）——
+            #   清理失败不许把判据带走。详见 tools/preflight.py 的 `_scratch`。
+            pass
 
 
 if __name__ == "__main__":

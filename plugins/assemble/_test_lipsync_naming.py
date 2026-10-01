@@ -128,7 +128,12 @@ try:
     finally:
         A.EP = saved
 finally:
-    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        shutil.rmtree(tmp, ignore_errors=True)
+    except BaseException:
+        # ⚠ 运行环境的删除钩子抛 `SystemExit`（`ignore_errors` 只接 OSError）——
+        #   清理失败不许把判据带走。详见 tools/preflight.py 的 `_scratch`。
+        pass
 
 print("\n" + ("全部通过 ✅" if _ok else "有失败 ❌"))
 sys.exit(0 if _ok else 1)

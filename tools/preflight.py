@@ -55,6 +55,7 @@
 """
 import argparse
 import ast
+import contextlib
 import datetime
 import hashlib
 import json
@@ -1005,6 +1006,34 @@ def check_visibility(rep: Report, slug: str, probe=probe_visibility,
     return verdict
 
 
+@contextlib.contextmanager
+def _scratch(prefix: str = "preflight_scratch_"):
+    """临时目录，**清理失败绝不允许把进程带走**。
+
+    ⭐⭐ 由来（2026-10-01 实测，一次长排查的结论）：本机运行环境的**删除钩子**
+      在同一轮累计删除超阈值（本机 50）后会拦下删除，而它**抛的是 `SystemExit`**。
+      ⇒ 一切"只防 `OSError`"或"`ignore_errors=True`"的清理写法**都接不住**：
+        `SystemExit` 不是 `OSError`，于是清理动作变成**整个进程退出** ——
+        外部看到的是"自检静默死在半路、rc=1、无 traceback、无汇总"。
+      抓到它的办法：`python -u` + 钩子自己打出的
+      `[safe-delete][SAFE_DELETE_BULK_CONFIRM_REQUIRED] {"count":…,"threshold":50,"scope":"turn"}`。
+
+      ⇒ 纪律：**清理是尽力而为，不是判据**。删不掉就留着（临时目录本就是弃置区），
+        但绝不能因此把判据的结论变成"崩了"。
+        捕获面必须是 `BaseException` —— 这条不是"防御性编程"，是被实测逼出来的。
+
+    ⚠ 注意它**不改变**任何判据的结论：这里只吞"清理失败"，不吞判据本身的失败。
+    """
+    d = Path(tempfile.mkdtemp(prefix=prefix))
+    try:
+        yield d
+    finally:
+        try:
+            shutil.rmtree(d, ignore_errors=False)
+        except BaseException:          # ⚠ 钩子抛 SystemExit；`except OSError` 接不住
+            pass
+
+
 def _probe_untracked_enum(lister=None) -> bool:
     """造一个**未跟踪**文件，断言它会被枚举到；**无论成败都不把仓库弄脏**。
 
@@ -1328,7 +1357,7 @@ def cmd_selftest() -> int:
 
     # ---- 9) 回执：结构 + 与推送侧共用同一套键 + 绑本次运行 ----
     import tempfile
-    with tempfile.TemporaryDirectory() as _td:
+    with _scratch() as _td:
         _rp = Path(_td) / "receipt.json"
         _rid = "selftest-nonce"
         write_receipt(str(_rp), run_id=_rid, n_scanned=7, verdict="pass")
@@ -1350,7 +1379,7 @@ def cmd_selftest() -> int:
     #   2026-10-01 真缺陷：P1 原用绝对 path parts 判 `.git`，而权威口径的临时工作树
     #   就放在 `<仓库>/.git/<名字>` ⇒ 整棵树被滤掉 ⇒ 打印「0 个 .py 全部可解析」
     #   （空集使结论恒真）。这条同时是**反例配对**：造出"绝对判法会滤空"的同构样本。
-    with tempfile.TemporaryDirectory() as _td2:
+    with _scratch() as _td2:
         wt = Path(_td2) / ".git" / "wt"
         (wt / "tools").mkdir(parents=True)
         (wt / "proj.py").write_text("x = 1\n", encoding="utf-8")
@@ -1365,7 +1394,7 @@ def cmd_selftest() -> int:
            "（旧判法 `if '.git' in p.parts: continue` ⇒ 整棵树被滤空）",
            _naive_kept == [], str([p.name for p in _naive_kept]))
         # 反向的另一半：**真的在 .git 里的文件**仍要被排除（别为了修这条而放开排除）
-        with tempfile.TemporaryDirectory() as _td3:
+        with _scratch() as _td3:
             r3 = Path(_td3)
             (r3 / "tools").mkdir()
             (r3 / "tools" / "ok.py").write_text("z = 3\n", encoding="utf-8")
@@ -1441,7 +1470,7 @@ def cmd_selftest() -> int:
 
     # ---- 13d) **无后缀 / 点开头文件**必须纳入扫描（否则 `LICENSE`、`.gitignore`
     #         这类**会被推上去**的文件从不被扫 —— 十轮复检 · GLM-5 低 / DeepSeek-4 中）----
-    with tempfile.TemporaryDirectory() as _td6:
+    with _scratch() as _td6:
         _d6 = Path(_td6)
         _gi = _d6 / ".gitignore"
         # ⚠ 夹具内容**不得写真实本机路径** —— 那会让本文件自身成为泄漏源，
@@ -1480,7 +1509,7 @@ def cmd_selftest() -> int:
                             for e in (_items or [])),
        str([e["id"] for e in (_items or [])
             if not e["blocking"] and not isinstance(e.get("approval"), dict)]))
-    with tempfile.TemporaryDirectory() as _td5:
+    with _scratch() as _td5:
         _d5 = Path(_td5)
 
         def _mk(name: str, **over) -> Path:
@@ -1561,7 +1590,7 @@ def cmd_selftest() -> int:
     # ---- 15) 权威口径：**可被程序拒绝**（不是靠调用方自觉）----
     #   第十轮复检 · DeepSeek-1 高：同一命令在不同调用路径下判据不同，且没有断言
     #   阻止误用非权威根。这里在**临时 git 仓库**上逐条验证三个条件。
-    with tempfile.TemporaryDirectory() as _td6:
+    with _scratch() as _td6:
         _repo = Path(_td6)
 
         def _g(*a: str) -> None:
@@ -1618,7 +1647,7 @@ def cmd_selftest() -> int:
     #   清单里有 `__pycache__/ghost.py`（会被推上去），枚举面按设计排除 `__pycache__`
     #   ⇒ 正是"**部分漏扫**"的真实形态（不是全空）。断言子进程 rc≠0 **且**判词是「对不上」。
     #   ⚠ 这条补的正是第 13 组缺的那一环：13 组是**注入**，17 组是**真出站路径**。
-    with tempfile.TemporaryDirectory() as _td8:
+    with _scratch() as _td8:
         _gr = Path(_td8) / "repo"
         _gr.mkdir(parents=True, exist_ok=True)
         shutil.copytree(HERE, _gr / "tools",

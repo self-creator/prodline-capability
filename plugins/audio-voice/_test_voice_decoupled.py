@@ -246,7 +246,12 @@ finally:
         b = backup / p.name
         if b.exists():
             shutil.copy2(b, p)
-    shutil.rmtree(backup, ignore_errors=True)
+    try:
+        shutil.rmtree(backup, ignore_errors=True)
+    except BaseException:
+        # ⚠ 运行环境的删除钩子抛 `SystemExit`（`ignore_errors` 只接 OSError）——
+        #   清理失败不许把判据带走。详见 tools/preflight.py 的 `_scratch`。
+        pass
     print(f"   · 已还原 {len(touched)} 个被重写的参考音/定角表文件")
 
 print("\n" + ("全部通过 ✅" if _ok else "有失败 ❌"))

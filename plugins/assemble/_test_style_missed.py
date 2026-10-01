@@ -210,7 +210,15 @@ try:
        f"{len(slots_doc)} vs {len(assemble_e1.T)}")
 finally:
     if scratch.exists():
-        shutil.rmtree(scratch, ignore_errors=True)
+        # ⚠⚠ 清理失败**不许把判据带走**（2026-10-01 实测）：
+        #   本机运行环境的删除钩子在同一轮累计删除超阈值后会拦下删除，
+        #   而它**抛的是 `SystemExit`** —— `ignore_errors=True` 只接 `OSError`，接不住它，
+        #   于是"清理"这个动作会把整个判据变成 rc=1（外部看到的是"判据失败"）。
+        #   清理是尽力而为；删不掉就留着，但判据的结论不因此改变。
+        try:
+            shutil.rmtree(scratch, ignore_errors=True)
+        except BaseException:
+            pass
     print(f"   · 已清理 {scratch}（存在={scratch.exists()}）")
 
 print()
