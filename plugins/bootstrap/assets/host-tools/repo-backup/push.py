@@ -42,6 +42,7 @@
 """
 
 import argparse
+import ast
 import atexit
 import json
 import os
@@ -496,7 +497,8 @@ def _bare_count(repo: Path) -> int:
 # 回执的**唯一合法键集**（与 `tools/preflight.py` 的 `RECEIPT_KEYS` 同值）。
 # ⚠ 这是"跨进程的契约值"：两边都得改才行 —— 故它在自检里有对应断言。
 PREFLIGHT_RECEIPT_KEYS = frozenset({"run_id", "tree_sha", "files_scanned",
-                                    "verdict", "mode", "at"})
+                                    "verdict", "mode", "at",
+                                    "check_order", "short_circuit"})
 # 回执的**最大可接受年龄**（秒）。由来（第九轮复检 · GLM#1）：只绑"被检对象"不够 ——
 # 若权威层异常被吞、以 0 退出且没写回执，而调用方又复用了**上一次**的回执文件，
 # 三条校验会全部命中。⇒ 每次运行用新路径 + 回执必须回带本次的 `run_id` + 校验时间戳。
@@ -853,6 +855,23 @@ def run_preflight(authoritative: bool = False,
         return 7, "回执称**受检文件数为 0** ⇒ 空扫不等于通过 ⇒ 拒推", {}
     if receipt.get("verdict") != "pass":
         return 7, f"回执结论 `{receipt.get('verdict')}` ≠ pass ⇒ 拒推", {}
+    # ⭐⭐ 九项的**不短路语义**必须由回执显式声明为 False（第十四轮复检 · DeepSeek-5）。
+    #   为什么推送侧要管这件事：若闸门某项先判红就早退，**最后**那道「受检数空洞守卫」
+    #   在前项一红时**永不可达** —— 于是"扫到 0 个"这种最危险的状态会被更早的红掩盖。
+    #   故"不短路"不能只是散文里的承诺，得是一条**可核对且会拒推**的字段。
+    if receipt.get("short_circuit") is not False:
+        # ⚠ 判词的**末行**必须自带关键词：`last_error` 只留 `out_a.splitlines()[-1]`
+        #   （见下方 write_state），末行不带关键词时，状态文件里就只剩一句空话。
+        return 7, (f"回执未声明**不短路**（`short_circuit={receipt.get('short_circuit')!r}`）"
+                   f"⇒ 拒推。\n"
+                   f"含义：无法排除「某项先判红即早退」，那样末道「受检数空洞守卫」"
+                   f"在前项一红时永不可达 ——「扫到 0 个」会被更早的红掩盖，"
+                   f"故回执必须显式声明**不短路**。"), {}
+    _order = receipt.get("check_order")
+    if not isinstance(_order, list) or not any("空洞守卫" in str(x) for x in _order):
+        return 7, (f"回执的执行顺序里**没有**「受检数空洞守卫」所在的那一道"
+                   f"（`check_order={_order!r}`）⇒ 拒推。\n"
+                   f"含义：受检面可能整体缺席，而这与「全部通过」在输出上同形。"), {}
     return 0, tail, receipt
 
 
@@ -1194,11 +1213,44 @@ def _selftest_guard(ck) -> None:
             "text=True).stdout.strip()\n"
             "n=len([x for x in subprocess.run(('git','ls-tree','-r','-z','--name-only','HEAD'),"
             "capture_output=True,text=True).stdout.split('\\0') if x])\n")
+        # 第十四轮（DeepSeek-5）：回执的**两个新字段**。诚实的桩与"只在某一项上撒谎"的桩
+        #   都必须带上它们 —— 否则会因**键集不符**被提前拦下，于是"判词是不是它自己那条"
+        #   这类断言就会失真（本节 ⑬-ter 正是靠这一点抓出来的）。
+        _RCPT_EXTRA = (",'check_order':['P1 语法','P4 内容泄漏（含受检数空洞守卫 / 孤儿例外）'],"
+                       "'short_circuit':False")
+        # ⚠ 尾部必须**连闭合花括号一起**给：原先只插 `_RCPT_EXTRA` 再手写 `,`，
+        #   等于把 dict 的 `}` 吃掉了 —— 生成出来的桩直接语法错。前提自检当场抓到的就是这个。
+        _RCPT_TAIL = _RCPT_EXTRA + "},"
         _STUB_OK = (
             _STUB_HEAD
             + "if rp:\n"
             "    json.dump({'run_id':rid,'tree_sha':ts,'files_scanned':n,'verdict':'pass',"
-            "'mode':'authority','at':datetime.datetime.now().isoformat(timespec='seconds')},"
+            "'mode':'authority','at':datetime.datetime.now().isoformat(timespec='seconds'),"
+            # 第十四轮（DeepSeek-5）：诚实的桩必须**同样声明**九项顺序与不短路
+            "'check_order':['P1 语法','P4 内容泄漏（含受检数空洞守卫 / 孤儿例外）'],"
+            "'short_circuit':False},"
+            "open(rp,'w',encoding='utf-8'))\n"
+            f"print({PREFLIGHT_MARK!r})\n"
+            "sys.exit(0)\n")
+        # 第十四轮（DeepSeek-5）：其余字段全对、也"真扫过"，**只**在"不短路"这一条上撒谎。
+        _STUB_SC_TRUE = (
+            _STUB_HEAD
+            + "if rp:\n"
+            "    json.dump({'run_id':rid,'tree_sha':ts,'files_scanned':n,'verdict':'pass',"
+            "'mode':'authority','at':datetime.datetime.now().isoformat(timespec='seconds'),"
+            "'check_order':['P1 语法','P2 交叉引用断链','P4 内容泄漏'],"
+            "'short_circuit':True},"
+            "open(rp,'w',encoding='utf-8'))\n"
+            f"print({PREFLIGHT_MARK!r})\n"
+            "sys.exit(0)\n")
+        # 第十四轮（DeepSeek-5）：不短路声明了，但**顺序里没有**空洞守卫那一道
+        #   ⇒ 受检面可能整体缺席，而"扫到 0 个"与"全部通过"在输出上同形。
+        _STUB_SC_NO_GUARD = (
+            _STUB_HEAD
+            + "if rp:\n"
+            "    json.dump({'run_id':rid,'tree_sha':ts,'files_scanned':n,'verdict':'pass',"
+            "'mode':'authority','at':datetime.datetime.now().isoformat(timespec='seconds'),"
+            "'check_order':['P1 语法','P2 交叉引用断链'],'short_circuit':False},"
             "open(rp,'w',encoding='utf-8'))\n"
             f"print({PREFLIGHT_MARK!r})\n"
             "sys.exit(0)\n")
@@ -1208,7 +1260,8 @@ def _selftest_guard(ck) -> None:
             _STUB_HEAD
             + "if rp:\n"
             "    json.dump({'run_id':rid,'tree_sha':'0'*40,'files_scanned':n,'verdict':'pass',"
-            "'mode':'authority','at':datetime.datetime.now().isoformat(timespec='seconds')},"
+            "'mode':'authority','at':datetime.datetime.now().isoformat(timespec='seconds')"
+            f"{_RCPT_TAIL}"
             "open(rp,'w',encoding='utf-8'))\n"
             f"print({PREFLIGHT_MARK!r})\n"
             "sys.exit(0)\n")
@@ -1217,7 +1270,8 @@ def _selftest_guard(ck) -> None:
             _STUB_HEAD
             + "if rp:\n"
             "    json.dump({'run_id':rid,'tree_sha':ts,'files_scanned':n,'verdict':'pass',"
-            "'mode':'authority','at':'2001-01-01T00:00:00'},"
+            "'mode':'authority','at':'2001-01-01T00:00:00'"
+            f"{_RCPT_TAIL}"
             "open(rp,'w',encoding='utf-8'))\n"
             f"print({PREFLIGHT_MARK!r})\n"
             "sys.exit(0)\n")
@@ -1227,7 +1281,8 @@ def _selftest_guard(ck) -> None:
             + "if rp:\n"
             "    json.dump({'run_id':'someone-elses-run','tree_sha':ts,'files_scanned':n,"
             "'verdict':'pass','mode':'authority',"
-            "'at':datetime.datetime.now().isoformat(timespec='seconds')},"
+            "'at':datetime.datetime.now().isoformat(timespec='seconds')"
+            f"{_RCPT_TAIL}"
             "open(rp,'w',encoding='utf-8'))\n"
             f"print({PREFLIGHT_MARK!r})\n"
             "sys.exit(0)\n")
@@ -1238,13 +1293,42 @@ def _selftest_guard(ck) -> None:
             _STUB_HEAD
             + "if rp:\n"
             "    json.dump({'run_id':rid,'tree_sha':ts,'files_scanned':n,'verdict':'pass',"
-            "'mode':'worktree','at':datetime.datetime.now().isoformat(timespec='seconds')},"
+            "'mode':'worktree','at':datetime.datetime.now().isoformat(timespec='seconds')"
+            f"{_RCPT_TAIL}"
             "open(rp,'w',encoding='utf-8'))\n"
             f"print({PREFLIGHT_MARK!r})\n"
             "sys.exit(0)\n")
+        # ⚠ 前提自检（2026-10-01 写本轮改动时实踩）：桩是**生成出来的源码字符串**，
+        #   给它补字段时很容易拼出语法错误 —— 那时所有用例会一起失真，而表象完全不同。
+        #   故先在此**逐条解析**（这一条本该在我改坏的那一分钟就响）。
+        _stub_sources = {
+            "_STUB_OK": _STUB_OK, "_STUB_BARE_OK": _STUB_BARE_OK,
+            "_STUB_MARK_NO_RCPT": _STUB_MARK_NO_RCPT,
+            "_STUB_MARK_BAD_TREE": _STUB_MARK_BAD_TREE,
+            "_STUB_MARK_STALE": _STUB_MARK_STALE,
+            "_STUB_MARK_OLD_RUN": _STUB_MARK_OLD_RUN,
+            "_STUB_MODE_WORKTREE": _STUB_MODE_WORKTREE,
+            "_STUB_SC_TRUE": _STUB_SC_TRUE, "_STUB_SC_NO_GUARD": _STUB_SC_NO_GUARD,
+            "_STUB_FAIL": _STUB_FAIL,
+        }
+        _bad_src = []
+        for _n, _s in _stub_sources.items():
+            try:
+                ast.parse(_s)
+            except SyntaxError as _e:
+                _bad_src.append(f"{_n}: {_e}")
+        ck("前提自检：全部预检桩的**源码可解析**（拼字段拼错会让所有用例一起失真）",
+           not _bad_src, "；".join(_bad_src)[:200])
+        # 元断言：诚实的桩与各反例桩**键集一致、只差在值上** —— 否则反例会被
+        # "键集不符"提前拦下，于是"判词是不是它自己那条"的断言就测不到它声称的东西。
+        ck("元断言：诚实的桩与各反例桩都带 `check_order` / `short_circuit`"
+           "（只差值 ⇒ 反例才是被它自己那条判词拒的）",
+           all(k in _STUB_SC_TRUE and k in _STUB_MARK_BAD_TREE
+               and k in _STUB_MODE_WORKTREE and k in _STUB_SC_NO_GUARD
+               for k in ("check_order", "short_circuit")))
+
         # 静音副作用：不写真实 push.log、不把远端改回 GitHub（否则演练会真的推到生产远端！
-        # ⚠ 这一步是本自检能安全存在的前提，不是"为了好看"）。
-        log = lambda *_a, **_k: None
+        # ⚠ 这一步是本自检能安全存在的前提，不是"为了好看"）。        log = lambda *_a, **_k: None
         rotate_log = lambda: None
         ensure_remote = lambda: None
         # 运行锁指向**临时**文件：否则演练会在真实位置留下锁，把真实的每晚备份挡在门外
@@ -1644,6 +1728,40 @@ def _selftest_guard(ck) -> None:
            "口径" in str(_st6b.get("last_error") or "")
            and "权威" in str(_st6b.get("last_error") or ""),
            str(_st6b.get("last_error"))[:90])
+
+        # ---- ⑬-ter 回执**未声明不短路** ⇒ 拒推（第十四轮 · DeepSeek-5 中）----
+        #     九项若某项先判红即早退，**最后**那道「受检数空洞守卫」在前项一红时永不可达，
+        #     于是"扫到 0 个"这种最危险的状态会被一个更早的红掩盖。
+        put_stub(_STUB_SC_TRUE)
+        mm6c = work / "later6c.md"
+        mm6c.write_text("v8c\n", encoding="utf-8")
+        os.utime(mm6c, (old, old))
+        head_b8c = local_head()
+        rc_sc = main()
+        ck("权威复核：回执**未声明不短路**（其余字段全对）⇒ **拒推 rc=7**",
+           rc_sc == 7, f"rc={rc_sc}")
+        ck("反向自检：不短路未声明被拒时本地也已回滚", local_head() == head_b8c,
+           f"本地 {local_head()[:8]} vs {head_b8c[:8]}")
+        _st6c = {}
+        try:
+            _st6c = json.loads(STATE.read_text(encoding="utf-8"))
+        except ValueError:
+            pass
+        ck("该拒绝的判词写的是**不短路**（不是别的失败被误当成这一条）",
+           "不短路" in str(_st6c.get("last_error") or ""),
+           str(_st6c.get("last_error"))[:90])
+
+        # ---- ⑬-quater 回执的顺序里**没有空洞守卫那一道** ⇒ 拒推（第十四轮 · DeepSeek-5）----
+        put_stub(_STUB_SC_NO_GUARD)
+        mm6d = work / "later6d.md"
+        mm6d.write_text("v8d\n", encoding="utf-8")
+        os.utime(mm6d, (old, old))
+        head_b8d = local_head()
+        rc_ng = main()
+        ck("权威复核：回执的 `check_order` **不含空洞守卫那一道** ⇒ **拒推 rc=7**",
+           rc_ng == 7, f"rc={rc_ng}")
+        ck("反向自检：顺序缺道被拒时本地也已回滚", local_head() == head_b8d,
+           f"本地 {local_head()[:8]} vs {head_b8d[:8]}")
 
         # ---- ⑭ 反向自检：把**诚实的**桩放回去 → 两阶段都放行 ----
         #     （证明上面那些不是「什么都拒」的恒真守卫）

@@ -53,8 +53,17 @@ class _P:
         self.returncode, self.stdout, self.stderr = rc, out, ""
 
 
+# ⭐ 替身调用台账：给 T2 的**元断言**用。
+#   由来（第十四轮复检 · 智谱GLM-1）：本文件有替身（桩），却没有任何一条断言去证明
+#   "上一条用例**真的走过了替身**"。若替身因改名/被绕过而失效，用例会静默测到别的通道
+#   而照样"通过" —— 与 3.2 记下的同型缺陷（判据测的不是它声称的那条）。
+_STUB_CALLS: list[str] = []
+
+
 def stub(rc: int, out: str = "", boom: bool = False):
+    """替换 `subprocess` 的替身；**每次被调用都记一笔**（供元断言核对）。"""
     def _run(*a, **k):
+        _STUB_CALLS.append(rc if not boom else "boom")
         if boom:
             raise TimeoutError("simulated")
         return _P(rc, out)
@@ -98,6 +107,11 @@ try:
     assemble_e1.subprocess = stub(0, boom=True)
     ok, why = assemble_e1.precheck_style(1)
     ck("跑不成（异常/超时）→ **拒绝**（fail-closed）", ok is False and "fail-closed" in why)
+
+    # ⭐ 元断言（第十四轮复检 · 智谱GLM-1）：证"上面每一条**都真的经过了替身**"。
+    #   缺这一条，替身一旦失效（改名/被绕过），用例会静默走真 subprocess 或别的分支而照样判过。
+    ck("元断言：T2 的五条用例**确实各走过一次替身**（否则测的是别的通道）",
+       _STUB_CALLS == [0, 2, 1, 3, "boom"], f"替身被调用 {_STUB_CALLS}")
 finally:
     assemble_e1.subprocess = orig
 
@@ -107,6 +121,12 @@ try:
     assemble_e1.HERE = Path(r"__不存在的目录__")
     ok, why = assemble_e1.precheck_style(1)
     ck("缺 gate_style.py → **拒绝**", ok is False and "fail-closed" in why, f"why={why[:90]}")
+    # ⭐ 元断言（第十四轮复检 · 智谱GLM-1）：本用例把 `HERE` 换成不存在的目录，
+    #   但要证的是"**拒收确实是这次替换造成的**"，而不是撞上了别的分支（例如依赖本来就缺）。
+    ck("元断言：拒收走的是「门禁未跑成（cwd 不存在）」那条分支",
+       "未跑成" in why, f"why={why[:120]}")
+    ck("反例配对：真实的 gate_style.py **存在**（⇒ 本条不是被『缺依赖』那条拦下的）",
+       _proj_mod().plugin_file("gate_style.py").exists())
 finally:
     assemble_e1.HERE = orig_here
 

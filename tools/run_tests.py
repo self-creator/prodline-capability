@@ -235,6 +235,43 @@ def judge_shape_gaps(base: Path | None = None
     return undisclosed, empty, orphans
 
 
+# ---------------------------------------------------------------------------
+# ⭐⭐ 元断言普查（第十四轮复检 · 智谱GLM-1 / 建议2）：**可重复判据**，非一次性动作
+# ---------------------------------------------------------------------------
+# 由来：用例若用**替身/桩**替换真实依赖，就必须有一条断言去证"上一条用例**真的走过了
+#   替身**"。缺了它，替身一旦失效（改名、被绕过、条件不成立），用例会静默测到**别的通道**
+#   而照样判过 —— 与 3.2 记下的同型缺陷（判据测的不是它声称的那条）完全同型。
+#   上一轮只对**一条**补了元断言，其余用例是否同型**未逐一复核** ⇒ 本轮改为普查。
+#
+# ⚠⚠ **旁观者效应（如实登记，不靠"看起来没命中"自证）**：本函数所在的
+#   `tools/run_tests.py` **自身必然**含有 `_STUB_MARK` 的字面样本（就是下面这条正则）
+#   以及 `元断言` 字样 ⇒ 它会被本判据判为**合规**，而不是被漏掉。这不是豁免：
+#   该文件确实也有元断言用例（⑲ 族）。把它写在这里，是为了让"实现者出现在自己的样本里"
+#   这件事是**公开的**，而不是一个没人知道的盲点。
+_STUB_MARK = re.compile(
+    r"globals\(\)\s*\[|monkeypatch|\.subprocess\s*=|SimpleNamespace|_stub\b")
+_META_MARK = re.compile(r"元断言")
+
+
+def meta_assertion_gaps(base: Path | None = None) -> list[str]:
+    """返回「用了替身、却一条元断言都没有」的判据文件（相对路径，已排序）。
+
+    受检面 = `discover()` 发现到的**判据**（与套件同源，避免"扫了一套、跑的是另一套"）。
+    """
+    root = base or ROOT
+    gaps: list[str] = []
+    for j in discover(root)[0]:
+        p = root / j.rel
+        try:
+            text = p.read_text(encoding="utf-8")
+        except OSError:
+            gaps.append(j.rel)          # 读不到 ⇒ 判不了 ⇒ 按缺口计（fail-closed）
+            continue
+        if _STUB_MARK.search(text) and not _META_MARK.search(text):
+            gaps.append(j.rel)
+    return sorted(gaps)
+
+
 def _load_proj() -> tuple[object | None, str]:
     """路径真相源 `proj.py` → (模块 或 None, 失败说明)。
 
@@ -508,6 +545,43 @@ def cmd_selftest() -> int:
     ck("⑱ 反例配对：报告**不得**把这一类说成通过（标记只表示「不是判据结论」）",
        "通过" not in _rep, _rep[:90])
 
+    # ---- ⑲ ⭐ 元断言普查：把它做成**可重复判据**，而不是一次性动作 ----
+    #   由来（第十四轮复检 · 智谱GLM-1 / 建议2）：上一轮只对**一条**补了元断言，
+    #   其余用例是否同型**未逐一复核**。这里改为"凡用替身者必带元断言"的常驻判据。
+    with tempfile.TemporaryDirectory() as td5:
+        r5 = Path(td5)
+        (r5 / "tools").mkdir()
+        (r5 / "plugins").mkdir()
+        _j5 = r5 / "tools" / "_test_stub_sample.py"
+        _j5.write_text("# regression: selftest\n"
+                       "import types\n"
+                       "mod.subprocess = types.SimpleNamespace(run=lambda *a, **k: None)\n",
+                       encoding="utf-8")
+        ck("⑲ 反向自检：有替身、无元断言 ⇒ **报出来**"
+           "（替身一失效，用例会静默测到别的通道而照样判过）",
+           "tools/_test_stub_sample.py" in meta_assertion_gaps(base=r5),
+           str(meta_assertion_gaps(base=r5)))
+        _j5.write_text("# regression: selftest\n"
+                       "import types\n"
+                       "mod.subprocess = types.SimpleNamespace(run=lambda *a, **k: None)\n"
+                       "ck('元断言：上一条确实走过替身', True)\n",
+                       encoding="utf-8")
+        ck("⑲ 反例配对：同一文件补上元断言 ⇒ **不再**报（证明上一条不是恒真）",
+           "tools/_test_stub_sample.py" not in meta_assertion_gaps(base=r5),
+           str(meta_assertion_gaps(base=r5)))
+
+    # ⭐ 元断言（旁观者效应如实化）：本普查的实现者**确实**命中替身标记 ⇒ 它在受检面内，
+    #   「无缺口」不是靠"跳过实现者自己"得来的。若标记正则哪天失效，这里会**先响**。
+    ck("⑲ 元断言：本普查文件**确实命中替身标记**（证明受检面真的覆盖到实现者，"
+       "「无缺口」不是靠跳过它得来的）",
+       bool(_STUB_MARK.search((HERE / "run_tests.py").read_text(encoding="utf-8"))),
+       "对照：本文件正文里就写着 _STUB_MARK 的正则样本")
+    _rjudges = [j.rel for j in discover()[0]]
+    ck("⑲ 真实仓库：元断言普查覆盖到判据面（受检 > 0，否则「无缺口」是空话）",
+       len(_rjudges) > 0, f"受检 {len(_rjudges)} 个判据")
+    ck("⑲ 真实仓库：**用了替身的判据全部带元断言**",
+       not meta_assertion_gaps(), str(meta_assertion_gaps()))
+
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0
 
@@ -546,7 +620,8 @@ def main(argv: list[str] | None = None) -> int:
               f"；未表态 {len(undeclared)} 个"
               f"；判据形状但未进套件 {len(gaps) + len(gap_empty)} 个"
               f"（清单 `{MANIFEST_REL}` 漏登记 {len(gaps)} / 空理由 {len(gap_empty)}"
-              f" / 孤儿条目 {len(orphans)}）")
+              f" / 孤儿条目 {len(orphans)}）"
+              f"；有替身但无元断言 {len(meta_assertion_gaps())} 个")
         return 0
 
     print("=" * 78)
@@ -582,6 +657,18 @@ def main(argv: list[str] | None = None) -> int:
         for r in orphans:
             print(f"    {r}   ← 清单条目指向**不存在的文件**（清单漂了，删掉它）")
         print("  ⇒ 拒判：无法区分「它确实不是判据」与「我忘了登记」")
+        return 3
+
+    # ---- 发现面的自检一之三：**替身必有元断言**（普查，非常驻则不成判据）----
+    # ⚠ 由来（第十四轮复检 · 智谱GLM-1 / 建议2）：有替身的用例若不断言"上一条真的走过
+    #   替身"，替身一失效就会**静默测到别的通道而照样判过** —— 与 3.2 同型。
+    #   上一轮只对一条补了元断言 ⇒ 本轮改为**普查**（受检面 = 套件本身，与发现同源）。
+    mgaps = meta_assertion_gaps()
+    if mgaps:
+        print("✗ 有判据用了**替身/桩**，却一条**元断言**都没有：")
+        for r in mgaps:
+            print(f"    {r}   ← 补一条断言去证「上一条用例真的走过了替身」")
+        print("  ⇒ 拒判：替身一失效，用例会静默测到别的通道而照样判过（与 3.2 同型）")
         return 3
 
     # ---- 发现面的自检二：套件为空 / 必需判据缺席 ----

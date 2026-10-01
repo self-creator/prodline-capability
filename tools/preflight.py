@@ -1084,7 +1084,11 @@ def _probe_untracked_enum(lister=None) -> bool:
 #   以 0 退出且**没写**回执，而调用方又复用了上一次的回执文件，三条校验会全部命中。
 #   ⇒ 回执路径每次新建（调用方保证）+ 回执必须带回本次的 run_id + 校验时间戳新鲜度。
 # · `at`：生成时刻，调用方据此判"这份回执是不是本次的"。
-RECEIPT_KEYS = {"run_id", "tree_sha", "files_scanned", "verdict", "mode", "at"}
+# · `check_order` / `short_circuit`：第十四轮复检（· DeepSeek-5 中 / 建议3）新增 ——
+#   把九项的**执行顺序**与**不短路**从"读代码才知道"变成回执里**可核对**的字段。
+#   推送侧会拒绝 `short_circuit != False` 的回执（见 push.py 的 `_verify_receipt`）。
+RECEIPT_KEYS = {"run_id", "tree_sha", "files_scanned", "verdict", "mode", "at",
+                "check_order", "short_circuit"}
 
 # 已知未闭合项登记表（仓库内、随每次出站打印与判定）。见 `open_issues()` 的由来。
 KNOWN_ISSUES = HERE / "known_open_issues.json"
@@ -1101,6 +1105,11 @@ def write_receipt(path: str, *, run_id: str, n_scanned: int, verdict: str,
       第九轮再补一层：回执还要带回调用方给的 `run_id`，把"这一份"绑到"这一次运行"。
       第十轮再补一层：`mode` —— **只有 `authority` 才被推送侧接受**。
       这条把"权威性靠调用方自觉"变成了"**推送侧拒绝非权威回执**"（DeepSeek-1 高）。
+      第十四轮再补一层（· DeepSeek-5 中 / 建议3）：把九项的**执行顺序**与
+      **不短路语义**写进回执 —— 此前这两点只存在于读代码的人的脑子里，材料里没写。
+      若某项先判红就早退，**最后**那道「受检数空洞守卫」在前项一红时**永不可达**，
+      于是"扫到 0 个"这种最危险的状态会被一个更早的红掩盖 —— 回执里写明"九项全跑"
+      让"某道缺席"成为**可核对**的事，而不是靠信任。
     """
     payload = {
         "run_id": run_id,
@@ -1108,6 +1117,15 @@ def write_receipt(path: str, *, run_id: str, n_scanned: int, verdict: str,
         "files_scanned": int(n_scanned),
         "verdict": verdict,
         "mode": mode,
+        # ⭐ 九项的**执行顺序**（如实列出；改动此处必须同步改自检 ⑲）
+        "check_order": [
+            "P0 权威口径", "P0b 已知未闭合项", "P1 语法", "P2 交叉引用断链",
+            "P3 内容解耦", "P4 内容泄漏（含受检数空洞守卫 / 孤儿例外）",
+            "P5 远端可见性",
+        ],
+        # ⭐ **不短路**：任一项判红**不**中断后续项，全部跑完才由 decide_verdict 归口。
+        #   自检 ⑲ 用真子进程造"P1 必红"的仓库，断言 P2/P4/P5 仍各自出结论。
+        "short_circuit": False,
         "at": datetime.datetime.now().isoformat(timespec="seconds"),
     }
     Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2),
@@ -1714,6 +1732,42 @@ def cmd_selftest() -> int:
     #   这条用例就没在测它自己那条（3.2 同型）。缺了这一步，替身失效会静默。
     ck("元断言：上一条用例**确实走过了 P5 替身**（否则它测的是别的通道）",
        len(_cv_calls) == 1, f"替身被调用 {len(_cv_calls)} 次")
+
+    # ---- 19) ⭐⭐ 九项的**执行顺序与不短路语义**：前面判红**不得**跳过后面 ----
+    #   由来（第十四轮复检 · DeepSeek-5 中 / 建议3）：材料里没写清九项的顺序与短路语义。
+    #   若某项先判红就早退，那么**最后**那道"受检数空洞守卫"在前面的项一红时**永不可达**
+    #   —— 于是"扫到 0 个"这种最危险的状态会被一个更早的红掩盖过去。故在这里用**真子进程**
+    #   造一个"P1 必红"的仓库，断言**后续各道仍然各自出结论**（既不早退，也不互相吞掉）。
+    with _scratch() as _td9:
+        _gr9 = Path(_td9) / "repo"
+        _gr9.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(HERE, _gr9 / "tools",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        (_gr9 / "proj.py").write_text("x = 1\n", encoding="utf-8")
+        (_gr9 / "cordis.toml").write_text("", encoding="utf-8")
+        (_gr9 / "tools" / "_broken_on_purpose.py").write_text("def (:\n", encoding="utf-8")
+        subprocess.run(("git", "init", "-q"), cwd=str(_gr9),
+                       capture_output=True, text=True)
+        _pr9 = subprocess.run(
+            [sys.executable, str(_gr9 / "tools" / "preflight.py"), "--quiet"],
+            cwd=tempfile.gettempdir(), capture_output=True, text=True,
+            encoding="utf-8", errors="replace")
+        _o9 = (_pr9.stdout or "") + (_pr9.stderr or "")
+        ck("⑲ 端到端：P1 判红（注入的语法错误）⇒ rc≠0",
+           _pr9.returncode != 0 and "P1 语法" in _o9,
+           f"rc={_pr9.returncode}")
+        # 元断言：红**确实**来自注入的那个文件，而不是别的项顺带红了
+        ck("⑲ 元断言：P1 那条红**点名了注入的文件**（⇒ 红不是别处来的）",
+           "_broken_on_purpose.py" in _o9,
+           next((l.strip()[:120] for l in _o9.splitlines() if "P1 语法" in l), "(缺)"))
+        ck("⑲ **不短路**：P1 已判红，**P2（交叉引用断链）仍然执行并给出结论**",
+           "P2 交叉引用断链" in _o9)
+        ck("⑲ **不短路**：P1 已判红，**P4（内容泄漏扫描）仍然执行并给出结论**"
+           "（这条正是「受检数空洞守卫」所在的层）",
+           "P4 内容泄漏" in _o9 or "P4 声明例外" in _o9)
+        ck("⑲ **不短路**：P1 已判红，**最末一道 P5（远端可见性）仍然执行**"
+           "（否则末道守卫在前项一红时永不可达）",
+           "P5 远端可见性" in _o9)
 
     print(f"\n通过 {ok} ／ 失败 {bad}")
     return 1 if bad else 0
