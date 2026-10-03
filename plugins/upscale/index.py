@@ -35,6 +35,8 @@ COMMANDS = [
      "超分闪烁检测：与超分前的片对照，看抖动增幅（阈值未标定，默认只报告）"),
     ("upscale", "upscale.py", [], False,
      "生成式超分（provider 未配置即 fail-closed，不静默退回 lanczos）"),
+    ("postprocess", "postprocess.py", [], False,
+     "标准后处理工作流：超分→sr-check验收→擦字→规整（一条命令串全链）"),
 ]
 
 

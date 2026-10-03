@@ -1,7 +1,7 @@
 {
   "name": "upscale",
   "version": "0.1.0",
-  "title": "画质链路（空放大检测 · 闪烁检测 · 生成式超分）",
+  "title": "画质链路（空放大检测 · 闪烁检测 · 生成式超分 · 标准后处理工作流）",
   "description": "把「画面糊」从主观感受变成可判的数字：交付片回缩比对 PSNR 判空放大、超分闪烁检测、生成式超分 provider（未配置即 fail-closed，不静默退回插值）。全部为新增命令与新增目录，对既有项目零影响。",
   "stage": 42,
   "entry": "index.py",
@@ -27,6 +27,11 @@
       "name": "upscale",
       "summary": "生成式超分（provider 未配置即 fail-closed，例：run upscale -- --in a.mp4 --out b.mp4）",
       "script": "upscale.py"
+    },
+    {
+      "name": "postprocess",
+      "summary": "标准后处理工作流：超分→sr-check验收→擦字→规整（一条命令串全链，段清单参数化）",
+      "script": "postprocess.py"
     }
   ],
   "status": "active",

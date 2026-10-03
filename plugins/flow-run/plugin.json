@@ -1,0 +1,28 @@
+{
+  "name": "flow-run",
+  "version": "0.1.0",
+  "title": "全流程通用编排器（创意内容包 → 能力命令 → 交付）",
+  "description": "把既有能力命令（refs/queue/postprocess/qc/assemble/voice/deliver）按项目侧工作流清单串成端到端链路：创意内容包存在性检查 fail-closed（缺剧本/分镜/角色表就不启动后续环节）、阶段台账与断点续跑、参数模板化。能力仓库零内容——『跑哪一份』全部在项目侧 workflow.json。",
+  "stage": 65,
+  "entry": "index.py",
+  "inject": [
+    "paths",
+    "logging",
+    "cli"
+  ],
+  "provides": [],
+  "requires": [],
+  "commands": [
+    {
+      "name": "flow-run",
+      "summary": "全流程编排：按项目侧 workflow.json 顺序驱动能力命令（--from/--only 断点续跑，--dry-run 演练）",
+      "script": "flow_run.py"
+    }
+  ],
+  "status": "active",
+  "tags": [
+    "workflow",
+    "orchestration",
+    "pipeline"
+  ]
+}
