@@ -54,15 +54,17 @@ def _proj_mod():
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
+import traceback
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-PSNR_EMPTY = 35.0        # 绝对兜底阈值（与 baseline 取 min，见模块 docstring）
+PSNR_EMPTY = 35.0        # 绝对兜底阈值（与 baseline 取 max，见模块 docstring）
 DELTA_DB = 3.0           # 真超分相对「纯插值对照」至少要低这么多 dB
 SHARP_GAIN_MIN = 1.05    # 回缩后清晰度相对原始至少提升 5% 才算"补出东西"
 SHARP_FLOOR = 1e-6       # 原片清晰度近零时比值失稳 ⇒ 该判据旁路并明示
@@ -70,6 +72,10 @@ FRAME_WARN_RATIO = 0.8   # 实际比对帧数 < 预期的 80% ⇒ 警告
 DURATION_WARN_SEC = 0.1  # 两片时长差 > 此值 ⇒ 警告（尾部可能错配）
 DURATION_FAIL_SEC = 0.5  # 两片时长差 > 此值 ⇒ UNVERIFIED（大概率丢帧/音画错位，第 i 帧已不是同一帧）
 FRAME_FAIL_RATIO = 0.5   # < 50% ⇒ **UNVERIFIED（退出码 4）**：没比对够，不能算通过
+BASELINE_EPS_DB = 0.5    # 复核 r6（DeepSeek）：相对臂对阈值的贡献低于此值 ⇒ 判据失去语义 ⇒ UNVERIFIED
+# 复核 r7（DeepSeek）：入口 catch-all 报告所处阶段，让"基线挂了 / 主比对崩了 / 判定段出错"
+# 在同一条退出码 4 里也能被运维区分（不用翻栈帧）
+_PHASE = "初始化"
 
 # 红果交付硬规范（**缺省值**，可用 --spec-* 覆盖；交付规格与出片尺寸是两件事）
 SPEC_W, SPEC_H = 1080, 1920
@@ -118,6 +124,42 @@ def probe(path: Path, ffprobe: Path) -> dict:
     }
 
 
+def _reap(p):
+    """收割 ffmpeg 子进程：close → terminate → wait(5) → kill → wait(5)。
+    r9（GLM）：主比对与基线两处清理逻辑近乎重复 ⇒ 抽公共函数，语义只此一份。
+    失败 = 留痕后继续（帧已采齐、判定不受影响），**不上抛**——异常不会到入口
+    catch-all（r8b 三家一致的更正：此前分流表声称"上抛→退出4"是失实的）。
+    """
+    try:
+        p.stdout.close()
+        p.terminate()
+        # 复核 r5（DeepSeek）：terminate 后不 wait 会留僵尸进程（Windows 上句柄
+        # 要等 GC 才回收）⇒ 显式收割；超时兜底 kill，绝不在这里卡死主流程
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            p.kill()
+            p.wait(timeout=5)   # 复核 r6（GLM）：kill 后补收割
+    except Exception as exc:
+        print(f"[WARN] 子进程清理异常（{type(exc).__name__}: {exc}）"
+              f"（进程可能未完全收割，不影响已采帧与判定）", file=sys.stderr)
+
+
+def _dump_json(args, obj):
+    """--json 落盘（r9：UNVERIFIED 路径也要落，让"退出码 4 同码不同因"可机读）。
+    临时文件带 pid（r9 GLM：并发运行不互踩）+ 原子替换（r8b GLM；临时文件与目标
+    同目录同卷，replace 保持原子语义）。
+    写失败会抛 ⇒ 入口 catch-all ⇒ 退出 4：对只采 JSON 的上游等于"没判定"，
+    对读 stdout 的上游判定结果仍在——两者都不放行，无安全回归。
+    """
+    if not getattr(args, "json", None):
+        return
+    _jtmp = Path(f"{args.json}.{os.getpid()}.tmp")
+    _jtmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    _jtmp.replace(args.json)
+    print(f"  JSON: {args.json}")
+
+
 def open_frames(path: Path, ffmpeg: Path, w: int, h: int, fps: float,
                 pre_vf: list[str] | None = None):
     """以 rawvideo bgr24 逐帧吐出（缩放/重采样交给 ffmpeg，比 Python 循环快）。
@@ -156,16 +198,20 @@ def sharpness(bgr) -> float:
 
 
 def main() -> int:
+    global _PHASE  # 阶段标记要写回模块级，入口 catch-all 才读得到
     ap = argparse.ArgumentParser(description="空放大检测：放大到底有没有补出细节")
     ap.add_argument("--raw", required=True, help="原始片（未放大的那一版）")
     ap.add_argument("--delivered", required=True, help="交付片（放大/超分后的那一版）")
     ap.add_argument("--max-psnr", type=float, default=PSNR_EMPTY,
-                    help=f"绝对兜底阈值：与「基线-{DELTA_DB}dB」取 min（默认 {PSNR_EMPTY}）")
+                    help=f"绝对兜底阈值：与「基线-{DELTA_DB}dB」取 max（默认 {PSNR_EMPTY}）")
     ap.add_argument("--delta-db", type=float, default=DELTA_DB,
                     help=f"真超分相对插值基线至少要低多少 dB（默认 {DELTA_DB}）")
     ap.add_argument("--baseline", choices=["auto", "none"], default="auto",
                     help="插值对照基线：auto=脚本自己造一条纯插值对照（默认，推荐）；"
                          "none=只用绝对阈值（**不推荐**：原片糊时会误判）")
+    ap.add_argument("--allow-weak-judgement", action="store_true",
+                    help="与 --baseline none 搭配：显式接受弱判据（r9 混元：none 会把"
+                         "空放大误放行，缺省此参数时 fail-closed ⇒ UNVERIFIED）")
     ap.add_argument("--max-frames", type=int, default=300, help="最多比对帧数（默认 300）")
     ap.add_argument("--spec-w", type=int, default=SPEC_W, help="交付宽（缺省红果 1080）")
     ap.add_argument("--spec-h", type=int, default=SPEC_H, help="交付高（缺省红果 1920）")
@@ -173,6 +219,7 @@ def main() -> int:
     ap.add_argument("--spec-kbps-min", type=float, default=SPEC_KBPS_MIN)
     ap.add_argument("--json", default=None, help="机器可读结果落盘路径")
     args = ap.parse_args()
+    _PHASE = "参数与规格校验"
     # 交付规格参数也要校验：非法值会一路穿透到 ffmpeg，异常或资源耗尽时才炸就晚了
     for label, v in (("--spec-w", args.spec_w), ("--spec-h", args.spec_h)):
         if v <= 0:
@@ -189,6 +236,26 @@ def main() -> int:
         print(f"[ERR] --max-psnr / --delta-db 必须为正（当前 "
               f"{args.max_psnr} / {args.delta_db}）", file=sys.stderr)
         return 2
+    # 复核 r4（DeepSeek）：只有下界没有上界，极大值照样穿透（100 万帧 = 内存/时间耗尽；
+    # PSNR 上限 60 dB：8-bit 视频物理上到不了，delta 上限 30 dB 同理——上界是护栏不是业务约束）
+    if args.max_frames > 100_000:
+        print(f"[ERR] --max-frames 上界 100000（当前 {args.max_frames}）", file=sys.stderr)
+        return 2
+    if args.max_psnr > 60.0 or args.delta_db > 30.0:
+        print(f"[ERR] --max-psnr 上界 60 dB / --delta-db 上界 30 dB（当前 "
+              f"{args.max_psnr} / {args.delta_db}）", file=sys.stderr)
+        return 2
+
+    # r9（混元 中危）：--baseline none 把基线门与 ε 门双双旁路，判据弱化为纯绝对阈值，
+    # 原片糊时空放大会被**误放行**。默认 fail-closed：none 且未显式授权 ⇒ UNVERIFIED
+    if args.baseline == "none" and not args.allow_weak_judgement:
+        print("[ERR][UNVERIFIED:baseline] --baseline none 会把判据弱化为纯绝对阈值"
+              "（无对照，原片糊时空放大会被误放行）⇒ UNVERIFIED；"
+              "确要弱判据请显式加 --allow-weak-judgement", file=sys.stderr)
+        _dump_json(args, {"verdict": "UNVERIFIED",
+                          "unverified_reason": "--baseline none 未显式授权弱判据",
+                          "phase": _PHASE})
+        return 4
 
     raw_p, del_p = Path(args.raw), Path(args.delivered)
     for p in (raw_p, del_p):
@@ -227,6 +294,7 @@ def main() -> int:
                   f"尾部可能错配，比对帧数以较短者为准", file=sys.stderr)
     pr, _, _ = open_frames(raw_p, ffmpeg, ri["w"], ri["h"], fps)
     pd, _, _ = open_frames(del_p, ffmpeg, ri["w"], ri["h"], fps)
+    _PHASE = "主比对（raw vs 交付）"
 
     psnrs, sharp_raw, sharp_back = [], [], []
     n = 0
@@ -242,22 +310,37 @@ def main() -> int:
             n += 1
     finally:
         for p in (pr, pd):
-            try:
-                p.stdout.close()
-                p.terminate()
-            except Exception:
-                pass
+            _reap(p)
 
     if n < 3:
-        print(f"[ERR] 只比对到 {n} 帧（<3）：素材损坏 / 帧率异常 / 两片无法对齐", file=sys.stderr)
-        return 2
+        # r8b（混元）：与下方 50% 门统一语义——"没比对够"是没判定（4），不是参数错误（2）；
+        # 基线帧数 <3 走的也是 4，两条同一失败类别不应分叉
+        print(f"[ERR][UNVERIFIED:frames] 只比对到 {n} 帧（<3）：素材损坏 / 帧率异常 / 两片无法对齐",
+              file=sys.stderr)
+        _dump_json(args, {"verdict": "UNVERIFIED",
+                          "unverified_reason": f"比对帧数 {n} < 3", "phase": _PHASE})
+        return 4
     durs = [d for d in (ri["duration"], di["duration"]) if d > 0]
-    expect = int(min(durs) * fps) if durs else 0
+    # r9（GLM）：durs 为空 ⇒ expect=0 ⇒ 50%/80% 门静默旁路，只剩 n<3 把关——
+    # 与"证据不足 ⇒ UNVERIFIED"的取向相悖 ⇒ 明示不判定
+    if not durs:
+        print("[ERR][UNVERIFIED:frames] 两片时长均不可得（ffprobe 失败）⇒ "
+              "帧数门无法校验，不判定", file=sys.stderr)
+        _dump_json(args, {"verdict": "UNVERIFIED",
+                          "unverified_reason": "两片时长均不可得，帧数门无法校验",
+                          "phase": _PHASE})
+        return 4
+    # 复核 r6（DeepSeek）：浮点帧率（29.97）下 int() 截断会与真实帧数差一帧，
+    # 50% 门在临界帧数上抖动 ⇒ round 更贴近 ffmpeg fps 滤镜的实际产出帧数
+    expect = round(min(durs) * fps) if durs else 0
     # 与 flicker 的 UNVERIFIED 保持一致：比对帧数严重不足 ⇒ **没判定**，不是通过
     if expect and n < expect * FRAME_FAIL_RATIO:
-        print(f"[ERR] 实际只比对 {n} 帧，不足预期 {expect} 帧的 "
+        print(f"[ERR][UNVERIFIED:frames] 实际只比对 {n} 帧，不足预期 {expect} 帧的 "
               f"{FRAME_FAIL_RATIO:.0%} ⇒ UNVERIFIED（有一路提前结束，结论不可信）",
               file=sys.stderr)
+        _dump_json(args, {"verdict": "UNVERIFIED",
+                          "unverified_reason": f"比对帧数 {n} < 预期 {expect} 的 "
+                                               f"{FRAME_FAIL_RATIO:.0%}", "phase": _PHASE})
         return 4
     if expect and n < expect * FRAME_WARN_RATIO:
         print(f"[WARN] 实际比对 {n} 帧，少于预期 {expect} 帧的 "
@@ -268,15 +351,19 @@ def main() -> int:
     gain = (sb / sr) if sr > SHARP_FLOOR else 0.0
 
     # ---- 插值对照基线 ----
+    _PHASE = "插值对照基线"
     # 三家复核一致指出：绝对阈值在原片糊 / 优质超分两种情况下都会误判。
     # 这里**自己造一条纯插值对照**（原片 lanczos 放大到交付尺寸 → 再缩回），
     # 它的 PSNR 就是"什么都不补"应有的样子；真超分必须明显低于它。
     baseline = None
     if args.baseline == "auto" and di["w"] and di["h"]:
+        ps2: list = []   # r8b（GLM）：第二个 open_frames 抛异常时，第一个进程也要有人收
         try:
             pr2, _, _ = open_frames(raw_p, ffmpeg, ri["w"], ri["h"], fps)
+            ps2.append(pr2)
             pb, _, _ = open_frames(raw_p, ffmpeg, ri["w"], ri["h"], fps,
                                    pre_vf=[f"scale={di['w']}:{di['h']}:flags=lanczos"])
+            ps2.append(pb)
             bs: list[float] = []
             try:
                 for _ in range(n):
@@ -286,34 +373,54 @@ def main() -> int:
                         break
                     bs.append(float(cv2.PSNR(a, b)))
             finally:
-                for p in (pr2, pb):
-                    try:
-                        p.stdout.close()
-                        p.terminate()
-                    except Exception:
-                        pass
+                for p in ps2:
+                    _reap(p)
             if len(bs) >= 3:
                 baseline = float(np.mean(bs))
         except (OSError, ValueError, RuntimeError, cv2.error) as exc:
             # 复核 r3：except **收窄**到「解码/管道/数值」类，其余异常让它炸（fail-fast），
             # 不把权限错误、逻辑错误伪装成"基线算不出来"静默吞掉。
+            # r8b（GLM）：兜底收割——open_frames 中途失败时，已开出的进程不能裸弃；
+            # r9（GLM）：兜底也补 wait，与正常路径收割语义一致
+            for p in ps2:
+                try:
+                    p.kill()
+                    p.wait(timeout=5)
+                except Exception:
+                    pass
             print(f"[ERR] 插值对照基线算不出来（{type(exc).__name__}: {exc}）", file=sys.stderr)
         # 复核 r3（混元 + DeepSeek 一致命中）：基线不可用时**退回绝对阈值 = 把阈值放宽**
         #   （43 dB → 35 dB），是**放行倾向**，与 fail-closed 冲突 ⇒ 一律 UNVERIFIED。
-        #   同时这里也统一了「基线帧数 <3」与「比对帧数 <3」两个分支（r3 指出二者动作矛盾）。
         if baseline is None and args.baseline == "auto":
-            print("[ERR] 插值对照基线不可用 ⇒ UNVERIFIED："
+            print("[ERR][UNVERIFIED:baseline] 插值对照基线不可用 ⇒ UNVERIFIED："
                   "没有对照就没有判据，此时出 PASS/FAIL 都是猜", file=sys.stderr)
+            _dump_json(args, {"verdict": "UNVERIFIED",
+                              "unverified_reason": "插值对照基线不可用", "phase": _PHASE})
             return 4
 
-    threshold = max(args.max_psnr, baseline - args.delta_db) if baseline else args.max_psnr
+    # r8b（GLM）：--baseline none 时上面两道门都被旁路，判据悄悄退化成纯绝对阈值——
+    # r9 起缺省直接 UNVERIFIED（见参数校验区），走到这里说明已显式 --allow-weak-judgement
+    if args.baseline == "none":
+        print(f"[WARN] --baseline none + --allow-weak-judgement：判据弱化为纯绝对阈值 "
+              f"{args.max_psnr} dB（原片糊时会误判）", file=sys.stderr)
+    # r8b（DeepSeek）：baseline 为 0.0 时 `if baseline` 为假——物理上不可能，但边界要写对
+    threshold = (max(args.max_psnr, baseline - args.delta_db)
+                 if baseline is not None else args.max_psnr)
     # 复核 r3（DeepSeek 情形③）：原片极糊时 baseline 本身就低，max() 会退化为绝对阈值 35，
     #   此时「>=35」已不代表"像原片"，绝对下限与基线语义脱钩 ⇒ 判据失效，UNVERIFIED。
-    if baseline is not None and baseline < args.max_psnr + args.delta_db:
-        print(f"[ERR] 纯插值对照基线仅 {baseline:.2f} dB < "
-              f"{args.max_psnr + args.delta_db:.2f} dB（原片本身极糊或放大倍数过小）⇒ "
-              f"UNVERIFIED：阈值退化为绝对下限，判据已失去语义", file=sys.stderr)
+    #   复核 r6（DeepSeek 窄带意见，并入本出口）：相对臂对阈值的贡献 =
+    #   baseline - delta_db - max_psnr；贡献 < EPS_DB（0.5dB）时 max() 实际取的就是绝对下限，
+    #   "两条都满足"退化成"只看绝对值" ⇒ 与"基线过低"同一失败语义，一并 UNVERIFIED。
+    #   本条件**包含** r5 的等号情形（baseline == 下限+δ ⇒ 贡献 = 0 < 0.5）。
+    if baseline is not None and (baseline - args.delta_db - args.max_psnr) < BASELINE_EPS_DB:
+        print(f"[ERR][UNVERIFIED:epsilon] 纯插值对照基线对阈值的贡献不足 {BASELINE_EPS_DB} dB "
+              f"（基线 {baseline:.2f}，阈值将退化为绝对下限 {args.max_psnr}）⇒ "
+              f"UNVERIFIED：判据已失去语义，此时出 PASS/FAIL 都是猜", file=sys.stderr)
+        _dump_json(args, {"verdict": "UNVERIFIED",
+                          "unverified_reason": "基线对阈值贡献不足 ε，判据失去语义",
+                          "phase": _PHASE})
         return 4
+    _PHASE = "判定输出"
     print("\n— 回缩比对（交付片缩回原始分辨率后与原始逐帧比）—")
     print(f"  比对帧数: {n}   对齐帧率: {fps:g}fps")
     print(f"  交付片回缩 PSNR: {psnr:.2f} dB")
@@ -365,12 +472,23 @@ def main() -> int:
            "empty_threshold_db": round(threshold, 2),
            "sharp_raw": round(sr, 2), "sharp_back": round(sb, 2),
            "sharp_gain": round(gain, 3), "spec_problems": spec, "reasons": reasons,
-           "verdict": "PASS" if ok else "FAIL"}
-    if args.json:
-        Path(args.json).write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"  JSON: {args.json}")
+           "verdict": "PASS" if ok else "FAIL",
+           # r9（DeepSeek）：同码不同因要可机读——阶段与 UNVERIFIED 原因随 JSON 走
+           "phase": _PHASE, "unverified_reason": None}
+    _dump_json(args, out)
     return 0 if ok else 3
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # 复核 r6（DeepSeek + GLM 一致）：白名单外的意外异常（OOM/逻辑错误/浮点异常…）
+    # 直接裸抛会绕过退出码契约（非 0/2/3/4 的解释器退出码）。改为：
+    # traceback 照打（不静默）+ 退出码 4（UNVERIFIED——"没判定成"的诚实语义），
+    # 上游"非零或无结果一律不得当通过"的 fail-closed 语义因此完整覆盖所有异常路径。
+    try:
+        sys.exit(main())
+    except Exception:
+        traceback.print_exc()
+        print(f"[ERR] 未预期异常 ⇒ UNVERIFIED（退出码 4）：没有产出判定结果，不得当通过"
+              f"（阶段={_PHASE}）",   # 复核 r7（DeepSeek）：报出阶段，基线/主比对可区分
+              file=sys.stderr)
+        sys.exit(4)
