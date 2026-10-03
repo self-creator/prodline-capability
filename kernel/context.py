@@ -410,6 +410,26 @@ class Context:
         print(f"[kernel] 注入 {name} 执行失败 → 已记入 loader.errors："
               f"{type(exc).__name__}: {exc}", file=sys.stderr)
 
+    def _record_listener_error(self, name: str, fn: Callable[..., Any],
+                               exc: BaseException) -> None:
+        """事件订阅者异常留痕（与注入失败同一通道，便于统一检索）。
+
+        ⚠ 与"吞掉异常"的区别：这里**一定会**留痕（loader.errors + stderr），
+          所以"某个订阅者从来没生效过"是可查的，而不是静默消失。
+        """
+        root = self.root
+        errors = list(root._local.get("loader.errors", []))
+        errors.append({
+            "plugin": getattr(fn, "__qualname__", getattr(fn, "__name__", repr(fn))),
+            "kind": "listener",
+            "event": name,
+            "error": f"{type(exc).__name__}: {exc}",
+            "traceback": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
+        })
+        root._local["loader.errors"] = errors
+        print(f"[kernel] 事件 {name} 的订阅者抛异常 → 已记入 loader.errors，"
+              f"**继续分发其余订阅者**：{type(exc).__name__}: {exc}", file=sys.stderr)
+
     def _walk(self) -> list["Context"]:
         out = [self]
         for child in list(self.children):
@@ -478,11 +498,21 @@ class Context:
         return out
 
     def emit(self, name: str, *args: Any, **kwargs: Any) -> None:
-        """触发事件，**丢弃返回值**。近处（本作用域）优先于远处（祖先）。"""
+        """触发事件，**丢弃返回值**。近处（本作用域）优先于远处（祖先）。
+
+        ⚠ 订阅者异常**不得短路兄弟订阅者**（2026-10-03 修）：
+          旧实现在循环里裸调 `fn(...)` —— 第一个抛异常的订阅者会把异常一路抛给
+          `emit` 的调用方，**排在它后面的订阅者全部收不到这次事件**。而通知类事件的
+          订阅者彼此独立（留痕 / 计数 / 告警……），一个挂了不该让别的静默失联 ——
+          那正是本项目最怕的"静默"。⇒ 逐个 try/except：异常留痕，分发继续。
+        """
         _assert_dispatch_thread("emit")
         for ctx in self._chain():
             for fn in ctx._bus.listeners(name):
-                fn(*args, **kwargs)
+                try:
+                    fn(*args, **kwargs)
+                except Exception as exc:  # noqa: BLE001 —— 留痕后继续，见上
+                    self._record_listener_error(name, fn, exc)
 
     def parallel(self, name: str, *args: Any, **kwargs: Any) -> list[Any]:
         """触发事件并**收集全部返回值**（用于"各插件各自投一票"这类场景）。"""

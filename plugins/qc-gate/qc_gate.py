@@ -65,6 +65,7 @@ def _proj_mod():
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -148,33 +149,72 @@ def ffprobe_json(path):
 
 
 # ---------------- L1 规格 ----------------
+def _rate(raw) -> float | None:
+    """把 ffprobe 的 `num/den` 有理数解析成**有限**浮点；解析不出/非有限返回 None。
+
+    ⚠ 为什么要 `math.isfinite`：`1e400/1` → inf、`nan/1` → nan，而 `inf < 25` 与
+      `nan < 25` **都是 False** ⇒ 只写"小于下限才报错"的判据会**静默放行**一张
+      帧率根本读不出来的片子（fail-open）。⇒ 只认有限数值。
+    """
+    try:
+        n, _, dn = str(raw or "").partition("/")
+        val = float(n) / float(dn or 1) if (n or dn) else 0.0
+    except (ValueError, ZeroDivisionError, TypeError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _kbps(fmt: dict, streams: list) -> float | None:
+    """码率（kbps）：先取容器级；**VBR / 部分封装常缺失** ⇒ 回退按各 stream 汇总。
+
+    仍拿不到返回 **None**（= 不可得），由调用方标 UNVERIFIED ——
+    「码率读不到」是**没检成**，不是"码率 0 所以不合格"，两者绝不能混。
+    """
+    raw = fmt.get("bit_rate")
+    if raw and str(raw).strip().isdigit():
+        return int(raw) / 1000.0
+    tot = 0
+    for s in streams:
+        sb = s.get("bit_rate")
+        if sb and str(sb).strip().isdigit():
+            tot += int(sb)
+    return tot / 1000.0 if tot else None
+
+
 def l1_spec(path):
     d = ffprobe_json(path)
-    v = next((s for s in d.get("streams", []) if s.get("codec_type") == "video"), None)
-    a = next((s for s in d.get("streams", []) if s.get("codec_type") == "audio"), None)
+    streams = d.get("streams") or []
+    v = next((s for s in streams if s.get("codec_type") == "video"), None)
+    a = next((s for s in streams if s.get("codec_type") == "audio"), None)
     fmt = d.get("format", {})
     if not v:
         return {"status": "FAIL", "reasons": ["没有视频流"]}
-    fr = v.get("r_frame_rate") or "0/1"
-    try:
-        num, den = fr.split("/")
-        fps = float(num) / float(den or 1)
-    except Exception:
-        fps = 0.0
-    kbps = float(fmt.get("bit_rate") or 0) / 1000.0
+    # ⚠ `r_frame_rate` 在 VFR / 部分封装里恒为 `0/1`（实测：读出来 fps=0 被误判 FAIL）
+    #   ⇒ 无效时**回退** `avg_frame_rate`；两个都无效才判"不可解析"。
+    fps = _rate(v.get("r_frame_rate"))
+    if fps is None or fps <= 0:
+        fps = _rate(v.get("avg_frame_rate"))
+    fps_ok = fps is not None and fps > 0
+    kbps = _kbps(fmt, streams)
     W, H = int(v.get("width") or 0), int(v.get("height") or 0)
-    reasons = []
+    reasons, unverified = [], []
     if (W, H) != (TH["width"], TH["height"]):
         reasons.append(f"分辨率 {W}×{H} ≠ {TH['width']}×{TH['height']}")
-    if fps < TH["fps_min"]:
+    if not fps_ok:
+        unverified.append(f"帧率不可解析（r_frame_rate={v.get('r_frame_rate')!r} / "
+                          f"avg_frame_rate={v.get('avg_frame_rate')!r}）⇒ 未验证，不得当合格")
+    elif fps < TH["fps_min"]:
         reasons.append(f"帧率 {fps:.2f} < {TH['fps_min']}")
-    if kbps < TH["kbps_min"]:
+    if kbps is None:
+        unverified.append("码率不可得（容器与各 stream 均无 bit_rate）⇒ 未验证，不得当合格")
+    elif kbps < TH["kbps_min"]:
         reasons.append(f"码率 {kbps:.0f}kbps < {TH['kbps_min']:.0f}kbps")
     if not a:
         reasons.append("无音轨")
-    return {"status": "FAIL" if reasons else "PASS", "reasons": reasons,
-            "width": W, "height": H, "fps": round(fps, 3),
-            "kbps": round(kbps, 1), "has_audio": bool(a),
+    return {"status": "FAIL" if reasons else ("UNVERIFIED" if unverified else "PASS"),
+            "reasons": reasons + unverified, "unverified": unverified,
+            "width": W, "height": H, "fps": round(fps, 3) if fps_ok else None,
+            "kbps": round(kbps, 1) if kbps is not None else None, "has_audio": bool(a),
             "nb_frames": int(v.get("nb_frames") or 0),
             "duration": float(fmt.get("duration") or 0)}
 
@@ -232,10 +272,17 @@ def l3_identity(path, expected, kind):
             r = gi.check_shot(str(path), expected, anchors, n=12,
                               pass_t=TH["id_pass_t"], impostor_t=TH["id_impostor_t"],
                               intra_t=TH["id_intra_t"])
-            r["status"] = {"PASS": "PASS", "FAIL": "FAIL",
-                           "WARN": "WARN", "UNVERIFIED": "UNVERIFIED"}.get(
-                               r.get("verdict"), "WARN")
-            r["reasons"] = r.get("reasons") or ([r.get("note")] if r.get("note") else [])
+            # ⚠ 未知 verdict 一律落 **UNVERIFIED**，不落 WARN。
+            #   WARN 会被读成"检过、有软问题"；而"门禁返回了个我不认识的值"其实是
+            #   **这一关根本没检成**（未检查 ≠ 警告）。落 WARN 会让盲区在报告里隐形。
+            _VMAP = {"PASS": "PASS", "FAIL": "FAIL",
+                     "WARN": "WARN", "UNVERIFIED": "UNVERIFIED"}
+            r["status"] = _VMAP.get(r.get("verdict"), "UNVERIFIED")
+            if r.get("verdict") in _VMAP:
+                r["reasons"] = r.get("reasons") or ([r.get("note")] if r.get("note") else [])
+            else:
+                r["reasons"] = [f"身份门禁返回未知 verdict {r.get('verdict')!r}"
+                                f" ⇒ 按**未检查**处理（未检查 ≠ 警告）"]
             r["model"] = "ArcFace w600k_r50"
             return r
         import gate_beast as gb
@@ -243,11 +290,14 @@ def l3_identity(path, expected, kind):
         r = gb.check_shot(str(path), expected, anchors, n=12,
                           pass_t=TH["beast_pass_t"], intra_t=TH["beast_intra_t"],
                           view=TH["beast_view"])
-        if r.get("verdict") in ("PASS", "FAIL"):
-            r["status"] = r["verdict"]
+        # 同人类分支：未知 verdict ⇒ UNVERIFIED（未检查 ≠ 警告），见上方注释。
+        r["status"] = (r["verdict"] if r.get("verdict") in ("PASS", "FAIL", "UNVERIFIED")
+                       else "UNVERIFIED")
+        if r["status"] == "UNVERIFIED" and r.get("verdict") != "UNVERIFIED":
+            r["reasons"] = [f"兽类门禁返回未知 verdict {r.get('verdict')!r}"
+                            f" ⇒ 按**未检查**处理（未检查 ≠ 警告）"]
         else:
-            r["status"] = "WARN"
-        r["reasons"] = r.get("reasons") or ([r.get("note")] if r.get("note") else [])
+            r["reasons"] = r.get("reasons") or ([r.get("note")] if r.get("note") else [])
         r["model"] = "DINOv2-small"
         return r
     except Exception as e:  # noqa: BLE001
@@ -595,8 +645,29 @@ def main():
     if not mp.is_absolute():
         mp = HERE / mp
     if mp.exists():
-        for x in json.loads(mp.read_text(encoding="utf-8"))["items"]:
-            man[x["shot"]] = x
+        try:
+            obj = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            obj = {}
+            print(f"⚠ manifest {mp} 读不了/解析失败（{type(exc).__name__}: {exc}）"
+                  f" → 将不做身份关，按空镜处理")
+        # ⚠ 缺 `items` 键就 `["items"]` 会直接 KeyError 崩掉整个质检入口（守护进程
+        #   的一次崩溃 = 该批次**全部**段落失去质检）⇒ 缺键/非列表都要**说清楚**后按空处理。
+        items = obj.get("items", []) if isinstance(obj, dict) else obj
+        if not isinstance(items, list):
+            print(f"⚠ manifest {mp} 的 `items` 不是列表（{type(items).__name__}）"
+                  f" → 按空处理，将不做身份关")
+            items = []
+        if isinstance(obj, dict) and "items" not in obj:
+            # V3 复核（DeepSeek）：缺 `items` 键是 **manifest 格式错误**，不是"清单为空"——
+            # 两者后续走的是完全不同的分支（配置错误 vs 无段可检），
+            # 混在一起会把配置错误掩盖成"空跑退出 3"。
+            print(f"✗ manifest {mp} **没有 `items` 键** —— manifest 格式错误（不是清单为空）",
+                  file=sys.stderr)
+            sys.exit(2)
+        for x in items:
+            if isinstance(x, dict) and x.get("shot"):
+                man[x["shot"]] = x
     else:
         print(f"⚠ 缺 manifest {mp}（将不做身份关，按空镜处理）")
 
@@ -607,6 +678,13 @@ def main():
         names += [s.strip() for s in a.shots.split(",") if s.strip()]
     if a.all:
         names = [x["shot"] for x in man.values()] or names
+    # ⭐ **空跑假绿**守卫：`--all` 且 manifest 缺失/为空时，旧实现跑 0 段然后 rc=0 ——
+    #   "共 0 段 / 0 FAIL" 与"全部通过"**逐字同形**，下游会把它当绿。
+    #   「一段都没检」是**没检成**，不是通过 ⇒ 按 UNVERIFIED 语义 rc=3。
+    if not names:
+        print(f"✗ 无段可检（--all={a.all} / manifest {mp} 命中 {len(man)} 段）"
+              f" ⇒ 0 段 ⇒ 「没检」≠「通过」，退出码 3（UNVERIFIED）", file=sys.stderr)
+        sys.exit(3)
 
     outdir = _rp(a.json_dir) if a.json_dir else _rp(Path(a.dir) / "_qc")
     outdir.mkdir(parents=True, exist_ok=True)

@@ -39,6 +39,8 @@ def _proj_mod():
 # --- 注入结束 ---
 
 import argparse
+import json
+import math
 import os
 import shutil
 import subprocess
@@ -54,10 +56,16 @@ ERASE_PY = _PROJ.plugin_file("erase_text.py")   # 跨插件引用必须走 plugi
 FFMPEG = Path(str(_PROJ.FFMPEG))
 PY_QC = Path(str(_PROJ.PYTHON_QC))              # 带 cv2/numpy 的解释器（sr_check 用）
 PY_VSR = Path(str(_PROJ.PYTHON_VSR))            # 带 paddle 的解释器（erase 用）
-MIN_KBPS = 5500.0                               # 交付码率底线（与 upscale.py 同源阈值）
-SPEC_W = 1080                                   # 交付尺寸（红果竖屏硬规范）
-SPEC_H = 1920
-SPEC_FPS_MIN = 30.0                             # 交付帧率下限
+# ── 交付规格：唯一来源是 ../spec.py，禁止在此重定义（2026-10-03 UAT 裁定）──
+# 事故背景：本文件曾硬编码 SPEC_FPS_MIN=30，而 sr_check.py 硬编码 25 ——
+# 同一条"交付帧率下限"两个门禁开口不一。规格常量从今起只准有一处定义。
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+# SPEC_VERSION：验收记录要能追溯"当时用的是哪套阈值"（帧率下限 25→30 之后尤其重要）
+from spec import (SPEC_W, SPEC_H, SPEC_FPS_MIN, SPEC_KBPS_MIN,  # noqa: E402
+                  SPEC_VERSION)
+
+MIN_KBPS = SPEC_KBPS_MIN                        # 交付码率底线（同上：单一真相源）
 
 
 def sh(cmd, **kw) -> str:
@@ -93,13 +101,16 @@ def _probe_stream(p: Path) -> dict:
     return d
 
 
-def verify_final(p: Path) -> list:
-    """交付件最终体检：规格（分辨率/帧率）+ 码率。
+def verify_report(p: Path) -> dict:
+    """交付件最终体检 **报告**：规格（分辨率/帧率）+ 码率，带 `spec_version`。
 
     ⚠ 为什么必须有这一步（2026-10-03 事故）：
     原来把 sr_check 放在超分之后，指望它顺带查出“规格不对”。但它那时看到的是
     x4 中间尺寸（1440x2560），只可能是 FAIL；而真正该查规格的是**规整之后**。
     两个层级的检查不能压在一次判定里 —— 中间态查画质，最终态查规格，分工明确。
+
+    返回 dict：`spec_version` 让这份验收记录能追溯"当时用的是哪套阈值"；
+    `problems` 为问题清单（空 = 合格）。
     """
     bad = []
     st = _probe_stream(p)
@@ -109,18 +120,35 @@ def verify_final(p: Path) -> list:
         w = h = 0
     if (w, h) != (SPEC_W, SPEC_H):
         bad.append(f"分辨率 {w}x{h} ≠ {SPEC_W}x{SPEC_H}")
+    # ⭐⭐ 帧率必须**白名单放行**：只有「有限数值 且 ≥ 下限」才放行。
+    #   旧写法是两条**否定式**判据（`fps<=0` 记问题 / `fps<下限` 记问题），
+    #   而 ffprobe 返回 `1e400/1` ⇒ fps=inf、`nan/1` ⇒ fps=nan 时，
+    #   `inf<=0` 与 `inf<30` **都是 False**、`nan<=0` 与 `nan<30` **也都是 False**
+    #   ⇒ 两条分支都不命中 ⇒ **静默放行**（实测已确认，是 fail-open）。
+    #   一张帧率根本读不出来的片子会被当成合格交付。⇒ 一律用 `math.isfinite` 把关。
+    raw_fps = st.get("r_frame_rate", "")
+    num, _, den = raw_fps.partition("/")
     fps = 0.0
-    num, _, den = st.get("r_frame_rate", "0/0").partition("/")
     try:
-        fps = float(num) / float(den) if float(den or 0) else 0.0
-    except ValueError:
+        fps = float(num) / float(den) if den and float(den) != 0 else 0.0
+    except (ValueError, ZeroDivisionError):
         fps = 0.0
-    if 0 < fps < SPEC_FPS_MIN:
+    if not num or not den or not math.isfinite(fps) or fps <= 0:
+        bad.append(f"帧率不可解析/非有限：r_frame_rate={raw_fps or '(空)'}（解析值 "
+                   f"{fps!r}；nan/inf/读不到 一律不得放行）")
+    elif fps < SPEC_FPS_MIN:
         bad.append(f"帧率 {fps:.3f}fps < {SPEC_FPS_MIN}fps")
     kb = kbps_of(p)
     if kb < MIN_KBPS:
         bad.append(f"码率 {kb:.0f}kbps < {MIN_KBPS:.0f}kbps")
-    return bad
+    return {"spec_version": SPEC_VERSION, "spec": {"w": w, "h": h},
+            "fps": fps if math.isfinite(fps) else repr(fps),
+            "kbps": round(kb, 1), "problems": bad}
+
+
+def verify_final(p: Path) -> list:
+    """兼容包装：只返回问题清单（旧的调用契约不变）。要 `spec_version` 用 `verify_report`。"""
+    return verify_report(p)["problems"]
 
 
 def main() -> int:
@@ -195,9 +223,12 @@ def main() -> int:
 
             # 5) **最终规格体检** —— 1080x1920/30fps/5500kbps 只在**规整后**查，
             #    放超分之后查只可能 FAIL（中间态 1440x2560），见 verify_final 头注。
-            bad = verify_final(std)
+            rep = verify_report(std)   # 带 spec_version：验收记录可追溯用的哪套阈值
+            bad = rep["problems"]
             if bad:
-                raise RuntimeError("规整后规格不达标：" + "；".join(bad))
+                raise RuntimeError("规整后规格不达标：" + "；".join(bad)
+                                   + " ｜ " + json.dumps(rep, ensure_ascii=False))
+            print(f"[{stem}] 规格体检 spec_version={rep['spec_version']} ✓", flush=True)
 
             # 6) 旧交付版备份后覆盖
             final_dir.mkdir(parents=True, exist_ok=True)

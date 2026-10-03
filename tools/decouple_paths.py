@@ -61,8 +61,17 @@ EXCLUDE = (
 
 
 def value_of(expr: str) -> str:
-    """求值替换表达式的**本机结果** —— 与原文逐字节比较，证明行为不变。"""
-    return eval(expr, {"_proj_mod": lambda: proj, "str": str})  # noqa: S307
+    """求值替换表达式的**本机结果** —— 与原文逐字节比较，证明行为不变。
+
+    ⚠ `__builtins__` 必须**显式置空**（2026-10-03 修）：不置空时 Python 会自动注入
+      完整内建命名空间，于是被求值的这段"路径表达式"实际上拥有 `open` / `__import__`
+      / `eval` 等全部能力。表达式来自**被扫描文件的字面量内容**（外部输入），
+      给它完整内建 = 把一次"取值校验"变成一条任意代码执行通路。
+      ⇒ 白名单只留表达式真正需要的两个名字，其余一律不可见。
+    """
+    # noqa: S307 —— 表达式形态固定（`_proj_mod().X.as_posix()` / `str(...)` + 字面量拼接）
+    return eval(expr, {"__builtins__": {},
+                       "_proj_mod": lambda: proj, "str": str})
 
 
 def check_value(expr: str, original: str) -> tuple[bool, str]:

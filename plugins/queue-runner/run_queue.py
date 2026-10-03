@@ -338,18 +338,27 @@ class GpuMutex:
                 return
             except FileExistsError:
                 pass
-            holder, token, age = 0, None, None
+            holder, token = 0, None
             try:
                 txt = GPU_LOCK.read_text(encoding="utf-8", errors="replace").split()
                 holder = int(txt[0]) if txt else 0
                 token = txt[1] if len(txt) > 1 else None
-                age = time.time() - GPU_LOCK.stat().st_mtime
             except Exception:  # noqa: BLE001
                 pass                    # 读不到 → 判据落 unknown（**不抢**，见下）
-            if age is not None and age > GPU_LOCK_STALE:
-                state, why = "dead", f"锁龄 {age / 3600:.1f}h > 24h"
-            else:
-                state, why = classify_lock(holder, token)
+            try:                        # 锁龄**独立**取：内容读不出来时它仍是唯一线索
+                age = time.time() - GPU_LOCK.stat().st_mtime
+            except OSError:
+                age = None
+            # ⭐⭐ 顺序不可颠倒：**先做身份分类**，age 只作兜底。
+            #   旧实现先判 `age > 24h ⇒ dead`，**无条件覆盖** classify_lock 的结论。
+            #   而多段串行队列持锁 >24h 完全正常（一晚跑十几个镜头）⇒ 第二个队列进程
+            #   会把**活锁**当残留清掉并直接抢卡 —— 这是 fail-open（显存直接爆）。
+            #   ⇒ `same`（就是那个进程）/ `unknown`（判不出）**一律不动锁**；
+            #     只有 `dead` / `stale` 才清；age 仅在"连身份都读不出"时兜底。
+            state, why = classify_lock(holder, token)
+            if state == "unknown" and age is not None and age > GPU_LOCK_STALE:
+                state, why = "dead", (f"{why}；且锁龄 {age / 3600:.1f}h > "
+                                      f"{GPU_LOCK_STALE / 3600:.0f}h ⇒ 兜底按残留处理")
             if state in ("dead", "stale"):
                 log(f"· 清理残留 GPU 锁（{why}）")
                 try:
@@ -547,23 +556,34 @@ def set_seed(extra: list[str] | None, seed: int) -> list[str]:
     return ex
 
 
-def run_qc(shot: str) -> tuple[bool, dict]:
+# 质检结论**种类** —— 与 `qc_gate.py` 的退出码契约一一对应。
+#   ⚠ 为什么必须分得出「质检自身故障」：旧实现把 rc=1（质检进程自己崩了）与
+#     rc=2（片子真的不合格）**一律当 FAIL** ⇒ 触发换 seed 重出。而"质检脚本挂了"
+#     重出一百遍也挂，只会白烧 GPU（一段 native 出片 ≈ 30~40 分钟）。
+#     「片子不合格」与「没检成」必须走不同的处置路径。
+QC_PASS = "pass"                # rc=0 检了，合格
+QC_UNVERIFIED = "unverified"    # rc=3 有未验证项（盲区，不重出）
+QC_FAIL = "fail"                # rc=2 检了，不合格 → **可以**换 seed 重出
+QC_ERROR = "qc_error"           # rc=1 及其他非零 ⇒ **质检自身故障**，绝不重出
+
+
+def run_qc(shot: str) -> tuple[bool, dict, str]:
     """对刚出的段跑 qc_gate.py（L1–L5，全 CPU）。
 
-    返回 (是否通过, 结论 dict)。**质检自身故障不阻断队列**（fail-open 并显式记日志）——
-    否则一个质检脚本的 bug 会让整条产线停摆。
+    返回 (是否通过, 结论 dict, 结论种类)。**质检自身故障不阻断队列**（显式记日志并
+    跳过本段，绝不触发重出）—— 否则一个质检脚本的 bug 会让整条产线白烧 GPU。
     """
     if not QC_GATE.exists() or not QC_PY.exists():
         log(f"  · 质检环境缺失，跳过 QC（{QC_GATE.name} / {QC_PY.name}）")
-        return True, {}
+        return True, {}, QC_UNVERIFIED
     cmd = [str(QC_PY), str(QC_GATE), "--shot", shot, "--manifest", str(QC_MANIFEST),
            "--strict-unverified"]     # 让「未验证」以 rc=3 显式返回，而不是被当成"通过"
     try:
         p = subprocess.run(cmd, cwd=str(PROJ / "产线"), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=1800)
     except Exception as exc:  # noqa: BLE001
-        log(f"  ⚠ 质检进程异常（不阻断队列）：{exc}")
-        return True, {}
+        log(f"  ⚠ 质检进程异常（不阻断队列、**不重出**）：{exc}")
+        return False, {}, QC_ERROR
     qf = OUT / "_qc" / f"{shot}_qc.json"
     res: dict = {}
     if qf.exists():
@@ -573,7 +593,7 @@ def run_qc(shot: str) -> tuple[bool, dict]:
             res = {}
     if p.returncode == 0:
         log(f"  ✓ 质检 PASS  {shot}")
-        return True, res
+        return True, res, QC_PASS
     if p.returncode == 3:
         # QC_UNVERIFIED：**不是失败，是盲区**（缺输入 / 门禁自身异常）。
         # 换 seed 重出解决不了"根本没检成"，故不触发重出；但必须显式记入待检清单，
@@ -581,12 +601,21 @@ def run_qc(shot: str) -> tuple[bool, dict]:
         ug = res.get("unverified_gates") or []
         log(f"  ⚠ 质检 UNVERIFIED  {shot}  gates={ug or '（详见 _qc）'}"
             f" ← 未验证 ≠ 通过，已记入 _qc/_qc_todo.md")
-        return True, res
+        return True, res, QC_UNVERIFIED
+    if p.returncode != 2:
+        # ⭐ 质检进程**自身**故障（rc=1 / 4 / 127 / 被信号杀 …）：
+        #   片子合不合格**根本没判出来**。此时换 seed 重出 = 用 GPU 重试一个 CPU 侧
+        #   的脚本 bug，纯浪费；必须记"质检自身故障"并**停止本段迭代**。
+        tail = ((p.stderr or p.stdout or "").strip().splitlines() or ["（无输出）"])[-1]
+        log(f"  ✗ 质检自身故障（rc={p.returncode}，**不是片子不合格**）{shot}"
+            f" ← 不换 seed 重出（重出解决不了质检进程的问题，只会白烧 GPU）"
+            f" ｜ 末行：{tail[:160]}")
+        return False, res, QC_ERROR
     log(f"  ✗ 质检 FAIL  {shot}  gates={res.get('failed_gates') or '（详见 _qc）'}")
     for g in (res.get("failed_gates") or []):
         for why in (res.get(g, {}).get("reasons") or []):
             log(f"      ↳ {g}: {why}")
-    return False, res
+    return False, res, QC_FAIL
 
 
 def main() -> int:
@@ -614,7 +643,26 @@ def main() -> int:
     qpath = Path(args.queue)
     if not qpath.is_absolute():
         qpath = PROJ / "产线" / qpath
-    raw = json.loads(qpath.read_text(encoding="utf-8"))
+    # ⭐ 队列 JSON 读不出来 ⇒ **可读报错 + rc=1**，而不是裸 traceback。
+    #   裸栈把"文件不存在"和"JSON 少个逗号"混成同一种不可读输出，排查时只能靠猜；
+    #   且队列是整个出片的入口，入口就该说人话（本项目把「静默/不可读」列为同一类坑）。
+    try:
+        raw = json.loads(qpath.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        log("=" * 60)
+        log(f"✗ 队列文件不存在：{qpath}")
+        log("  → 检查 --queue 参数（相对路径按 <项目根>/产线/ 解析）")
+        return 1
+    except json.JSONDecodeError as exc:
+        log("=" * 60)
+        log(f"✗ 队列 JSON 解析失败：{qpath}")
+        log(f"  → 第 {exc.lineno} 行第 {exc.colno} 列：{exc.msg}")
+        log("  → 常见原因：多了一个尾逗号 / 注释 / 用了中文引号")
+        return 1
+    except OSError as exc:
+        log("=" * 60)
+        log(f"✗ 队列文件读不了：{qpath}  （{type(exc).__name__}: {exc}）")
+        return 1
     # 集号随队列走：**立刻**切换本集工作目录 —— 其后所有 `OUT` 的使用都依赖它。
     _set_ep(raw.get("ep") if isinstance(raw, dict) else DEFAULT_EP)
     # 队列级 outdir 覆盖（相对项目根）：非数字目录名用，优先于 ep 推导。
@@ -779,13 +827,24 @@ def main() -> int:
             if args.no_qc:
                 good = True
                 break
-            good, qres = run_qc(shot)
+            good, qres, qkind = run_qc(shot)
             if good:
+                break
+            if qkind == QC_ERROR:
+                # 质检进程自己挂了 ⇒ 这一段**没被判过**。换 seed 重出只会重复烧 GPU，
+                # 而故障原因在 CPU 侧的质检脚本里 ⇒ 停止本段迭代，转下一段。
+                log(f"⚠ {shot} 因**质检自身故障**停止迭代（产物保留，待人工补检）"
+                    f"；本段不计入成功")
                 break
             if rnd == QC_MAX_ROUNDS:
                 log(f"⚠ {shot} 质检 {QC_MAX_ROUNDS} 轮仍不合格 → 记入待办，停止迭代"
                     f"（{qres.get('failed_gates')}）；产物保留在 成片/E1/_qc/")
-        if good:
+        if good and qkind == QC_PASS:
+            # ⚠ 只有「检了且合格」才计入成功（V3 复核 GLM 抓出的 fail-open）：
+            #   UNVERIFIED（该检没检成）与 QC_ERROR（质检自身故障）在 run_qc 里也返回
+            #   good=True——那只是"别再重出烧 GPU"的意思，**不是"这段可以交付"**。
+            #   旧写法 `if good: ok += 1` 会把没检成/检不了的段算进"成功 N/M"，
+            #   上线总闸按台账放行时就把盲区当成了已验收。
             ok += 1
 
     release_gpu_lock()

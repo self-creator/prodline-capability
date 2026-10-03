@@ -59,6 +59,7 @@ def _proj_mod():
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -83,9 +84,17 @@ BASELINE_EPS_DB = 0.5    # 复核 r6（DeepSeek）：相对臂对阈值的贡献
 _PHASE = "初始化"
 
 # 红果交付硬规范（**缺省值**，可用 --spec-* 覆盖；交付规格与出片尺寸是两件事）
-SPEC_W, SPEC_H = 1080, 1920
-SPEC_FPS_MIN = 25
-SPEC_KBPS_MIN = 5500
+# ── 交付规格：唯一来源是 ../spec.py，禁止在此重定义（2026-10-03 UAT 裁定）──
+# ⚠ 本文件原先硬编码 `SPEC_FPS_MIN = 25`，而 postprocess.py 用 30 ——
+#   同一条"交付帧率下限"两个门禁开口不一（连同一段自觉稿核出来的静默事故）。
+#   现已统一为 30fps（红果交付口径）；改口径只改 spec.py 一处。
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+# SPEC_VERSION：本轮把帧率下限从 25 收紧到 30 ⇒ **存量产物重跑会翻红**，
+# 验收记录必须能追溯"当时用的是哪套阈值"，否则翻红无法归因。见 spec.py 头注。
+from spec import (SPEC_W, SPEC_H, SPEC_FPS_MIN, SPEC_KBPS_MIN,  # noqa: E402
+                  SPEC_VERSION)
 
 
 def _tools():
@@ -159,6 +168,10 @@ def _dump_json(args, obj):
     """
     if not getattr(args, "json", None):
         return
+    # ⭐ 每一份 JSON 都带 `spec_version`（含 UNVERIFIED 路径）—— 验收记录要能
+    #   追溯"当时用的是哪套阈值"，否则存量产物重跑翻红时无法归因。
+    #   写在这里而不是逐个调用点，是为了让"漏带版本号"这件事**不可能发生**。
+    obj = {"spec_version": SPEC_VERSION, **obj}
     _jtmp = Path(f"{args.json}.{os.getpid()}.tmp")
     _jtmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
     _jtmp.replace(args.json)
@@ -461,11 +474,17 @@ def main() -> int:
     #   退出码 3 让上游把「超分其实成功了」的段落判死：21 段逐个超分再逐个作废，
     #   GPU 白烧约 75 分钟、零交付。教训是**别让一个判定同时管两个层级的检查**：
     #   中间态只查画质（--no-spec），交付规格留给规整之后的最终校验。
+    print(f"  规格口径版本: {SPEC_VERSION}（{args.spec_w}x{args.spec_h} / ≥"
+          f"{args.spec_fps_min}fps / ≥{args.spec_kbps_min}kbps）")
     spec = []
     if not args.no_spec:
         if (di["w"], di["h"]) != (args.spec_w, args.spec_h):
             spec.append(f"分辨率 {di['w']}x{di['h']} ≠ {args.spec_w}x{args.spec_h}")
-        if 0 < di["fps"] < args.spec_fps_min:
+        # ⭐ 与 postprocess.verify_report 同一口径：**nan / inf 一律不得放行**。
+        #   旧写法 `0 < fps < 下限` 是纯否定式判据，nan/inf 两侧比较都是 False ⇒ 静默放行。
+        if not math.isfinite(di["fps"]):
+            spec.append(f"帧率 {di['fps']}fps 非有限数值（nan/inf）⇒ 不得放行")
+        elif 0 < di["fps"] < args.spec_fps_min:
             spec.append(f"帧率 {di['fps']}fps < {args.spec_fps_min}fps")
         if 0 < di["kbps"] < args.spec_kbps_min:
             spec.append(f"码率 {di['kbps']}kbps < {args.spec_kbps_min}kbps")
@@ -493,6 +512,11 @@ def main() -> int:
            "sharp_gain": round(gain, 3), "spec_problems": spec, "reasons": reasons,
            "verdict": "PASS" if ok else "FAIL",
            "spec_skipped": bool(args.no_spec),
+           # V3 复核（DeepSeek）：只记 spec_version 会在"就地改值忘改版本号"时追溯失真
+           # ⇒ 阈值数值本身随 JSON 落盘，验收记录可精确复现"当时按哪套数值判的"。
+           "spec_version": SPEC_VERSION,
+           "spec_applied": {"w": SPEC_W, "h": SPEC_H,
+                            "fps_min": SPEC_FPS_MIN, "kbps_min": SPEC_KBPS_MIN},
            # r9（DeepSeek）：同码不同因要可机读——阶段与 UNVERIFIED 原因随 JSON 走
            "phase": _PHASE, "unverified_reason": None}
     _dump_json(args, out)

@@ -154,7 +154,8 @@ def new_run_id(stage: str, ep: int) -> str:
 
 def _record_missing(reason: str, stage: str, ep: int, target: str, run_id: str = "") -> None:
     """留一条"**这次验证没能执行**"的证据（带 `run_id`，与意图配对）。"""
-    import time
+    # （2026-10-03：删掉此处**未使用的** `import time` —— 时间戳走 `eventfile.now()`。
+    #   留着会让人以为本函数自己取时间，排查"时间戳口径"时白白走错方向。）
     from services import eventfile          # 纯标准库依赖，插件不在也照样能 import
     write_event({"ts": eventfile.now(), "event": EV_MISSING, "run_id": run_id,
                  "stage": str(stage), "ep": int(ep), "target": target, "reason": reason})

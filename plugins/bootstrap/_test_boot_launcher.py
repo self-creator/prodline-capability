@@ -261,8 +261,13 @@ def main() -> int:
                 and id(n) not in docs]
         # 允许的字符串常量：文件名/环境变量名/参数名，不含任何项目业务值。
         _SUSPECT = (".json", "编剧", "卡通", "剧本", "参考音", "成片", "配音")
+        # ⚠ 白名单（2026-10-03 修假红）：`comfyui_keepalive.json` 是 **launcher 自身的
+        #   配置文件名**（服务保活配置，与任何剧无关），只是**恰好以 `.json` 结尾**
+        #   就被 `_SUSPECT` 命中 ⇒ 全量回归里唯一一条假红。它不是项目业务值。
+        #   白名单必须**逐条写出全名**，不能放宽成"任何 json 都放过"（那等于取消本判据）。
+        _ALLOW_JSON = ("boot.json", "comfyui_keepalive.json")
         dirty = [s for s in lits
-                 if any(k in s for k in _SUSPECT) and s != "boot.json"]
+                 if any(k in s for k in _SUSPECT) and s not in _ALLOW_JSON]
         ck("资产里的**字符串常量**不含项目业务值"
            "（队列/剧本/画风/素材路径 —— 用 AST 扫常量，扫的是真引用不是注释举例）",
            not dirty, f"命中 {dirty[:4]}")
