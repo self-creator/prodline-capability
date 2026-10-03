@@ -81,6 +81,17 @@ def _set_ep(ep) -> None:
     """按队列声明的集号切换本集工作目录（`main` 读到队列 JSON 后立即调用）。"""
     global OUT
     OUT = PROJ / "成片" / f"E{int(ep or DEFAULT_EP)}"
+
+
+def _set_outdir(od) -> None:
+    """队列级 `outdir`（相对项目根）：非数字目录名（预告片 / 番外 / 特别篇）用。
+
+    给定时**优先于** ep 推导。项目不该为目录名差异写专属驱动脚本——
+    换目录名是配置，不是代码（2026-10-03《吃了吗》预告片 Etrailer 实需）。
+    """
+    global OUT
+    if od:
+        OUT = PROJ / str(od)
 LOG = PROJ / "产线" / "queue.log"
 
 # ---------- 质检钩子（2026-09-29）----------
@@ -606,6 +617,9 @@ def main() -> int:
     raw = json.loads(qpath.read_text(encoding="utf-8"))
     # 集号随队列走：**立刻**切换本集工作目录 —— 其后所有 `OUT` 的使用都依赖它。
     _set_ep(raw.get("ep") if isinstance(raw, dict) else DEFAULT_EP)
+    # 队列级 outdir 覆盖（相对项目根）：非数字目录名用，优先于 ep 推导。
+    if isinstance(raw, dict):
+        _set_outdir(raw.get("outdir"))
     # 队列 JSON 两种形态都支持：
     #   旧： [ {...}, {...} ]
     #   新： { "shots":[...], "script":"...", "style_hint":"...", "ep":1 }   ← 集级字段随队列走，少漏参
@@ -634,6 +648,11 @@ def main() -> int:
         if raw.get("force") and not args.force:
             args.force = True
             log("· 队列 JSON 声明 force=true → 强制重出（不因「交付版已存在」跳过）")
+        # 队列 JSON 声明 qc=false → 关质检钩子。质检 manifest 未配的项目必须声明，
+        # 否则每段全 UNVERIFIED → 换 seed 重出 2 轮 = 白烧 GPU（与 force 同类的队列意图字段）。
+        if raw.get("qc") is False and not args.no_qc:
+            args.no_qc = True
+            log("· 队列 JSON 声明 qc=false → 关闭质检钩子（manifest 未配置）")
     else:
         queue = raw
     if not isinstance(queue, list) or not queue:
@@ -719,6 +738,11 @@ def main() -> int:
         # ref 元素兼容两种写法：裸路径字符串，或带标注对象 {"path":…, "role":…, "name":…, "order":…}
         # （标注版由 gate_prompt.check_refs 的 F8/F9 校验；顺序 = 数组顺序，即 Ref2VA 的吃图顺序）
         extra: list[str] = []
+        # 首帧图（图生视频起始帧）：队列项可带 `image`（相对项目根或绝对路径）。
+        # 预告片 / 品牌短片类队列每段都有首帧，此前只能自写驱动脚本传 —— 现纳入通用契约。
+        if item.get("image"):
+            im_p = Path(item["image"])
+            extra += ["--start-image", str(im_p if im_p.is_absolute() else PROJ / item["image"])]
         for rp in (item.get("ref") or []):
             rp_s = rp.get("path") if isinstance(rp, dict) else rp
             if not rp_s:
@@ -773,7 +797,11 @@ def main() -> int:
     # ⚠ 只有**全部成功**才触发验证：有失败时跑门禁只会刷出一堆"缺素材 UNVERIFIED"，
     #    把真问题淹掉（本项目反复踩过的"假红灯把真问题埋掉"）。
     # ⚠ 通知失败**绝不影响队列结果**（flowhook 内部兜住一切异常，退出码不变）。
-    _ep = int((raw.get("ep") if isinstance(raw, dict) else 1) or 1)
+    # ep 允许非数字（预告片等）：flowhook 通知只是剧集语义的附件，判不出就用缺省。
+    try:
+        _ep = int((raw.get("ep") if isinstance(raw, dict) else 1) or 1)
+    except (TypeError, ValueError):
+        _ep = 1
     try:
         from services import flowhook
         if ok == len(queue):

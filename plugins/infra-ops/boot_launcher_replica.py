@@ -145,7 +145,80 @@ SERVICE = LINE / "_restart_service.py"
 ERRLOG = _ERRLOG
 
 
+def ensure_comfyui() -> str:
+    """ComfyUI 服务保活（2026-10-02 新增，配置驱动，无配置=零行为变化）。
+
+    读取同目录 `comfyui_keepalive.json`（UTF-8）：
+      {"enabled": true, "url": "http://127.0.0.1:8188/system_stats",
+       "python": "D:/soft/ComfyUI/venv/Scripts/python.exe",
+       "workdir": "D:/soft/ComfyUI",
+       "args": ["main.py", "--port", "8188"]}
+    逻辑：GET url（5s 超时）→ 200 视为存活，写一行日志收工；
+          探活失败 → 以 DETACHED_PROCESS 拉起服务（输出重定向到日志文件，禁 DEVNULL），
+          等 30s 复检一次并留痕。守护只保服务，不重跑任何业务队列
+          （业务驱动是有限作业，自动重启会在完工后死循环）。
+    """
+    import subprocess
+    import time
+    import urllib.request
+
+    cfgf = _HERE / "comfyui_keepalive.json"
+    logf = _HERE / "_comfyui_keepalive.log"
+    try:
+        cfg = json.loads(cfgf.read_text(encoding="utf-8"))
+    except OSError:
+        return "comfyui: 无配置文件 → 跳过（零行为变化）"
+    except ValueError as exc:
+        return f"comfyui: 配置不是合法 JSON（{exc}）→ 跳过"
+    if not (cfg or {}).get("enabled"):
+        return "comfyui: enabled=false → 跳过"
+
+    url = cfg.get("url", "http://127.0.0.1:8188/system_stats")
+    alive = False
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            alive = (r.status == 200)
+    except Exception:  # noqa: BLE001
+        alive = False
+
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    if alive:
+        line = f"[{stamp}] comfyui 存活 → 无需动作"
+    else:
+        py, wd = cfg.get("python"), cfg.get("workdir")
+        argv = [py] + list(cfg.get("args", []))
+        outlog = _HERE / "_comfyui_service.log"
+        if not (py and wd and Path(py).is_file() and Path(wd).is_dir()):
+            line = f"[{stamp}] ✗ comfyui 探活失败且启动配置不完整（python={py}）"
+        else:
+            try:
+                flags = 0x00000008 | 0x00000200          # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+                with open(outlog, "ab") as lf:
+                    subprocess.Popen(argv, cwd=wd, stdout=lf, stderr=lf,
+                                     creationflags=flags)
+                time.sleep(30)
+                ok2 = False
+                try:
+                    with urllib.request.urlopen(url, timeout=5) as r:
+                        ok2 = (r.status == 200)
+                except Exception:  # noqa: BLE001
+                    ok2 = False
+                line = (f"[{stamp}] comfyui 探活失败 → 已拉起（pid 未知），"
+                        f"30s 复检 {'✓ 存活' if ok2 else '✗ 仍未就绪（可能还在加载）'}")
+            except OSError as exc:
+                line = f"[{stamp}] ✗ comfyui 拉起失败：{exc!r}"
+    try:
+        with open(logf, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+    return line
+
+
 def main() -> int:
+    # ComfyUI 保活先于业务队列守护（它挂了所有依赖 8188 的队列都白搭）
+    ensure_comfyui()
+
     if not SERVICE.exists():
         raise _die(f"找不到 {SERVICE} —— 项目根的解析结果可能是错的：{PROJECT}")
 

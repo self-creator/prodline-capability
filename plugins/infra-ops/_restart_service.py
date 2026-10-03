@@ -480,7 +480,9 @@ def queue_pending(mod, qf: Path):
     if forced:
         return None                         # force 队列 = 一律重出 → 无法用文件存在性判完成
     try:
-        out = getattr(mod, "OUT", None) or (mod.PROJ / "成片" / "E1")
+        # outdir 判据与 run_queue main 同源：队列级 outdir（相对项目根）优先于 ep 推导
+        out = ((mod.PROJ / str(raw["outdir"])) if isinstance(raw, dict) and raw.get("outdir")
+               else getattr(mod, "OUT", None) or (mod.PROJ / "成片" / "E1"))
         return [i["shot"] for i in items if not (out / f"{i['shot']}_红果规格.mp4").exists()]
     except Exception as exc:  # noqa: BLE001
         log(f"⚠ 判定待出段失败（{exc}）→ 按「有活干」处理")
@@ -503,9 +505,13 @@ def main() -> int:
     ap.add_argument("--webui-timeout", type=int, default=420, help="WebUI 就绪等待上限（秒）")
     ap.add_argument("--no-queue", action="store_true", help="只起 WebUI，不投队列")
     ap.add_argument("--no-script", action="store_true", help="不传 --script（关闭 F3 槽覆盖检查）")
+    ap.add_argument("--no-qc", action="store_true",
+                    help="透传 run_queue --no-qc：关质检钩子（manifest 未配的项目必须关，"
+                         "否则全 UNVERIFIED → 换 seed 白烧 GPU 重出 2 轮）")
     ap.add_argument("--status", action="store_true", help="只打印状态后退出")
     ap.add_argument("--dry-run", action="store_true", help="只体检，不启动任何进程")
     ap.add_argument("--ensure", action="store_true",
+
                     help="幂等自愈：队列在跑则什么都不做；不在则恢复（供计划任务周期调用）")
     args = ap.parse_args()
 
@@ -673,6 +679,8 @@ def main() -> int:
             log(f"⚠ --script 指向的文件不存在，跳过：{sp}")
     if args.style_hint:
         extra += ["--style-hint", args.style_hint]
+    if args.no_qc:
+        extra += ["--no-qc"]
 
     if args.ensure:
         # ⭐ 监督模式：本进程必须**一直活着**当队列的父进程。
