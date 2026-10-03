@@ -164,6 +164,7 @@ def main() -> int:
     ap.add_argument("--fps", type=float, default=30.0)
     ap.add_argument("--skip-erase", action="store_true", help="跳过擦字步（默认开启）")
     ap.add_argument("--keep-work", action="store_true", help="保留中间产物目录")
+    ap.add_argument("--force", action="store_true", help="交付件已存在也强制重做（默认断点续跑：存在即跳过）")
     a = ap.parse_args()
 
     provider = (os.environ.get("UPSCALE_PROVIDER") or "none").strip().lower()
@@ -189,12 +190,24 @@ def main() -> int:
         t0 = time.time()
         work = final_dir / "_postwork" / stem
         work.mkdir(parents=True, exist_ok=True)
+        final = final_dir / f"{stem}{a.suffix_final}"
+        if final.exists() and not a.force:
+            # 断点续跑：最终交付件已在 ⇒ 该段全链路（超分→验收→擦字→规整→体检）
+            # 都已走过，直接跳过。没有这个的话，长跑中途被杀一次，
+            # 重启就要把前面所有段重烧一遍 GPU（2026-10-03 实测 s01 已成品仍被重跑）。
+            print(f"[{stem}] ✓ 交付件已存在，跳过（--force 可强制重做）", flush=True)
+            ok.append(stem)
+            continue
         try:
             # 1) 真超分（upscale.py，provider 环境变量透传）
             sr = work / f"{stem}_sr.mp4"
-            sh([sys.executable, UPSACLE_PY, "--in", raw, "--out", sr,
-                "--scale", str(a.scale), "--tile", str(a.tile),
-                "--fps", str(a.fps)])
+            if sr.exists():
+                # 中间件级断点：链路被中断重启时，已超分成功的段不重烧 GPU
+                print(f"[{stem}] ↷ 超分中间件已存在，跳过超分", flush=True)
+            else:
+                sh([sys.executable, UPSACLE_PY, "--in", raw, "--out", sr,
+                    "--scale", str(a.scale), "--tile", str(a.tile),
+                    "--fps", str(a.fps)])
             n_frames = sr  # 占位说明：upscale.py 内部已做抽帧/合帧
 
             # 2) sr-check 空放大验收（fail-closed）
@@ -210,11 +223,12 @@ def main() -> int:
             if a.skip_erase:
                 shutil.copy2(sr, erased)
                 print(f"[{stem}] 擦字跳过（--skip-erase）", flush=True)
+            elif erased.exists():
+                print(f"[{stem}] ↷ 擦字产物已存在，跳过擦字", flush=True)
             else:
                 sh([PY_VSR, ERASE_PY, "--video", sr, "--out", erased])
 
-            # 4) 规整交付规格（缩到 1080x1920 + 码率保障）
-            final = final_dir / f"{stem}{a.suffix_final}"
+            # 4) 规整交付规格（缩到 1080x1920 + 码率保障）——final 已在循环开头定义
             std = work / f"{stem}_std.mp4"
             sh([FFMPEG, "-y", "-i", erased, "-vf",
                 f"scale={SPEC_W}:{SPEC_H}:flags=lanczos",
