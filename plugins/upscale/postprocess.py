@@ -55,6 +55,9 @@ FFMPEG = Path(str(_PROJ.FFMPEG))
 PY_QC = Path(str(_PROJ.PYTHON_QC))              # 带 cv2/numpy 的解释器（sr_check 用）
 PY_VSR = Path(str(_PROJ.PYTHON_VSR))            # 带 paddle 的解释器（erase 用）
 MIN_KBPS = 5500.0                               # 交付码率底线（与 upscale.py 同源阈值）
+SPEC_W = 1080                                   # 交付尺寸（红果竖屏硬规范）
+SPEC_H = 1920
+SPEC_FPS_MIN = 30.0                             # 交付帧率下限
 
 
 def sh(cmd, **kw) -> str:
@@ -75,6 +78,49 @@ def kbps_of(p: Path) -> float:
     out = sh([_PROJ.FFPROBE, "-v", "error", "-show_entries", "format=bit_rate",
               "-of", "default=nw=1:nk=1", p])
     return float(out.strip() or 0) / 1000.0
+
+
+def _probe_stream(p: Path) -> dict:
+    """取视频流的分辨率/帧率（最终规格校验用，fail-closed）。"""
+    out = sh([_PROJ.FFPROBE, "-v", "error", "-select_streams", "v:0",
+              "-show_entries", "stream=width,height,r_frame_rate",
+              "-of", "default=nw=1", p])
+    d = {}
+    for line in out.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            d[k.strip()] = v.strip()
+    return d
+
+
+def verify_final(p: Path) -> list:
+    """交付件最终体检：规格（分辨率/帧率）+ 码率。
+
+    ⚠ 为什么必须有这一步（2026-10-03 事故）：
+    原来把 sr_check 放在超分之后，指望它顺带查出“规格不对”。但它那时看到的是
+    x4 中间尺寸（1440x2560），只可能是 FAIL；而真正该查规格的是**规整之后**。
+    两个层级的检查不能压在一次判定里 —— 中间态查画质，最终态查规格，分工明确。
+    """
+    bad = []
+    st = _probe_stream(p)
+    try:
+        w, h = int(st.get("width", 0)), int(st.get("height", 0))
+    except ValueError:
+        w = h = 0
+    if (w, h) != (SPEC_W, SPEC_H):
+        bad.append(f"分辨率 {w}x{h} ≠ {SPEC_W}x{SPEC_H}")
+    fps = 0.0
+    num, _, den = st.get("r_frame_rate", "0/0").partition("/")
+    try:
+        fps = float(num) / float(den) if float(den or 0) else 0.0
+    except ValueError:
+        fps = 0.0
+    if 0 < fps < SPEC_FPS_MIN:
+        bad.append(f"帧率 {fps:.3f}fps < {SPEC_FPS_MIN}fps")
+    kb = kbps_of(p)
+    if kb < MIN_KBPS:
+        bad.append(f"码率 {kb:.0f}kbps < {MIN_KBPS:.0f}kbps")
+    return bad
 
 
 def main() -> int:
@@ -124,7 +170,10 @@ def main() -> int:
             n_frames = sr  # 占位说明：upscale.py 内部已做抽帧/合帧
 
             # 2) sr-check 空放大验收（fail-closed）
-            check = sh([PY_QC, SR_CHECK_PY, "--raw", raw, "--delivered", sr])
+            #    ⚠ 必须 --no-spec：此刻是 x4 中间尺寸（1440x2560），交付规格尚未落地。
+            #      让 sr_check 顺带查规格 ⇒ 必然 FAIL ⇒ 成功的超分被判死（2026-10-03 事故）。
+            check = sh([PY_QC, SR_CHECK_PY, "--raw", raw, "--delivered", sr,
+                        "--no-spec"])
             print(f"[{stem}] sr-check：{check.strip().splitlines()[-1] if check.strip() else '(无输出)'}",
                   flush=True)
 
@@ -136,16 +185,21 @@ def main() -> int:
             else:
                 sh([PY_VSR, ERASE_PY, "--video", sr, "--out", erased])
 
-            # 4) 规整交付规格（缩到 1080x1920 + 码率底线）
+            # 4) 规整交付规格（缩到 1080x1920 + 码率保障）
             final = final_dir / f"{stem}{a.suffix_final}"
             std = work / f"{stem}_std.mp4"
-            sh([FFMPEG, "-y", "-i", erased, "-vf", "scale=1080:1920:flags=lanczos",
+            sh([FFMPEG, "-y", "-i", erased, "-vf",
+                f"scale={SPEC_W}:{SPEC_H}:flags=lanczos",
                 "-r", str(a.fps), "-c:v", "libx264", "-b:v", "12M",
                 "-pix_fmt", "yuv420p", "-movflags", "+faststart", std])
-            if kbps_of(std) < MIN_KBPS:
-                raise RuntimeError(f"规整后码率 {kbps_of(std):.0f}kbps < {MIN_KBPS:.0f}（交付底线）")
 
-            # 5) 旧交付版备份后覆盖
+            # 5) **最终规格体检** —— 1080x1920/30fps/5500kbps 只在**规整后**查，
+            #    放超分之后查只可能 FAIL（中间态 1440x2560），见 verify_final 头注。
+            bad = verify_final(std)
+            if bad:
+                raise RuntimeError("规整后规格不达标：" + "；".join(bad))
+
+            # 6) 旧交付版备份后覆盖
             final_dir.mkdir(parents=True, exist_ok=True)
             if final.exists():
                 backup.mkdir(parents=True, exist_ok=True)
@@ -157,8 +211,11 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             print(f"[{stem}] 失败：{e}", flush=True)
             fail.append(stem)
+            # ⚠ 失败**保留** work 目录（2026-10-03 事故：旧逻辑无条件删掉中间产物，
+            #   12 段连续失败却查无可查，只能靠猜。失败现场是唯一证据，不许清。）
+            print(f"[{stem}] 保留现场：{work}", flush=True)
         finally:
-            if not a.keep_work:
+            if not a.keep_work and stem not in fail:
                 shutil.rmtree(work, ignore_errors=True)
 
     print(f"[postprocess] 成功 {len(ok)} 失败 {len(fail)}"

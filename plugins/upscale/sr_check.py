@@ -32,6 +32,11 @@
 
 ═══ 用法 ═══
     python sr_check.py --raw <原始片> --delivered <交付片> [--json out.json]
+    python sr_check.py --raw <原始片> --delivered <超分中间态> --no-spec
+
+⚠ `--no-spec`（**后处理链的中间态必须加**）：只判"有没有补出细节"，跳过 1080x1920 交付规格体检。
+  超分出来是整数倍尺寸（x4 ⇒ 1440x2560），此刻查规格**必然 FAIL**并把成功的段判死
+  （2026-10-03 事故：21 段超分逐个作废，GPU 空烧约 75 分钟）。交付规格由规整后最终验收负责。
 
 退出码：0 = PASS（确实补出了细节）｜3 = FAIL（空放大 / 规格不达标）｜2 = 用法或文件错
 """
@@ -217,6 +222,11 @@ def main() -> int:
     ap.add_argument("--spec-h", type=int, default=SPEC_H, help="交付高（缺省红果 1920）")
     ap.add_argument("--spec-fps-min", type=float, default=SPEC_FPS_MIN)
     ap.add_argument("--spec-kbps-min", type=float, default=SPEC_KBPS_MIN)
+    ap.add_argument("--no-spec", action="store_true",
+                    help="**跳过交付规格体检**，只回答「放大有没有补出细节」。"
+                         "用于标准后处理链的**中间态**：超分刚出来是整数倍尺寸"
+                         "（x4 ⇒ 如 1440x2560），交付规格要到规整落地后才定，"
+                         "中间态查规格必然 FAIL —— 见下方『为什么要有 --no-spec』。")
     ap.add_argument("--json", default=None, help="机器可读结果落盘路径")
     args = ap.parse_args()
     _PHASE = "参数与规格校验"
@@ -445,17 +455,26 @@ def main() -> int:
         reasons.append(f"回缩后清晰度仅 x{gain:.2f}（< {SHARP_GAIN_MIN}），未补出高频细节")
 
     # 交付规格体检（**缺省红果硬规范**；可用 --spec-* 覆盖 —— 交付规格与出片尺寸是两件事）
+    # ⚠ 为什么要有 --no-spec（2026-10-03 事故固化）：
+    #   本脚本同时承担「画质判定」与「规格体检」两种语义。标准后处理链把它用在
+    #   **超分之后、规整之前**——此刻是 x4 中间尺寸（1440x2560），规格体检**必然 FAIL**，
+    #   退出码 3 让上游把「超分其实成功了」的段落判死：21 段逐个超分再逐个作废，
+    #   GPU 白烧约 75 分钟、零交付。教训是**别让一个判定同时管两个层级的检查**：
+    #   中间态只查画质（--no-spec），交付规格留给规整之后的最终校验。
     spec = []
-    if (di["w"], di["h"]) != (args.spec_w, args.spec_h):
-        spec.append(f"分辨率 {di['w']}x{di['h']} ≠ {args.spec_w}x{args.spec_h}")
-    if 0 < di["fps"] < args.spec_fps_min:
-        spec.append(f"帧率 {di['fps']}fps < {args.spec_fps_min}fps")
-    if 0 < di["kbps"] < args.spec_kbps_min:
-        spec.append(f"码率 {di['kbps']}kbps < {args.spec_kbps_min}kbps")
+    if not args.no_spec:
+        if (di["w"], di["h"]) != (args.spec_w, args.spec_h):
+            spec.append(f"分辨率 {di['w']}x{di['h']} ≠ {args.spec_w}x{args.spec_h}")
+        if 0 < di["fps"] < args.spec_fps_min:
+            spec.append(f"帧率 {di['fps']}fps < {args.spec_fps_min}fps")
+        if 0 < di["kbps"] < args.spec_kbps_min:
+            spec.append(f"码率 {di['kbps']}kbps < {args.spec_kbps_min}kbps")
 
     ok = not reasons and not spec
     print("\n— 判定 —")
-    if spec:
+    if args.no_spec:
+        print("  规格：跳过（--no-spec：中间态尚未落交付规格，由规整后的最终验收负责）")
+    elif spec:
         print("  规格：✗ " + "；".join(spec))
     else:
         print("  规格：✓ 符合交付硬规范")
@@ -473,6 +492,7 @@ def main() -> int:
            "sharp_raw": round(sr, 2), "sharp_back": round(sb, 2),
            "sharp_gain": round(gain, 3), "spec_problems": spec, "reasons": reasons,
            "verdict": "PASS" if ok else "FAIL",
+           "spec_skipped": bool(args.no_spec),
            # r9（DeepSeek）：同码不同因要可机读——阶段与 UNVERIFIED 原因随 JSON 走
            "phase": _PHASE, "unverified_reason": None}
     _dump_json(args, out)
