@@ -50,6 +50,10 @@ def main():
     ap.add_argument("--guidance-scale", type=float, default=1.0)
     ap.add_argument("--fps-out", type=float, default=0.0)
     ap.add_argument("--python", default=sys.executable, help="跑 lipsync_shot.py 的解释器")
+    ap.add_argument("--skip-existing", dest="skip_existing", action="store_true", default=True,
+                    help="产物已存在即跳过（默认开，断点续跑）")
+    ap.add_argument("--no-skip-existing", dest="skip_existing", action="store_false",
+                    help="强制重跑全部镜头")
     args = ap.parse_args()
 
     root = Path(args.root)
@@ -68,6 +72,12 @@ def main():
             audio = root / audio
         out = outdir / f"{shot}_lip.mp4"
 
+        # 断点续跑：产物已在且非空就跳过（单镜 5~10 分钟 GPU，重跑代价高）
+        if args.skip_existing and out.exists() and out.stat().st_size > 0:
+            print(f"[{i}/{len(lst)}] {shot}  产物已存在，跳过：{out.name}")
+            ok.append(shot)
+            continue
+
         print("=" * 68)
         print(f"[{i}/{len(lst)}] {shot}  {video.name} + {audio.name}")
         cmd = [args.python, str(SHOT),
@@ -85,7 +95,7 @@ def main():
     print("=" * 68)
     print(f"完成：成功 {len(ok)}/{len(lst)}")
     if ok:
-        print("  成功：", ", ".join(ok))
+        print("  成功：", ", ".join(map(str, ok)))
     if fail:
         print("  失败：", ", ".join(f"{s}(code={c})" for s, c in fail))
         print("  → 若失败原因是 'Face not detected'：该角色人脸检测器认不出"
