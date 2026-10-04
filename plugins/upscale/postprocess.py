@@ -9,14 +9,24 @@
 
     抽帧超分(upscale.py, provider 由环境变量选)
       → sr-check 空放大验收（fail-closed：PSNR 判空放大即中止，绝不进成片）
-      → erase-text 伪字擦除（1080p 上检测，比低分辨率准）
       → 规整交付规格（scale=1080:1920 + 码率保障）
+      → erase-text 伪字擦除（**在 1080p 上检测**，比超分中间态快 1.78 倍且更准）
+      → 规格复检（擦字后重编码，须再验一次规格）
       → 旧交付版自动备份（`_v1_backup/`，不覆盖丢历史）
+
+═══ 为什么擦字必须放在规整**之后**（2026-10-04 事故固化）═══
+原顺序是「超分 → 擦字 → 规整」，擦字吃的是 x4 中间态 **1440×2560**。
+实测：s03（150 帧 / 5 秒）在 1440×2560 上跑 PP-OCRv5 全 CPU 检测
+**25 分钟未完成**，单核占用仅 6%；21 段共 1792 帧，按此速率需数小时——
+出片瓶颈已从 GPU 超分转移到 CPU 擦字。
+面积比 1440×2560 / 1080×1920 = 1.78 倍，缩到交付规格后再检测
+**快约 1.78 倍**；且本脚本原注释本就写着"1080p 上检测，比低分辨率准"——
+即**原顺序与自己的设计意图相矛盾**。今起固定为「先规整、后擦字」。
 
 ═══ 用法（路径与段清单全部参数化，能力零内容）═══
     python postprocess.py --raw-dir <项目根>/成片/<集> --segments s01 s02
     python postprocess.py --raw-dir <...> --final-dir <...> --suffix-raw _raw.mp4
-    python postprocess.py --raw-dir <...> --skip-erase        # 只超分+验收
+    python postprocess.py --raw-dir <...> --skip-erase        # 只超分+验收+规整
 
 环境变量（provider 选型，见 upscale.py 头注）：
     UPSCALE_PROVIDER=ncnn  UPSCALE_BIN=<ncnn exe>  UPSCALE_MODEL=<模型名>
@@ -192,7 +202,7 @@ def main() -> int:
         work.mkdir(parents=True, exist_ok=True)
         final = final_dir / f"{stem}{a.suffix_final}"
         if final.exists() and not a.force:
-            # 断点续跑：最终交付件已在 ⇒ 该段全链路（超分→验收→擦字→规整→体检）
+            # 断点续跑：最终交付件已在 ⇒ 该段全链路（超分→验收→规整→擦字→体检）
             # 都已走过，直接跳过。没有这个的话，长跑中途被杀一次，
             # 重启就要把前面所有段重烧一遍 GPU（2026-10-03 实测 s01 已成品仍被重跑）。
             print(f"[{stem}] ✓ 交付件已存在，跳过（--force 可强制重做）", flush=True)
@@ -218,26 +228,30 @@ def main() -> int:
             print(f"[{stem}] sr-check：{check.strip().splitlines()[-1] if check.strip() else '(无输出)'}",
                   flush=True)
 
-            # 3) 伪字擦除（1080p/1440p 上检测；无文字时输出≈输入）
-            erased = work / f"{stem}_erase.mp4"
-            if a.skip_erase:
-                shutil.copy2(sr, erased)
-                print(f"[{stem}] 擦字跳过（--skip-erase）", flush=True)
-            elif erased.exists():
-                print(f"[{stem}] ↷ 擦字产物已存在，跳过擦字", flush=True)
-            else:
-                sh([PY_VSR, ERASE_PY, "--video", sr, "--out", erased])
-
-            # 4) 规整交付规格（缩到 1080x1920 + 码率保障）——final 已在循环开头定义
+            # 3) 规整交付规格（缩到 1080x1920 + 码率保障）——final 已在循环开头定义
+            #    ⚠ 必须排在擦字**之前**：擦字在上游会吃 x4 中间态 1440x2560，
+            #      检测耗时是 1080p 的 1.78 倍（2026-10-04 实测：150 帧跑 25 分钟未完）。
             std = work / f"{stem}_std.mp4"
-            sh([FFMPEG, "-y", "-i", erased, "-vf",
+            sh([FFMPEG, "-y", "-i", sr, "-vf",
                 f"scale={SPEC_W}:{SPEC_H}:flags=lanczos",
                 "-r", str(a.fps), "-c:v", "libx264", "-b:v", "12M",
                 "-pix_fmt", "yuv420p", "-movflags", "+faststart", std])
 
-            # 5) **最终规格体检** —— 1080x1920/30fps/5500kbps 只在**规整后**查，
-            #    放超分之后查只可能 FAIL（中间态 1440x2560），见 verify_final 头注。
-            rep = verify_report(std)   # 带 spec_version：验收记录可追溯用的哪套阈值
+            # 4) 伪字擦除（**在 1080p 交付规格上检测**；无文字时输出≈输入）
+            #    断点续跑：擦字产物已存在则跳过（长跑被杀重启不重烧 CPU）
+            deliver = work / f"{stem}_erase.mp4"
+            if a.skip_erase:
+                shutil.copy2(std, deliver)
+                print(f"[{stem}] 擦字跳过（--skip-erase）", flush=True)
+            elif deliver.exists():
+                print(f"[{stem}] ↷ 擦字产物已存在，跳过擦字", flush=True)
+            else:
+                sh([PY_VSR, ERASE_PY, "--video", std, "--out", deliver])
+
+            # 5) **最终规格体检** —— 1080x1920/30fps/5500kbps 在**擦字后**查：
+            #    擦字会重编码，规格可能被动过（码率/帧率），故必须查在这之后。
+            #    （sr-check 在步骤 2 只判画质，见 verify_final 头注）
+            rep = verify_report(deliver)   # 带 spec_version：验收记录可追溯用的哪套阈值
             bad = rep["problems"]
             if bad:
                 raise RuntimeError("规整后规格不达标：" + "；".join(bad)
@@ -249,7 +263,7 @@ def main() -> int:
             if final.exists():
                 backup.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(final, backup / final.name)
-            shutil.copy2(std, final)
+            shutil.copy2(deliver, final)
 
             print(f"[{stem}] 完成（{time.time()-t0:.0f}s）→ {final.name}", flush=True)
             ok.append(stem)
