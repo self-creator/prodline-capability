@@ -27,6 +27,11 @@
     python postprocess.py --raw-dir <项目根>/成片/<集> --segments s01 s02
     python postprocess.py --raw-dir <...> --final-dir <...> --suffix-raw _raw.mp4
     python postprocess.py --raw-dir <...> --skip-erase        # 只超分+验收+规整
+    python postprocess.py --raw-dir <...> --erase-sample 2    # 擦字隔帧检测（更快）
+
+性能备注（2026-10-04 实测定量）：擦字用 PP-OCRv5 **mobile** 检测器（`--fast-det`），
+server 版在 CPU 上 ~10 秒/帧、单核占用 5%，是出片瓶颈；且喂 1080p 与 1440x2560
+耗时一样（检测器内部固定缩放），**缩小尺寸不提速**。
 
 环境变量（provider 选型，见 upscale.py 头注）：
     UPSCALE_PROVIDER=ncnn  UPSCALE_BIN=<ncnn exe>  UPSCALE_MODEL=<模型名>
@@ -173,6 +178,8 @@ def main() -> int:
     ap.add_argument("--tile", type=int, default=384)
     ap.add_argument("--fps", type=float, default=30.0)
     ap.add_argument("--skip-erase", action="store_true", help="跳过擦字步（默认开启）")
+    ap.add_argument("--erase-sample", type=int, default=1,
+                    help="擦字检测采样步长（>1 隔帧检测，线性提速；默认 1=逐帧）")
     ap.add_argument("--keep-work", action="store_true", help="保留中间产物目录")
     ap.add_argument("--force", action="store_true", help="交付件已存在也强制重做（默认断点续跑：存在即跳过）")
     a = ap.parse_args()
@@ -195,6 +202,7 @@ def main() -> int:
     print(f"[postprocess] {len(raws)} 段  provider={provider}  scale=x{a.scale}", flush=True)
 
     ok, fail = [], []
+    skipped, rebuilt = [], []          # 跳过（交付件体检通过）/ 重做（旧交付件体检不过）
     for raw in raws:
         stem = raw.name[: -len(a.suffix_raw)]
         t0 = time.time()
@@ -202,12 +210,25 @@ def main() -> int:
         work.mkdir(parents=True, exist_ok=True)
         final = final_dir / f"{stem}{a.suffix_final}"
         if final.exists() and not a.force:
-            # 断点续跑：最终交付件已在 ⇒ 该段全链路（超分→验收→规整→擦字→体检）
-            # 都已走过，直接跳过。没有这个的话，长跑中途被杀一次，
-            # 重启就要把前面所有段重烧一遍 GPU（2026-10-03 实测 s01 已成品仍被重跑）。
-            print(f"[{stem}] ✓ 交付件已存在，跳过（--force 可强制重做）", flush=True)
-            ok.append(stem)
-            continue
+            # 断点续跑：最终交付件已在 ⇒ 该段全链路（超分→验收→规整→擦字→体检）都已走过。
+            # 没有这个的话，长跑中途被杀一次，重启就要把前面所有段重烧一遍 GPU（2026-10-03 实测）。
+            #
+            # ⚠ 2026-10-04 修：旧判据是"final 在 ⇒ 全链路都走过"，**不重新校验该文件**——
+            #   中断留下的半截文件、被否决的旧版本都会被当成品一路带下去。
+            #   现在必须重跑体检（规格 + 有限帧率 + 码率 + 可读时长），过了才算跳过，不过就重做。
+            try:
+                rep = verify_report(final)
+                dur = duration_of(final)
+            except Exception as e:                                     # ffprobe 读不出 ⇒ 当半截
+                rep, dur = {"problems": [f"体检读不出：{e}"]}, 0.0
+            if not rep["problems"] and dur > 0.05:
+                print(f"[{stem}] ✓ 交付件已存在且体检通过（{dur:.2f}s），跳过"
+                      f"（--force 可强制重做）", flush=True)
+                skipped.append(stem)
+                continue
+            print(f"[{stem}] ✗ 已存在的交付件体检不过（{('；'.join(rep['problems']))[:200]}；"
+                  f"dur={dur:.2f}s）→ 视为半截/旧版本，重做", flush=True)
+            rebuilt.append(stem)
         try:
             # 1) 真超分（upscale.py，provider 环境变量透传）
             sr = work / f"{stem}_sr.mp4"
@@ -239,6 +260,11 @@ def main() -> int:
 
             # 4) 伪字擦除（**在 1080p 交付规格上检测**；无文字时输出≈输入）
             #    断点续跑：擦字产物已存在则跳过（长跑被杀重启不重烧 CPU）
+            #    ⚠ 必须带 --fast-det：PP-OCRv5_server 是大模型，CPU 上实测 ~10 秒/帧、
+            #      单核占用仅 5%（2026-10-04 实测定量）。本来以为"缩到 1080p 会快 1.78 倍"
+            #      —— **实测推翻**：检测器内部会把输入缩放到固定尺寸，与喂进去的分辨率无关，
+            #      1080p 与 1440x2560 耗时几乎一样。真瓶颈是 server 模型本身，
+            #      mobile 版（--fast-det）才是有效提速手段；对"检测有无幻觉乱码"这个粗判足够。
             deliver = work / f"{stem}_erase.mp4"
             if a.skip_erase:
                 shutil.copy2(std, deliver)
@@ -246,7 +272,10 @@ def main() -> int:
             elif deliver.exists():
                 print(f"[{stem}] ↷ 擦字产物已存在，跳过擦字", flush=True)
             else:
-                sh([PY_VSR, ERASE_PY, "--video", std, "--out", deliver])
+                erase_cmd = [PY_VSR, ERASE_PY, "--video", std, "--out", deliver, "--fast-det"]
+                if a.erase_sample > 1:
+                    erase_cmd += ["--sample", str(a.erase_sample)]
+                sh(erase_cmd)
 
             # 5) **最终规格体检** —— 1080x1920/30fps/5500kbps 在**擦字后**查：
             #    擦字会重编码，规格可能被动过（码率/帧率），故必须查在这之后。
@@ -277,8 +306,14 @@ def main() -> int:
             if not a.keep_work and stem not in fail:
                 shutil.rmtree(work, ignore_errors=True)
 
-    print(f"[postprocess] 成功 {len(ok)} 失败 {len(fail)}"
+    print(f"[postprocess] 成功 {len(ok)} 跳过 {len(skipped)}（其中重做旧件 {len(rebuilt)}） 失败 {len(fail)}"
           + (f" 失败段={fail}" if fail else ""), flush=True)
+    # 机读摘要：Java 侧读它断言"真做了活"，并把 skipped 数记进台账。
+    # ★ 2026-10-04：脚本把"交付件已存在，跳过"计入 ok ⇒ exit 0 既可能是真做了 12 段，
+    #   也可能是 12 段全跳过（零工作量）。退出码单独一个判据不够，必须有机读计数。
+    print("[postprocess] SUMMARY " + json.dumps(
+        {"segments": len(raws), "produced": len(ok), "skipped": len(skipped),
+         "rebuilt": len(rebuilt), "failed": len(fail)}, ensure_ascii=False), flush=True)
     return 0 if not fail else 2
 
 

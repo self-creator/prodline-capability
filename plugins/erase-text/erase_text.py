@@ -58,6 +58,11 @@ LAMA_DIR = os.path.join(VSR, "backend", "models", "big-lama")
 LAMA_LARGE = os.path.join(LAMA_DIR, "big-lama.pt")
 LAMA_PARTS = [os.path.join(LAMA_DIR, f"big-lama_{i}.pt") for i in range(1, 6)]
 
+# ── LAMA 局部修复参数（2026-10-04 性能修复）──
+# 只对 mask 包围盒做前向：整幅 1080x1920 CPU 前向 ~60 秒/帧，包围盒可缩 10~50 倍。
+INPAINT_BOX_PAD = 48      # 包围盒外扩像素：给 LAMA 足够的上下文推断纹理
+INPAINT_FEATHER = 5.0     # 贴回时 mask 边缘高斯羽化半径：消除接缝色差
+
 # 候选 ffmpeg（本机实测：ffmpeg8-shared 启动即静默退出，不可用）
 FFMPEG_CANDS = [
     _proj_mod().SOFT.as_posix() + r"/ffmpeg/ffmpeg.exe",
@@ -273,14 +278,44 @@ def load_inpaint(device="cpu"):
 
 
 def inpaint_one(model, dev, prep, bgr, mask):
+    """对 mask 区域做 LAMA 修复。
+
+    ⚠ 只对 **mask 包围盒（含外扩）** 做前向，不再送整幅图（2026-10-04 性能修复）。
+    背景：LAMA 是 FC 全卷积，计算量正比像素数。原先送 1080x1920（207 万像素）
+    单帧 CPU 前向实测 **~60 秒**，s03 单段修复要 40 分钟、21 段 10 小时以上——
+    而 mask 实际只覆盖几个文字框（通常几百 x 几百像素）。
+    裁包围盒后面积缩 10~50 倍，耗时同比例下降；贴回时对边缘做少量羽化，
+    避免接缝（LAMA 输出与周围像素在边界处可能有轻微色差）。
+    """
     import torch
     h, w = bgr.shape[:2]
-    img_t, mask_t = prep(bgr, mask, dev)
+    # 1) 求 mask 包围盒（mask 为 0/255 uint8）
+    ys, xs = np.nonzero(mask)
+    if ys.size == 0:
+        return bgr
+    pad = INPAINT_BOX_PAD           # 外扩：给 LAMA 足够的上下文
+    y0 = max(0, int(ys.min()) - pad)
+    y1 = min(h, int(ys.max()) + 1 + pad)
+    x0 = max(0, int(xs.min()) - pad)
+    x1 = min(w, int(xs.max()) + 1 + pad)
+    crop = bgr[y0:y1, x0:x1]
+    cmask = mask[y0:y1, x0:x1]
+
+    # 2) 局部前向（输入尺寸从整幅降到包围盒）
+    img_t, mask_t = prep(crop, cmask, dev)
     with torch.inference_mode():
         out = model(img_t, mask_t)
         res = out[0].permute(1, 2, 0).detach().cpu().numpy()
-    res = np.clip(res * 255, 0, 255).astype("uint8")
-    return res[:h, :w]
+    res = np.clip(res * 255, 0, 255).astype("uint8")[: crop.shape[0], : crop.shape[1]]
+
+    # 3) 贴回：仅把 mask（含少量羽化）区域写回，框外保持原像素
+    out_img = bgr.copy()
+    region = out_img[y0:y1, x0:x1]
+    alpha = cv2.GaussianBlur((cmask > 0).astype(np.float32), (0, 0),
+                             INPAINT_FEATHER).clip(0, 1)[..., None]
+    region[:] = (res.astype(np.float32) * alpha
+                 + region.astype(np.float32) * (1 - alpha)).astype("uint8")
+    return out_img
 
 
 def main():

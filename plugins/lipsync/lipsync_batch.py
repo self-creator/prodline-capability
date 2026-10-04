@@ -14,6 +14,8 @@
 用法：
   python lipsync_batch.py --list 口型清单.json [--root <项目根>]
       [--model 1.6] [--steps 20] [--guidance-scale 1.0] [--fps-out 30]
+
+退出码：0 = 全部镜头有产物（允许"体检通过后跳过"）｜2 = 有镜头失败。
 """
 
 
@@ -39,8 +41,28 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SHOT = HERE / "lipsync_shot.py"
 
+# 断点续跑的最低体检线：小于这个字节数的 mp4 不可能是可用产物（半截文件/0 字节）
+MIN_PRODUCT_BYTES = 1024
 
-def main():
+
+def probe_duration(p: Path) -> float:
+    """产物时长（秒）；读不到返回 0.0。
+
+    ⚠ 为什么断点续跑不能只看"文件存在且非空"（2026-10-04）：
+      上一轮被杀/失败的半截 mp4 也会存在且非空 ⇒ 直接被计入 ok，
+      台账每关 PASS，成片里那条口型是坏的。存在还不够，得**验它是个能读的片子**。
+    """
+    try:
+        r = subprocess.run([str(_proj_mod().FFPROBE), "-v", "error", "-show_entries",
+                            "format=duration", "-of", "default=nw=1:nk=1", str(p)],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=120)
+        return float((r.stdout or "").strip() or 0)
+    except Exception:
+        return 0.0
+
+
+def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--list", required=True, help="口型任务清单 JSON")
     ap.add_argument("--root", default=str(_proj_mod().PROJ))
@@ -51,7 +73,7 @@ def main():
     ap.add_argument("--fps-out", type=float, default=0.0)
     ap.add_argument("--python", default=sys.executable, help="跑 lipsync_shot.py 的解释器")
     ap.add_argument("--skip-existing", dest="skip_existing", action="store_true", default=True,
-                    help="产物已存在即跳过（默认开，断点续跑）")
+                    help="产物已存在**且体检通过**才跳过（默认开，断点续跑）")
     ap.add_argument("--no-skip-existing", dest="skip_existing", action="store_false",
                     help="强制重跑全部镜头")
     args = ap.parse_args()
@@ -61,7 +83,7 @@ def main():
     outdir = Path(args.outdir) if args.outdir else (root / "成片" / "_lipsync")
     outdir.mkdir(parents=True, exist_ok=True)
 
-    ok, fail = [], []
+    ok, fail, skipped = [], [], []
     for i, item in enumerate(lst, 1):
         shot = item["shot"]
         video = Path(item["video"])
@@ -72,11 +94,17 @@ def main():
             audio = root / audio
         out = outdir / f"{shot}_lip.mp4"
 
-        # 断点续跑：产物已在且非空就跳过（单镜 5~10 分钟 GPU，重跑代价高）
-        if args.skip_existing and out.exists() and out.stat().st_size > 0:
-            print(f"[{i}/{len(lst)}] {shot}  产物已存在，跳过：{out.name}")
-            ok.append(shot)
-            continue
+        # 断点续跑：产物已在**且通过体检**（非空 + 时长可读）才跳过（单镜 5~10 分钟 GPU，重跑代价高）。
+        # ★ 单独计 skipped，不再混进 ok（否则"12 段全跳过"和"12 段真做了"在台账里长得一样）。
+        if args.skip_existing and out.exists():
+            size = out.stat().st_size
+            dur = probe_duration(out)
+            if size >= MIN_PRODUCT_BYTES and dur > 0.05:
+                print(f"[{i}/{len(lst)}] {shot}  产物已存在且体检通过（{size / 1024:.0f}KB/{dur:.2f}s），跳过")
+                skipped.append(shot)
+                continue
+            print(f"[{i}/{len(lst)}] {shot}  ⚠ 已有产物没通过体检（size={size}B, dur={dur:.2f}s）"
+                  f"→ 视为半截/废件，重做")
 
         print("=" * 68)
         print(f"[{i}/{len(lst)}] {shot}  {video.name} + {audio.name}")
@@ -87,21 +115,30 @@ def main():
         if args.fps_out:
             cmd += ["--fps-out", str(args.fps_out)]
         r = subprocess.run(cmd)
-        if r.returncode == 0 and out.exists():
+        if r.returncode == 0 and out.exists() and out.stat().st_size >= MIN_PRODUCT_BYTES:
             ok.append(shot)
         else:
             fail.append((shot, r.returncode))
 
     print("=" * 68)
-    print(f"完成：成功 {len(ok)}/{len(lst)}")
+    print(f"完成：产出 {len(ok)} / 跳过 {len(skipped)} / 失败 {len(fail)}（清单 {len(lst)} 条）")
     if ok:
         print("  成功：", ", ".join(map(str, ok)))
+    if skipped:
+        print("  跳过（已存在且体检通过）：", ", ".join(map(str, skipped)))
     if fail:
         print("  失败：", ", ".join(f"{s}(code={c})" for s, c in fail))
         print("  → 若失败原因是 'Face not detected'：该角色人脸检测器认不出"
               "（毛绒/兽类卡通常见），改用别的口型方案。")
     print(f"输出目录：{outdir}")
+    # 机读摘要：Java 侧读它记账，并断言"清单长度 = 产出+跳过+失败"。
+    # ★ 旧脚本**既无 return 也无 sys.exit** ⇒ 全镜失败（成功 0/9）退出码仍是 0，
+    #   而 Java 侧唯一判据就是 o.code() != 0 ⇒ lipsync.batch 永远 PASS。
+    print("[lipsync_batch] SUMMARY " + json.dumps(
+        {"total": len(lst), "produced": len(ok), "skipped": len(skipped), "failed": len(fail)},
+        ensure_ascii=False), flush=True)
+    return 0 if not fail else 2
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
