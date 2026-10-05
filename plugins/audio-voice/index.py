@@ -25,6 +25,7 @@ COMMANDS = [
     ("seed-guard", "seed_voice_guard.py", [], "种子音守卫"),
     ("bgm", "fetch_bgm.py", [], "取用 BGM"),
     ("tts-models", "fetch_tts_models.py", [], "拉取 TTS 模型"),
+    ("voice-rigid-synth", "synth_rigid.py", [], "刚性时间轴合成：按镜窗约束压窗+防跨镜重叠（EP01 实证逻辑抽离）"),
 ]
 
 
