@@ -131,12 +131,14 @@ def _run_realesrgan(indir: Path, outdir: Path, py: str, model: str, scale: int,
 
 def _run_ncnn(indir: Path, outdir: Path, binp: str, model: str, scale: int) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
-    for f in sorted(indir.glob("f_*.png")):
-        cmd = [binp, "-i", str(f), "-o", str(outdir / f.name),
-               "-n", model, "-s", str(scale)]
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if r.returncode != 0:
-            raise RuntimeError(f"ncnn 超分失败（{f.name}）：{(r.stderr or '').strip()[:300]}")
+    # ★ 2026-10-10 逐帧调 exe → 目录批量：原逐帧模式每次调用含进程启动开销，实测 ~4.9s/帧；
+    #   批量目录模式实测 ~3.0s/帧（576x1024 → x4，Vulkan）。输出文件名与输入一致（f_*.png），
+    #   下游帧数校验逻辑不变。失败 fail-closed。
+    cmd = [binp, "-i", str(indir), "-o", str(outdir),
+           "-n", model, "-s", str(scale)]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        raise RuntimeError(f"ncnn 超分失败：{(r.stderr or '').strip()[:300]}")
 
 
 # ─── comfy provider（2026-10-01 实测接线；链路与 Temp/sr_gan.py 逐字段一致）───
