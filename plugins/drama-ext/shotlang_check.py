@@ -366,11 +366,85 @@ def digest(detail, source_name):
     return "\n".join(out)
 
 
+# ── W2-1 digest 自动进料：条目落盘 _inbox/ + 签名计数（W2-2 升级判据） ──
+#
+# 设计纪律：
+# ① 机器只写 _inbox/ 草稿区，永不直接改 gen-*.md（回注永远留人工闸，防单部片过拟合）；
+# ② 去重三层——同轮自检（kind+msg 精确）、跨轮（inbox 已有同 kind+msg）、已回注
+#    （gen-*.md 方法论/条目段已含同 kind 文本）；
+# ③ 签名 = 判据编号+名称（如 "H4-疑似示例污染"），同签名跨源（不同分镜文件）累计 ≥2
+#    即 W2-2 的升 [规律] 候选——单部片内同判据连发只算一次（防一次坏产出刷爆计数）。
+
+def _dedupe_keys(*texts: str) -> set[str]:
+    keys: set[str] = set()
+    # msg 收到行尾（容忍尾部 <!-- src:... --> 注释）；键必须含完整 msg，否则跨轮去重失效
+    pat = re.compile(r"- \[(?:FAIL|WARN)·单例\] (\S+?) · ([^：]+)：(.+?)(?:\s+<!--|$)", re.M)
+    for t in texts:
+        for m in pat.finditer(t):
+            keys.add(f"{m.group(1)}|{m.group(2).strip()}：{m.group(3).strip()}")
+    return keys
+
+
+def _norm_sig(kind: str) -> str:
+    return re.sub(r"^([A-K]\d+)-", r"\1·", kind)  # "H4-疑似示例污染" → 稳定签名
+
+
+def store_digest(detail: dict, source_name: str, knowledge_dir: Path) -> dict:
+    """digest 条目写入 knowledge/_inbox/<layer>.md 草稿区，签名计数写 _inbox/stats.json。"""
+    inbox = knowledge_dir / "_inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    stats_p = inbox / "stats.json"
+    stats: dict = json.loads(stats_p.read_text(encoding="utf-8")) if stats_p.exists() else {}
+
+    items: list[tuple[str, str, str, str]] = []  # (layer, kind_tag, kind, msg)
+    for kind_tag, key in (("FAIL", "fails"), ("WARN", "warns")):
+        for sid, kind, msg in detail.get(key, []):
+            items.append((_LAYER_OF.get(kind[:1], "gen-cam"), kind_tag, kind, f"{sid}：{msg}"))
+
+    seen: set[str] = set()
+    added: dict[str, list[str]] = {}
+    skipped = {"self": 0, "inbox": 0, "absorbed": 0}
+    for layer, kind_tag, kind, msg in items:
+        dk = f"{kind}|{msg}"
+        if dk in seen:
+            skipped["self"] += 1
+            continue
+        seen.add(dk)
+        target_md = knowledge_dir / f"{layer}.md"
+        inbox_md = inbox / f"{layer}.md"
+        inbox_keys = _dedupe_keys(inbox_md.read_text(encoding="utf-8")) if inbox_md.exists() else set()
+        target_keys = _dedupe_keys(target_md.read_text(encoding="utf-8")) if target_md.exists() else set()
+        if dk in inbox_keys:
+            skipped["inbox"] += 1
+        elif dk in target_keys:
+            skipped["absorbed"] += 1  # 已回注进 gen-*.md：不再进草稿区
+        else:
+            added.setdefault(layer, []).append(f"- [{kind_tag}·单例] {kind} · {msg}")
+            with inbox_md.open("a", encoding="utf-8") as f:
+                f.write(f"- [{kind_tag}·单例] {kind} · {msg}  <!-- src:{source_name} {date.today().isoformat()} -->\n")
+
+    for layer, kind, msg in ((l, k, m) for l, _, k, m in items):
+        sig = _norm_sig(kind)
+        e = stats.setdefault(sig, {"count": 0, "sources": [], "layers": [], "last": ""})
+        if source_name not in e["sources"]:
+            e["count"] += 1                       # 跨源才计数（单源连发不刷数）
+            e["sources"].append(source_name)
+        if layer not in e["layers"]:
+            e["layers"].append(layer)
+        e["last"] = f"{kind} · {msg[:120]}"
+    stats_p.write_text(json.dumps(stats, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    return {"stored": sum(len(v) for v in added.values()), "by_layer": {k: len(v) for k, v in added.items()},
+            "skipped": skipped, "stats_file": str(stats_p)}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--storyboard", required=True)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--digest", action="store_true", help="输出经验库进料条目（gen-*.md 候选）")
+    ap.add_argument("--store", metavar="KNOWLEDGE_DIR",
+                    help="W2-1 自动进料：digest 条目落盘 KNOWLEDGE_DIR/_inbox/（去重+签名计数），机器不改 gen-*.md")
     a = ap.parse_args()
 
     p = Path(a.storyboard)
@@ -393,6 +467,15 @@ def main():
                           f"共 {len(detail['rows'])} 镜，cam 覆盖 "
                           f"{sum(1 for r in detail['rows'] if r['move'])}/{len(detail['rows'])}，"
                           f"blocking 覆盖 {sum(1 for r in detail['rows'] if r['has_blocking'])}/{len(detail['rows'])}")
+    if a.store:
+        store_info = store_digest(detail if not why else {"fails": [], "warns": []}, p.stem, Path(a.store))
+        if a.json:
+            out["digest_store"] = store_info
+            print(json.dumps(out, ensure_ascii=False, indent=1))
+        else:
+            print(f"digest 进料：新增 {store_info['stored']} 条（{store_info['by_layer']}），"
+                  f"去重跳过 {store_info['skipped']}，签名计数 {store_info['stats_file']}")
+        sys.exit(0)
     if a.digest:
         print(digest(detail if not why else {"fails": [], "warns": []}, p.stem))
     elif a.json:

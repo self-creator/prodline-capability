@@ -20,6 +20,10 @@
 | `faceless` | `faceless_rule.py` | 无脸角色：**生成声明 / 给历史 L3 报告补判**（新数据已走 L3 原生 SKIP 通道） |
 | `text-shield` | `textshield.py` | 剧情文字保护：登记与核对保护区（**擦字侧已原生接入** `erase-text`） |
 | `style-state` | `stylestate.py` | 画风态注册与台账校验 |
+| `shotlang_check --store` | `shotlang_check.py` | 分镜语言门禁 + **W2-1 digest 自动进料**：FAIL/WARN 落盘 `knowledge/directing/_inbox/`（三层去重 + 跨源签名计数），机器不改 gen-*.md |
+| `accept_loop` | `accept_loop.py` | W1 半人工验收回环：classify（FAIL 三档）/ pack（HTML 决策包）/ fix（A 档，--experimental 门）/ order（B 档重出工单）/ waive（翻转留痕 `_flips.jsonl`） |
+| `evolve` | `evolve.py` | W2-2 置信度升级：status（签名跨源计数，≥2 升[规律]候选）/ propose（回注 unified diff 预览，**只预览不落地**，人工闸） |
+| `accept_dashboard` | `accept_dashboard.py` | W2-3 门槛回归看板：gen 一次通过率 / 人判翻转率 / 门禁误报率（>15% 告警）+ digest 热度，HTML 输出 |
 | `parallax` | `parallax.py` | 静帧 → **多层视差 + 真实镜头轨迹**视频（漫剧主力形态；单层一律拒收） |
 | `accept-loop` | `accept_loop.py` | 半人工验收回环（复盘方案 W1）：验收单 FAIL 分 A/B/C 三档 + HTML 决策包 + 重出工单 + 豁免留痕。A 档帧移已实测证伪（gate 不线性响应），`fix --apply` 需 `--experimental` |
 
