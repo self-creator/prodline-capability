@@ -107,6 +107,26 @@ def _provider() -> str:
     return (os.environ.get("UPSCALE_PROVIDER") or "none").strip().lower()
 
 
+def _src_fps(path: Path, ffprobe: Path) -> float:
+    """探测源视频帧率（r_frame_rate）；失败/异常返回 0（调用方兜底）。
+
+    ★ 2026-10-10 修复：--fps 帮助文本一直写着「0=沿用源」，实现却只是不传
+    -framerate ⇒ ffmpeg image2 序列默认 25fps。源 24fps 的 2047 帧被按 25fps
+    合帧 ⇒ 视频轨 81.9s vs 音频轨 85.3s，**音画错位 3.4s**（EP01 实跑踩中）。
+    """
+    r = subprocess.run([str(ffprobe), "-v", "error", "-select_streams", "v:0",
+                        "-show_entries", "stream=r_frame_rate",
+                        "-of", "default=nw=1:nk=1", str(path)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        num, den = r.stdout.strip().split("/")
+        den_f = float(den)
+        f = float(num) / den_f if den_f else 0.0
+        return f if 1.0 <= f <= 240.0 else 0.0
+    except Exception:
+        return 0.0
+
+
 def _frames(src: Path, ffm: Path, tmp: Path) -> int:
     cmd = [str(ffm), "-v", "error", "-i", str(src),
            "-vsync", "0", str(tmp / "f_%06d.png")]
@@ -547,12 +567,19 @@ def main() -> int:
         if args.temporal_blend and args.temporal_blend > 1:
             k = args.temporal_blend
             chain.append(f"tmix=frames={k}:weights=" + " ".join(["1"] * k))
+        ffp = Path(str(_proj_mod().FFPROBE))
+        out_fps = args.fps
+        if out_fps <= 0:
+            out_fps = _src_fps(src, ffp) if ffp.exists() else 0.0
+            if out_fps > 0:
+                print(f"      合帧帧率：沿用源 {out_fps:g} fps", flush=True)
+            else:
+                out_fps = 25.0
+                print("[WARN] 源帧率探测失败，回退 25fps（音画时长可能错位，请核对）", file=sys.stderr)
         cmd = [str(ffm), "-v", "error", "-y"]
-        if args.fps > 0:
-            cmd += ["-framerate", f"{args.fps:g}"]
+        cmd += ["-framerate", f"{out_fps:g}"]
         cmd += ["-i", str(fo / "f_%06d.png")]
-        if args.fps > 0:
-            cmd += ["-r", f"{args.fps:g}"]
+        cmd += ["-r", f"{out_fps:g}"]
         cmd += ["-i", str(src), "-map", "0:v:0", "-map", "1:a:0?"]
         if chain:
             cmd += ["-vf", ",".join(chain)]
@@ -565,7 +592,6 @@ def main() -> int:
     print(f"[3/3] 输出 {out}（{out.stat().st_size / 1024 / 1024:.2f} MB）", flush=True)
     # 帧数校验只覆盖"抽帧→超分"是**半条链**（复核意见）：合帧后仍要核对时长，
     # 否则丢帧会一路静默到成片才暴露为音画错位。
-    ffp = Path(str(_proj_mod().FFPROBE))
     if ffp.exists():
         ds, do = _duration(src, ffp), _duration(out, ffp)
         if ds > 0 and do > 0:
