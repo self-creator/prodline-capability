@@ -395,7 +395,9 @@ def start_webui(mod, timeout: int) -> int:
         [str(exe), "--host", "127.0.0.1", "--port", "7860", "--workspace", str(mod.H3_ROOT)],
         cwd=str(mod.H3_ROOT), env=env,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        creationflags=DETACHED)
+        # CREATE_NO_WINDOW 双保险：h3-workbench.exe 是控制台程序，个别拉起路径下
+        # 即使 DETACHED 也会出控制台黑窗（2026-10-10 用户实测弹窗）
+        creationflags=DETACHED | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
     log(f"  WebUI 已 detached 启动 pid={p.pid} → 等待 /api/health（上限 {timeout}s）")
     for i in range(max(1, timeout // 5)):
         time.sleep(5)

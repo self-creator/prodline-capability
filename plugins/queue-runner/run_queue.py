@@ -180,11 +180,14 @@ def ensure_webui(timeout: int = 300, force: bool = False) -> bool:
     env["PYTHONPATH"] = str(H3_ROOT / "src")
     env["PATH"] = str(H3_ROOT / ".h3-workbench" / "bin") + os.pathsep + env.get("PATH", "")
     exe = H3_ROOT / ".venv" / "Scripts" / "h3-workbench.exe"
+    # CREATE_NO_WINDOW：h3-workbench.exe 是控制台程序，只加 NEW_PROCESS_GROUP
+    # 会继承父控制台弹黑窗（2026-10-10 用户实测弹窗）。NO_WINDOW 才真正无窗。
     subprocess.Popen([str(exe), "--host", "127.0.0.1", "--port", "7860",
                       "--workspace", str(H3_ROOT)],
                      cwd=str(H3_ROOT), env=env,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                     creationflags=(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                                    | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)))
     for i in range(max(1, timeout // 6)):
         time.sleep(6)
         if health_ok():
