@@ -21,6 +21,7 @@
 | `text-shield` | `textshield.py` | 剧情文字保护：登记与核对保护区（**擦字侧已原生接入** `erase-text`） |
 | `style-state` | `stylestate.py` | 画风态注册与台账校验 |
 | `parallax` | `parallax.py` | 静帧 → **多层视差 + 真实镜头轨迹**视频（漫剧主力形态；单层一律拒收） |
+| `accept-loop` | `accept_loop.py` | 半人工验收回环（复盘方案 W1）：验收单 FAIL 分 A/B/C 三档 + HTML 决策包 + 重出工单 + 豁免留痕。A 档帧移已实测证伪（gate 不线性响应），`fix --apply` 需 `--experimental` |
 
 `motion-scan` 需要 cv2/numpy → `index.py` 会切到 `proj.PYTHON_QC`（LatentSync venv）。
 其余四个是纯标准库，用当前解释器即可。
