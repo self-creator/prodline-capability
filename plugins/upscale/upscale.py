@@ -243,6 +243,87 @@ def _raise_bitrate(p: Path, ffm: Path, ffprobe: Path) -> None:
     tmp.replace(p)
 
 
+# ★ 2026-10-08 根因修复：ImageUpscaleWithModel 的 output 张量是**整个 batch 一次性在 CPU 上分配**
+#   （comfy/utils.py tiled_scale_multidim: output = empty([N, 3, H*4, W*4], device="cpu")），
+#   源 576x1024 x4 ⇒ 每帧约 113 MB(fp32)。EP01 合片 2047 帧 ⇒ 231 GB ⇒
+#   DefaultCPUAllocator 直接抛 "not enough memory: you tried to allocate 231814987776 bytes"。
+#   **这不是显存问题，是批帧数问题**（torch tile 只切 W/H，不切 N）。
+#   故：超过 COMFY_CHUNK 帧就必须按帧分段 —— 段内仍是同一条链路，段间无损 concat。
+DEFAULT_COMFY_CHUNK = 96    # 96 帧 ⇒ output 峰值约 11 GB + 余量（本机可用内存实测 ~41 GB）
+_SEG_TIMEOUT_BASE = 600     # 单段轮询上限（秒）
+
+
+def _comfy_count_frames(ffp: Path, src: Path) -> int:
+    """源视频帧数；读不到返回 0（由调用方决定 fail 还是跳过，不静默猜）。"""
+    if not ffp.exists():
+        return 0
+    r = subprocess.run([str(ffp), "-v", "error", "-select_streams", "v:0",
+                        "-count_frames", "-show_entries", "stream=nb_read_frames",
+                        "-of", "default=nw=1:nk=1", str(src)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        return int((r.stdout or "").strip())
+    except ValueError:
+        return 0
+
+
+def _comfy_submit_and_wait(url: str, wf: dict, timeout_sec: int) -> dict:
+    """提交**一段**超分工作流并轮询到完成。返回该 prompt 的 outputs。"""
+    try:
+        resp = _comfy_api(url, "/prompt", {"prompt": wf, "client_id": str(uuid.uuid4())})
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"工作流提交被拒 HTTP {e.code}：{e.read().decode('utf-8','ignore')[:400]}")
+    if resp.get("node_errors"):
+        raise RuntimeError(f"工作流校验失败：{json.dumps(resp['node_errors'])[:400]}")
+    pid = resp["prompt_id"]
+    print(f"      comfy prompt_id={pid}", flush=True)
+    t0 = time.time()
+    while True:
+        time.sleep(3)
+        try:
+            h = _comfy_api(url, f"/history/{pid}")
+        except Exception:
+            h = {}
+        if pid in h:
+            st = h[pid].get("status", {})
+            if not (st.get("completed") or st.get("status_str") == "success"):
+                raise RuntimeError(f"ComfyUI 执行失败：{st.get('status_str')}")
+            return h[pid].get("outputs", {})
+        if time.time() - t0 > timeout_sec:
+            raise RuntimeError(f"ComfyUI 执行超 {timeout_sec}s，按失败处理")
+        print(f"      …{time.time() - t0:.0f}s", flush=True)
+
+
+def _concat_videos(ffm: Path, segs, out: Path) -> None:
+    """按序拼接分段产物：先无损 concat（-c copy），失败再退回滤镜 concat（重编码）。"""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lst = out.with_suffix(".concat.txt")
+    lst.write_text("".join(f"file '{p.as_posix()}'\n" for p in segs), encoding="utf-8")
+    try:
+        r = subprocess.run([str(ffm), "-y", "-hide_banner", "-loglevel", "error",
+                            "-f", "concat", "-safe", "0", "-i", str(lst),
+                            "-c", "copy", str(out)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode == 0 and out.exists() and out.stat().st_size > 0:
+            lst.unlink(missing_ok=True)
+            return
+    except Exception:
+        pass
+    # 退回重编码拼接（各段封装/时间基不一致时才会走到这）
+    cmd = [str(ffm), "-y", "-hide_banner", "-loglevel", "error"]
+    for p in segs:
+        cmd += ["-i", str(p)]
+    cmd += ["-filter_complex",
+            "".join(f"[{i}:v:0]" for i in range(len(segs)))
+            + f"concat=n={len(segs)}:v=1:a=0[v]",
+            "-map", "[v]", "-c:v", "libx264", "-preset", "medium",
+            "-pix_fmt", "yuv420p", str(out)]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0 or not out.exists():
+        raise RuntimeError(f"分段拼接失败：{(r.stderr or '').strip()[:300]}")
+    lst.unlink(missing_ok=True)
+
+
 def _run_comfy(src: Path, out: Path, ffm: Path, ffp: Path,
                no_bitrate_guard: bool = False) -> None:
     url = (os.environ.get("UPSCALE_COMFY_URL") or "http://127.0.0.1:8188").rstrip("/")
@@ -265,58 +346,71 @@ def _run_comfy(src: Path, out: Path, ffm: Path, ffp: Path,
             f"先放权重再跑。")
     video = _comfy_pick_video(url, src.name, src)
 
-    # 1) 提交工作流（与实测脚本同链路：GAN x4 → lanczos 缩到目标）
+    # 1) 提交工作流（GAN x4 → lanczos 缩到目标）。
+    #    ★ 批帧数必须受控：ImageUpscaleWithModel 在 CPU 上按整个 batch 分配 output，
+    #      576x1024 x4 ⇒ 每帧 ~113 MB，2047 帧 = 231 GB（实踩 OOM）。故长片必须分段。
     fps = _probe_fps(ffp, src) or 24.0   # 读不到时退 24（H3 raw 标准帧率）
-    wf = {
-        "1": {"class_type": "VHS_LoadVideo", "inputs": {
-            "video": video, "force_rate": 0, "custom_width": 0, "custom_height": 0,
-            "frame_load_cap": 0, "skip_first_frames": 0, "select_every_nth": 1,
-            "format": "AnimateDiff"}},
-        "2": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": model}},
-        "3": {"class_type": "ImageUpscaleWithModel", "inputs": {
-            "upscale_model": ["2", 0], "image": ["1", 0]}},
-        "4": {"class_type": "ImageScale", "inputs": {
-            "image": ["3", 0], "upscale_method": "lanczos",
-            "width": tw, "height": th, "crop": "disabled"}},
-        "5": {"class_type": "VHS_VideoCombine", "inputs": {
-            "images": ["4", 0], "frame_rate": fps, "loop_count": 0,
-            "filename_prefix": "upscale_plugin/tmp_sr",
-            "format": "video/h264-mp4", "pingpong": False, "save_output": True}},
-    }
+    n_total = _comfy_count_frames(ffp, src)
     try:
-        resp = _comfy_api(url, "/prompt",
-                          {"prompt": wf, "client_id": str(uuid.uuid4())})
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"工作流提交被拒 HTTP {e.code}：{e.read().decode('utf-8','ignore')[:400]}")
-    if resp.get("node_errors"):
-        raise RuntimeError(f"工作流校验失败：{json.dumps(resp['node_errors'])[:400]}")
-    pid = resp["prompt_id"]
-    print(f"      comfy prompt_id={pid}", flush=True)
+        chunk = int(os.environ.get("UPSCALE_COMFY_CHUNK") or DEFAULT_COMFY_CHUNK)
+    except ValueError:
+        chunk = DEFAULT_COMFY_CHUNK
+    if chunk <= 0:
+        chunk = DEFAULT_COMFY_CHUNK
 
-    # 2) 轮询（10 分钟上限；超时按失败处理，不静默放过）
-    t0 = time.time()
-    while True:
-        time.sleep(3)
-        try:
-            h = _comfy_api(url, f"/history/{pid}")
-        except Exception:
-            h = {}
-        if pid in h:
-            st = h[pid].get("status", {})
-            if not (st.get("completed") or st.get("status_str") == "success"):
-                raise RuntimeError(f"ComfyUI 执行失败：{st.get('status_str')}")
-            break
-        if time.time() - t0 > 600:
-            raise RuntimeError("ComfyUI 执行超 10 分钟，按失败处理")
-        print(f"      …{time.time() - t0:.0f}s", flush=True)
+    def _wf_for(skip: int, cap: int, prefix: str) -> dict:
+        """一段的工作流（cap=0 = 不限帧数，即整片一次）。"""
+        return {
+            "1": {"class_type": "VHS_LoadVideo", "inputs": {
+                "video": video, "force_rate": 0, "custom_width": 0, "custom_height": 0,
+                "frame_load_cap": cap, "skip_first_frames": skip, "select_every_nth": 1,
+                "format": "AnimateDiff"}},
+            "2": {"class_type": "UpscaleModelLoader", "inputs": {"model_name": model}},
+            "3": {"class_type": "ImageUpscaleWithModel", "inputs": {
+                "upscale_model": ["2", 0], "image": ["1", 0]}},
+            "4": {"class_type": "ImageScale", "inputs": {
+                "image": ["3", 0], "upscale_method": "lanczos",
+                "width": tw, "height": th, "crop": "disabled"}},
+            "5": {"class_type": "VHS_VideoCombine", "inputs": {
+                "images": ["4", 0], "frame_rate": fps, "loop_count": 0,
+                "filename_prefix": prefix,
+                "format": "video/h264-mp4", "pingpong": False, "save_output": True}},
+        }
 
-    # 3) 找输出文件 → 拷到 --out
-    outs = h[pid].get("outputs", {}).get("5", {}).get("gifs", [])
-    if not outs:
-        raise RuntimeError("ComfyUI 没有返回视频输出")
-    produced = Path(outs[0]["fullpath"])
+    def _grab(outs: dict, tag: str) -> Path:
+        gifs = outs.get("5", {}).get("gifs", [])
+        if not gifs:
+            raise RuntimeError(f"{tag}：ComfyUI 没有返回视频输出")
+        return Path(gifs[0]["fullpath"])
+
     out.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(produced, out)
+    if n_total <= 0:
+        print("[WARN] 读不到源帧数 ⇒ 按整片一次提交（长片有 OOM 风险，请查 ffprobe）",
+              file=sys.stderr)
+        shutil.copyfile(_grab(_comfy_submit_and_wait(
+            url, _wf_for(0, 0, "upscale_plugin/tmp_sr"),
+            _SEG_TIMEOUT_BASE * 4), "整片"), out)
+    elif n_total <= chunk:
+        print(f"      源 {n_total} 帧 ≤ 单批上限 {chunk} ⇒ 整片一次超分", flush=True)
+        shutil.copyfile(_grab(_comfy_submit_and_wait(
+            url, _wf_for(0, 0, "upscale_plugin/tmp_sr"),
+            max(_SEG_TIMEOUT_BASE, n_total * 6)), "整片"), out)
+    else:
+        n_seg = (n_total + chunk - 1) // chunk
+        print(f"      源 {n_total} 帧 > 单批上限 {chunk} ⇒ 分 {n_seg} 段超分", flush=True)
+        segs: list = []
+        i = 0
+        idx = 0
+        while i < n_total:
+            cap = min(chunk, n_total - i)
+            print(f"      [{idx + 1}/{n_seg}] 帧 {i}..{i + cap - 1}", flush=True)
+            segs.append(_grab(_comfy_submit_and_wait(
+                url, _wf_for(i, cap, f"upscale_plugin/tmp_sr_seg{idx:04d}"),
+                max(_SEG_TIMEOUT_BASE, cap * 12)), f"第 {idx + 1} 段"))
+            i += cap
+            idx += 1
+        print(f"      拼接 {len(segs)} 段 → {out.name}", flush=True)
+        _concat_videos(ffm, segs, out)
 
     # 3.5) 码率保障（红果 5500 底线是**硬门槛**，不是画质偏好 ⇒ 默认开、fail-closed）
     # 由来：VHS_VideoCombine 默认 crf 下 360x640→1080x1920 只有 4.0~4.8Mbps，
@@ -343,13 +437,15 @@ def _run_comfy(src: Path, out: Path, ffm: Path, ffp: Path,
                              "-of", "default=nw=1:nk=1", str(out)],
                             capture_output=True, text=True, encoding="utf-8", errors="replace")
         try:
-            n_src = int(dn.stdout.strip())
-            n_out = int(on.stdout.strip())
+            n_in = int(dn.stdout.strip())
+            n_prod = int(on.stdout.strip())
         except ValueError:
             print("[WARN] 读不到帧数，跳过 comfy 帧数核对", file=sys.stderr)
             return
-        if n_src != n_out:
-            raise RuntimeError(f"comfy 输出 {n_out} 帧 != 源 {n_src} 帧，按 fail-closed 不产出")
+        if n_in != n_prod:
+            raise RuntimeError(
+                f"comfy 输出 {n_prod} 帧 != 源 {n_in} 帧（分段可能漏帧），"
+                f"按 fail-closed 不产出")
 
 
 def main() -> int:

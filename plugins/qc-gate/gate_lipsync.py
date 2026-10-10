@@ -173,8 +173,19 @@ def crop_face_frames(video, work, margin=0.30):
         if crop is None or crop.size == 0:
             crop = img
         crop = cv2.resize(crop, (SIZE, SIZE))
-        cv2.imwrite(os.path.join(cr_dir, os.path.basename(f)), crop,
-                    [cv2.IMWRITE_JPEG_QUALITY, 95])
+        # ★ 2026-10-09 晚：写盘必须 fail-closed 校验。cv2.imwrite 在 Windows 上对
+        #   非 ASCII 路径（如中文项目目录）失败——UTF-8 字节被当 ANSI 解释成乱码路径，
+        #   只打 WARN "permission denied" **不抛异常**，下游 np.stack 拿到空目录才炸
+        #   "need at least one array to stack"（报错与真因隔两层，15s 验证片三镜全崩实锤）。
+        #   改用 imencode + Python 内建 open（Unicode API）+ 写后即时校验，失败当场报真因。
+        out = os.path.join(cr_dir, os.path.basename(f))
+        ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        if not ok:
+            raise RuntimeError(f"crop 编码失败（imencode 返回 False）：{out}")
+        with open(out, "wb") as fp:
+            fp.write(buf.tobytes())
+        if not os.path.isfile(out) or os.path.getsize(out) == 0:
+            raise RuntimeError(f"crop 写盘校验失败（文件不存在或 0 字节）：{out}")
 
     return cr_dir, n_face / max(1, len(files))
 
@@ -225,7 +236,14 @@ def evaluate(cr_dir, video, work, device="cpu", vshift=15, batch=20):
     images = []
     for f in flist:
         img = cv2.imdecode(np.fromfile(f, dtype=np.uint8), cv2.IMREAD_COLOR)
+        # ★ 读回也校验：imdecode 拿到 None 时 cv2.resize 会以模糊报错炸掉，这里点真名
+        if img is None or img.size == 0:
+            raise RuntimeError(f"crop 读回失败（imdecode 为空，上游写盘可能损坏）：{f}")
         images.append(cv2.resize(img, (SIZE, SIZE)))
+    # ★ 评分前空栈校验：绝不许拿空 crop 目录进 np.stack（曾炸出
+    #   "need at least one array to stack"，真因是上游写盘失败，报错隔两层看不懂）
+    if not images:
+        raise RuntimeError(f"crop 目录为空（{cr_dir}）：抽帧/写盘/读回任一环节失败都不许静默走进评分")
     im = np.stack(images, axis=3)
     im = np.expand_dims(im, axis=0)
     im = np.transpose(im, (0, 3, 4, 1, 2))
@@ -234,6 +252,10 @@ def evaluate(cr_dir, video, work, device="cpu", vshift=15, batch=20):
     wav = fx(os.path.join(work, "audio16k.wav"))
     sh(f'"{fx(FF)}" -loglevel error -y -i "{fx(video)}" -async 1 -ac 1 -vn '
        f'-acodec pcm_s16le -ar 16000 "{wav}"')
+    # ★ 中间产物落盘校验：ffmpeg 静默失败（权限/磁盘/路径）时 wavfile.read 会以
+    #   "file not found" 之外的模糊形态炸掉，这里当场点名
+    if not os.path.isfile(wav) or os.path.getsize(wav) == 0:
+        raise RuntimeError(f"音频抽出失败（audio16k.wav 不在位或 0 字节）：{wav}")
     sr, audio = wavfile.read(wav)
     mfcc = zip(*python_speech_features.mfcc(audio, sr))
     mfcc = np.stack([np.array(i) for i in mfcc])
