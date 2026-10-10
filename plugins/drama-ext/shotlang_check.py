@@ -1,41 +1,63 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""shotlang_check.py —— 运镜语言门禁（分镜级，gen 之前拦截，零烧卡）
+"""shotlang_check.py —— 分镜语言门禁（分镜级，gen 之前拦截，零烧卡）
 
 ═══ 为什么需要它 ═══
 2026-10-11 取证（禁忌之夏 19 镜）：分镜 visual 只有景别（全景/中景/特写），
 **没有任何显式运镜指令**，H3 模板运镜词频为 0 ⇒ 生成期运镜全凭模型随机。
-同轮 GitHub 调研结论：AI 视频模型对「运动+速度+构图约束+落幅」四要素显式给出时
-出片可控性最高；含糊的"电影感/缓慢推进"产生随机运动。
-（来源：Rylaispirit/cinematic-video-prompt-skill MIT、jordangaston ai-camera-movement
-四段式公式、xiaoze-prompt 说话者切镜原则、SamurAIGPT cinema-director 相容性守卫；
-查证日期 2026-10-11，明细见 engine knowledge/directing/gen-cam.md。）
+同日四层 GitHub 调研（人物/动作/场景/blocking，见 docs/分镜提示词四层优化GitHub调研.md）
+补齐其余四维：每层都有「提示词写法（sbSystem 约束）+ 可机判检验（本门禁）」两半。
+（来源：Rylaispirit MIT、jordangaston 四段式、SamurAIGPT MIT、nigo-studio/ai-film-skills MIT、
+Emily2040/seedance-motion MIT、livingghost blocking 概念、Higgsfield Hell Grind 定场法；
+查证日期 2026-10-11，明细见 engine knowledge/directing/gen-*.md。）
 
-本门禁管**镜头语言本身**（写在分镜里的运镜对不对）：
+本门禁管**分镜语言本身**（写在分镜里的对不对）：
   · motion_scan.py 管"成片动没动"（反 PPT 轮播，成片级）
-  · 本脚本管"分镜里写的运镜对不对"（分镜级，gen 前拦，省 GPU）
-两者互补，不重复。
+  · 本脚本管"分镜里写的镜头语言对不对"（分镜级，gen 前拦，省 GPU）
 
 ═══ 判什么（全部可机判，不烧卡） ═══
-  A. 一镜一主运镜：cam.move 存在矛盾对（推+拉 / 左+右 / dolly in+dolly out…）→ FAIL
-  B. 速度-时长匹配：frames≤72 只许 static/slow；复杂运动（crane/orbit/whip/环绕）
-     只许 frames≥120 → FAIL（5s 内根本摇不完）
-  C. framing 完整性：move≠static 时 cam.framing 必填 → FAIL
-     （运镜段没有"移动中保持谁可读"＝镜头为动而动）
-  D. 景别单调：连续 3 镜同景别 → FAIL；开场 3 镜内无特写/大全景钩子 → WARN
-  E. 对话切镜：连续两镜同角色同景别同角度词 → WARN（跳切感）
-  F. 运镜字段缺失（旧版分镜无 cam）→ WARN + 迁移提示，不 FAIL（老工单不误伤）
+运镜层（A~F，2026-10-11 上午版）：
+  A. 一镜一主运镜：cam.move 矛盾对 → FAIL
+  B. 速度-时长匹配：短镜复杂/快速运动、复杂运动时长不足 → FAIL
+  C. framing 完整性：move≠static 时 framing 必填 → FAIL
+  D. 景别单调 / 钩子缺景别 → WARN
+  E. 对话切镜：连续同角色同景别 → WARN（跳切感）
+  F. cam 字段缺失（旧版分镜）→ WARN 迁移提示
+人物层（G）：
+  G1. 负面词 no-X（"没有胡子"会把胡子画进画面）→ WARN（visual 与 chars 锚点都查）
+  G2. 裸代词作主语开头 → FAIL；从句代词主语 → WARN（模型认错人/换脸的隐性诱因）
+动作层（I）：
+  I1. 弱情绪词（"很紧张"这类不可拍形容）→ WARN（改可拍动作）
+  I2. 台词镜未锁机位（lines 非空且 move≠static）→ WARN（口型门同源问题，预防优于检验）
+  I3. beats 终点秒与 frames 不吻合（>1.5s）→ FAIL
+场景层（H）：
+  H1. sceneSpec 缺失（新版四层分镜无场景对象表）→ WARN 迁移提示
+  H2. shot.scene 引用不存在于 sceneSpec → FAIL
+  H3. 有 sceneSpec 但 shot.scene 字段缺失 → WARN
+blocking 层（K）：
+  K1. blocking 缺失（新版四层分镜无调度字段）→ WARN 迁移提示
+  K2. blocking.who 为空 → FAIL
+  K3. 同场景相邻镜同角色朝向翻转且无"转身"提示 → WARN（轴线/反向跳变）
+  K4. 出画方向与下镜入画方向矛盾 → WARN
+  K5. 场景首镜无定场提示（大全景/空镜/定场）→ WARN（1 秒认片场法）
 
 ═══ 五态 ═══
   PASS  全部合格
-  FAIL  存在 A/B/C 类硬伤（违一条即废，与 sbSystem 硬约束口径一致）
-  WARN  仅 D/E/F 类软伤（不阻断，报出来人工过目）
+  FAIL  存在 A/B/C/G2/H2/I3/K2 类硬伤（与 sbSystem 硬约束口径一致）
+  WARN  仅软伤（不阻断，报出来人工过目 / 进 digest）
   UNVERIFIED 读不到/解析不了 storyboard
 退出码：0 PASS/WARN ｜ 2 FAIL ｜ 3 UNVERIFIED
 
 用法：
     python shotlang_check.py --storyboard 分镜.json
-    python shotlang_check.py --storyboard 分镜.json --json   # 机器可读输出
+    python shotlang_check.py --storyboard 分镜.json --json      # 机器可读
+    python shotlang_check.py --storyboard 分镜.json --digest    # 生成经验库进料（gen-*.md 候选条目）
+
+═══ 自我进化闭环 ═══
+  sbSystem 约束 → storyboard schema → 本门禁 FAIL/WARN → --digest 按层聚合
+  → 人工过目后粘贴进 knowledge/directing/gen-*.md（[单例]起）→ 规律级经验回注
+  sbSystem 常量 → 下一部片生效。分层归属：A~F=gen-cam / G=gen-char / H=gen-scene /
+  I=gen-motion / K=gen-block。
 """
 from __future__ import annotations
 
@@ -43,22 +65,38 @@ import argparse
 import json
 import re
 import sys
+from datetime import date
 from pathlib import Path
 
 # ── 运镜词表（识别用；与 sbSystem 硬约束同一口径） ──────────────
-# 矛盾对：同一镜出现两个＝镜头语言崩坏
 _CONTRADICT = [
     ("推近", "拉远"), ("dolly in", "dolly out"), ("推进", "后退"),
     ("pan left", "pan right"), ("左摇", "右摇"), ("左移", "右移"),
     ("升起", "下降"), ("crane up", "crane down"), ("推", "拉"),
 ]
-# 复杂运动：需要足够时长才摇得完
 _COMPLEX = ("crane", "orbit", "环绕", "whip", "甩镜", "bullet time", "子弹时间",
             "dolly zoom", "希区柯克变焦", "fpv", "穿越机")
 _SPEED_FAST = ("fast", "急", "猛", "快")
-# 景别词（visual 开头惯用）
 SHOT_SIZES = ("大全景", "大特写", "远景", "全景", "中景", "近景", "特写",
               "过肩", "ots", "俯拍", "仰拍", "平拍")
+
+# ── 人物层词表 ────────────────
+_NEG_PAT = re.compile(r"(没有|不是|不带|不戴|不穿|不再|毫无|没有一丝)[^，。；,;]{0,6}")
+_PRONOUN_START = re.compile(r"^(他|她|它|他们|她们|它们)[^，。]")
+_PRONOUN_CLAUSE = re.compile(r"[，。；,;](他|她|它)(?=[^们])")
+
+# ── 动作层词表 ────────────────
+_WEAK_EMO = ("很紧张", "非常紧张", "很伤心", "很生气", "很愤怒", "很害怕", "很恐惧",
+             "很开心", "很高兴", "很绝望", "很痛苦", "愤怒地", "悲伤地", "紧张地",
+             "开心地", "绝望地", "痛苦地", "伤心地", "害怕地", "震惊地")
+_BEATS_END = re.compile(r"(\d+(?:\.\d+)?)\s*[-~～]\s*(\d+(?:\.\d+)?)\s*s(?:econd)?\s*[:：]")
+
+# ── blocking 层词表 ───────────
+_FACE_L = ("朝画左", "面向画左", "面朝画左", "朝左", "面向左", "面朝左", "视线朝左")
+_FACE_R = ("朝画右", "面向画右", "面朝画右", "朝右", "面向右", "面朝右", "视线朝右")
+_EXIT_PAT = re.compile(r"出画(左|右)")
+_ENTER_PAT = re.compile(r"(?:从|自)(左|右)(?:侧)?(?:入画|走进|走入)")
+_ESTABLISH = ("大全景", "空镜", "定场", "全景")
 
 
 def _cam_of(shot):
@@ -73,7 +111,6 @@ def _cam_of(shot):
         if m:
             move = m.group(1).strip().lower()
     if not move:
-        # 兜底：visual 里直接出现运动词
         for kw in ("推近", "拉远", "dolly in", "dolly out", "左摇", "右摇",
                    "左移", "右移", "升起", "下降", "跟拍", "环绕", "静止",
                    "缓慢推进", "轻微推进"):
@@ -86,11 +123,20 @@ def _cam_of(shot):
 def _size_of(visual):
     v = (visual or "").strip().lower()
     for s in SHOT_SIZES:
-        if v.startswith(s) or v.startswith(s.replace("ots", "ots")):
+        if v.startswith(s):
             return s
     for s in SHOT_SIZES:
         if s in v[:12]:
             return s
+    return None
+
+
+def _facing_of(text):
+    """从 blocking who 条目/visual 提取朝向：L / R / None。"""
+    if any(k in text for k in _FACE_L):
+        return "L"
+    if any(k in text for k in _FACE_R):
+        return "R"
     return None
 
 
@@ -99,24 +145,44 @@ def check(storyboard):
     if not isinstance(shots, list) or not shots:
         return "UNVERIFIED", [], "shots 缺失或为空，判不了"
 
+    chars = storyboard.get("chars") if isinstance(storyboard, dict) else None
+    scene_spec = storyboard.get("sceneSpec") if isinstance(storyboard, dict) else None
+    has_spec = isinstance(scene_spec, dict) and bool(scene_spec)
+
     rows, fails, warns = [], [], []
-    has_cam = 0
+    has_cam, has_scene_ref, has_blocking = 0, 0, 0
+
+    # ── G1: chars 锚点负面词（全局一次） ──
+    if isinstance(chars, dict):
+        for name, anchor in chars.items():
+            m = _NEG_PAT.search(str(anchor))
+            if m:
+                warns.append((f"chars:{name}", "G1-锚点负面词",
+                              f"锚点含 no-X「{m.group(0)}…」——会把被否定物画进画面（nigo-studio 实战教训）"))
+
+    last_face = {}   # (scene, char) -> L/R
+    prev_exit = None # (shot_id, 方向)
+    prev_scene = None
 
     for s in shots:
         sid = s.get("shot_id") or f"#{s.get('id', '?')}"
         visual = (s.get("visual") or "").strip()
         frames = s.get("frames") or 0
+        lines = s.get("lines") or []
         move, speed, framing, cam_given = _cam_of(s)
         if cam_given:
             has_cam += 1
+        scene_ref = (s.get("scene") or "").strip()
+        if scene_ref:
+            has_scene_ref += 1
+        blocking = s.get("blocking")
+        has_blocking += 1 if isinstance(blocking, dict) else 0
 
-        # A. 一镜一主运镜：矛盾对
+        # ── 运镜层 A/B/C ──
         for a, b in _CONTRADICT:
             if a in move and b in move:
                 fails.append((sid, "A-矛盾运镜", f"move 同时含「{a}」「{b}」"))
                 break
-
-        # B. 速度-时长匹配
         dur = frames / 24.0 if frames else 0.0
         is_complex = any(k in move for k in _COMPLEX)
         is_fast = any(k in speed for k in _SPEED_FAST) or any(k in move for k in _SPEED_FAST)
@@ -124,21 +190,82 @@ def check(storyboard):
             if frames and frames <= 72 and (is_complex or is_fast):
                 fails.append((sid, "B-速度时长失配",
                               f"{frames}帧({dur:.1f}s)短镜配了复杂/快速运镜「{move}」——摇不完"))
-            if frames and frames >= 120 and is_complex is False and is_fast:
-                pass  # 长镜快运动合法
             if frames and frames <= 96 and is_complex:
                 fails.append((sid, "B-复杂运动时长不足",
                               f"复杂运动「{move}」需 frames≥120，当前 {frames}"))
-
-        # C. framing 完整性
         if move and move != "static" and cam_given and not framing:
             fails.append((sid, "C-framing缺失",
                           f"运镜「{move}」未写移动中保持谁/什么可读（cam.framing 空）"))
 
-        rows.append({"shot_id": sid, "size": _size_of(visual),
-                     "move": move or None, "frames": frames})
+        # ── 人物层 G ──
+        m = _NEG_PAT.search(visual)
+        if m:
+            warns.append((sid, "G1-负面词no-X", f"visual 含「{m.group(0)}…」——否定词会把被否定物画进画面"))
+        if _PRONOUN_START.match(visual):
+            fails.append((sid, "G2-代词主语", "visual 以裸代词（他/她）开头——模型会认错人/换脸，必须指名"))
+        elif _PRONOUN_CLAUSE.search(visual):
+            warns.append((sid, "G2-从句代词", "visual 从句用裸代词作主语，建议指名道姓"))
 
-    # D. 景别单调 + 钩子
+        # ── 动作层 I ──
+        for w in _WEAK_EMO:
+            if w in visual:
+                warns.append((sid, "I1-弱情绪词", f"「{w}」不可拍——改成可见的身体动作（吸气/攥紧/移开视线）"))
+                break
+        if lines and move and move != "static":
+            warns.append((sid, "I2-台词镜未锁机位",
+                          f"台词镜 cam.move={move}——口型镜多动作必漂脸，应 static + 表演（sbSystem 第17条）"))
+        beats = s.get("beats")
+        if isinstance(beats, list) and beats:
+            mlast = None
+            for b in beats:
+                mm = _BEATS_END.search(str(b))
+                if mm:
+                    mlast = mm
+            if mlast and frames:
+                end_sec = float(mlast.group(2))
+                if abs(end_sec - dur) > 1.5:
+                    fails.append((sid, "I3-beats时长不吻合",
+                                  f"beats 终点 {end_sec}s vs frames/24={dur:.1f}s，偏差>1.5s"))
+
+        # ── blocking 层 K ──
+        if isinstance(blocking, dict):
+            who = blocking.get("who")
+            if not isinstance(who, list) or not who:
+                fails.append((sid, "K2-who为空", "blocking 存在但 who 为空——调度表没写"))
+            else:
+                cur_face = {}
+                for w in who:
+                    ws = str(w)
+                    name = ws.split("[:：]")[0].split(":")[0].split("：")[0].strip()
+                    f = _facing_of(ws)
+                    if f:
+                        cur_face[name] = f
+                # K3: 同场景相邻镜同角色朝向翻转且无转身
+                key_scene = scene_ref or prev_scene or "?"
+                if prev_scene == key_scene:
+                    for name, f in cur_face.items():
+                        pf = last_face.get((key_scene, name))
+                        if pf and pf != f and "转身" not in visual:
+                            warns.append((sid, "K3-朝向跳变",
+                                          f"{name} 从朝画{'左' if pf=='L' else '右'}突变为朝画{'左' if f=='L' else '右'}且无转身镜（轴线疑翻）"))
+                for name, f in cur_face.items():
+                    last_face[(key_scene, name)] = f
+            # K4: 出入画连续
+            me = _EXIT_PAT.search(visual)
+            if me:
+                prev_exit = (sid, me.group(1))
+            else:
+                mi = _ENTER_PAT.search(visual)
+                if mi and prev_exit and prev_exit[1] != mi.group(1):
+                    warns.append((sid, "K4-出入画反向",
+                                  f"上一镜 {prev_exit[0]} 出画{prev_exit[1]}，本镜从{mi.group(1)}入画——读作反向"))
+                    prev_exit = None
+
+        rows.append({"shot_id": sid, "size": _size_of(visual),
+                     "move": move or None, "frames": frames,
+                     "scene": scene_ref or None, "has_blocking": isinstance(blocking, dict)})
+
+    # ── 运镜层 D/E/F ──
     sizes = [r["size"] for r in rows]
     run, run_val = 1, None
     for i, sz in enumerate(sizes):
@@ -153,8 +280,6 @@ def check(storyboard):
     if not hook_sizes:
         warns.append((rows[0]["shot_id"], "D-钩子缺景别",
                       "开场 3 镜内无特写/大全景/远景——钩子立不住（sbSystem 第12条）"))
-
-    # E. 对话切镜：连续两镜同主角色同景别
     for i in range(1, len(rows)):
         prev, cur = rows[i - 1], rows[i]
         if prev["size"] and prev["size"] == cur["size"]:
@@ -163,21 +288,69 @@ def check(storyboard):
             if pc and cc and set(pc) & set(cc) and (shots[i].get("lines") or shots[i - 1].get("lines")):
                 warns.append((cur["shot_id"], "E-疑似跳切",
                               f"与 {prev['shot_id']} 同景别同角色连续拍，确认朝向交替（轴线）"))
-
-    # F. cam 字段覆盖率
     if has_cam < len(shots):
         warns.append((rows[0]["shot_id"], "F-cam字段不全",
                       f"{has_cam}/{len(shots)} 镜带 cam 字段——旧版分镜，建议重新拆分或手工补"))
+
+    # ── 场景层 H（跨镜） ──
+    if not has_spec:
+        warns.append((rows[0]["shot_id"], "H1-sceneSpec缺失",
+                      "无 sceneSpec 场景对象表——空间无状态，同场景跨镜光线/锚点会漂（sbSystem 第18条）"))
+    else:
+        for r in rows:
+            if not r["scene"]:
+                warns.append((r["shot_id"], "H3-scene引用缺失", "有 sceneSpec 但本镜未填 scene 字段"))
+            elif r["scene"] not in scene_spec:
+                fails.append((r["shot_id"], "H2-scene引用不存在",
+                              f"scene「{r['scene']}」不在 sceneSpec 中（sbSystem 第18条）"))
+        # K5: 场景首镜定场
+        prev_scene2 = None
+        for s, r in zip(shots, rows):
+            sc = r["scene"] or prev_scene2
+            if sc and sc != prev_scene2 and r["has_blocking"]:
+                v = (s.get("visual") or "")
+                if not any(k in v for k in _ESTABLISH):
+                    warns.append((r["shot_id"], "K5-场景首镜未定场",
+                                  f"场景「{sc}」首镜无大全景/空镜定场——先花 1 秒让模型认片场"))
+            prev_scene2 = sc or prev_scene2
+
+    if has_blocking < len(shots):
+        warns.append((rows[0]["shot_id"], "K1-blocking缺失",
+                      f"{has_blocking}/{len(shots)} 镜带 blocking 字段——空间调度层未启用（sbSystem 第20条）"))
 
     overall = "FAIL" if fails else ("PASS" if not warns else "WARN")
     return overall, {"fails": [list(f) for f in fails], "warns": [list(w) for w in warns],
                      "rows": rows}, None
 
 
+_LAYER_OF = {"A": "gen-cam", "B": "gen-cam", "C": "gen-cam", "D": "gen-cam",
+             "E": "gen-cam", "F": "gen-cam",
+             "G": "gen-char", "H": "gen-scene", "I": "gen-motion", "K": "gen-block"}
+
+
+def digest(detail, source_name):
+    """把 FAIL/WARN 按层聚合，输出可粘贴进 knowledge/directing/gen-*.md 的候选条目。"""
+    by_layer = {}
+    for kind_tag, items in (("FAIL", detail.get("fails", [])), ("WARN", detail.get("warns", []))):
+        for sid, kind, msg in items:
+            layer = _LAYER_OF.get(kind[:1], "gen-cam")
+            by_layer.setdefault(layer, []).append(f"- [{kind_tag}·单例] {kind} · {sid}：{msg}")
+    if not by_layer:
+        return f"### digest（{source_name}）：本轮零 FAIL 零 WARN，无可沉淀条目。\n"
+    out = [f"### digest（{source_name}，{date.today().isoformat()}）——过目后删掉已修复/误报项，粘进对应 gen-*.md\n"]
+    for layer in ("gen-cam", "gen-char", "gen-motion", "gen-scene", "gen-block"):
+        if layer in by_layer:
+            out.append(f"**→ {layer}.md**（{len(by_layer[layer])} 条）")
+            out.extend(by_layer[layer])
+            out.append("")
+    return "\n".join(out)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--storyboard", required=True)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--digest", action="store_true", help="输出经验库进料条目（gen-*.md 候选）")
     a = ap.parse_args()
 
     p = Path(a.storyboard)
@@ -198,8 +371,11 @@ def main():
         out.update(detail)
         out["summary"] = (f"FAIL {len(detail['fails'])} 条 / WARN {len(detail['warns'])} 条 / "
                           f"共 {len(detail['rows'])} 镜，cam 覆盖 "
-                          f"{sum(1 for r in detail['rows'] if r['move'])}/{len(detail['rows'])}")
-    if a.json:
+                          f"{sum(1 for r in detail['rows'] if r['move'])}/{len(detail['rows'])}，"
+                          f"blocking 覆盖 {sum(1 for r in detail['rows'] if r['has_blocking'])}/{len(detail['rows'])}")
+    if a.digest:
+        print(digest(detail if not why else {"fails": [], "warns": []}, p.stem))
+    elif a.json:
         print(json.dumps(out, ensure_ascii=False, indent=1))
     else:
         print(f"shotlang 总判: {overall}  {out.get('summary', out.get('why', ''))}")
