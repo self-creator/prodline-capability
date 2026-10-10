@@ -127,10 +127,22 @@ def main():
                                capture_output=True, text=True, timeout=1200)
             if lip_json.is_file():
                 lr = json.loads(lip_json.read_text(encoding="utf-8")).get("results", [{}])[0]
-                row["lipsync"] = {"verdict": "PASS" if lr.get("pass") else "FAIL",
-                                  "offset_frames": lr.get("offset"), "lse_c": lr.get("lse_c"),
-                                  "lse_d": lr.get("lse_d"), "face_rate": lr.get("face_rate"),
-                                  "why": lr.get("reason", "")}
+                # ★ 2026-10-10：无台词镜（ASR 无语音）的 offset 判定是伪信号——
+                #   SyncNet 把环境底噪/哼唱当"语音"去对齐口型，必然乱飘（EP01 实测：
+                #   6 个无台词镜全部 FAIL，offset ±11~15 帧随机方向）。无可对齐的
+                #   语音 ⇒ 口型判据失去语义 ⇒ SKIP 并保留实测数据备查，不计 FAIL。
+                if not exp:
+                    # ★ 按设计口径（分镜 lines）而非 ASR 字数判：ASR 在无台词镜会幻觉
+                    #   出字、在短台词镜会漏检（EP01 实测两侧都踩），字数判据两头错。
+                    row["lipsync"] = {"verdict": "SKIP",
+                                      "offset_frames": lr.get("offset"), "lse_c": lr.get("lse_c"),
+                                      "lse_d": lr.get("lse_d"), "face_rate": lr.get("face_rate"),
+                                      "why": "无台词镜（设计口径）：无可对齐语音，offset 判据不适用（数据留查）"}
+                else:
+                    row["lipsync"] = {"verdict": "PASS" if lr.get("pass") else "FAIL",
+                                      "offset_frames": lr.get("offset"), "lse_c": lr.get("lse_c"),
+                                      "lse_d": lr.get("lse_d"), "face_rate": lr.get("face_rate"),
+                                      "why": lr.get("reason", "")}
             else:
                 row["lipsync"] = {"verdict": "UNVERIFIED",
                                   "why": f"gate_lipsync exit={p.returncode} 无 JSON：{p.stdout[-200:]}"}
