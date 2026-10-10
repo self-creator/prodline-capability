@@ -197,6 +197,13 @@ def check(storyboard):
             fails.append((sid, "C-framing缺失",
                           f"运镜「{move}」未写移动中保持谁/什么可读（cam.framing 空）"))
 
+        # A2. visual 运镜段与 cam 矛盾：static 却写运动动词（实证：首轮四层分镜 9/10 镜犯此病）
+        if move in ("static", "静止", "") and cam_given:
+            mv = re.search(r"(推向|推近|拉远|摇向|移向|推进|拉至|摇至|转向)", visual)
+            if mv:
+                warns.append((sid, "A2-visual与cam矛盾",
+                              f"cam=static 但 visual 写「{mv.group(1)}」——gen 期模型随机二选一，视点切换应写「切至」"))
+
         # ── 人物层 G ──
         m = _NEG_PAT.search(visual)
         if m:
@@ -297,6 +304,19 @@ def check(storyboard):
         warns.append((rows[0]["shot_id"], "H1-sceneSpec缺失",
                       "无 sceneSpec 场景对象表——空间无状态，同场景跨镜光线/锚点会漂（sbSystem 第18条）"))
     else:
+        # H4. 示例污染哨兵：sbSystem 示例措辞逐字混入产出（v2 抄"雪镇街口"，v3 抄"某市某街东段"）
+        for _SENT in ("雪镇街口", "青石街", "拴马桩", "幌子/雪堆", "某市某街"):
+            if _SENT in json.dumps(scene_spec, ensure_ascii=False):
+                warns.append((rows[0]["shot_id"], "H4-疑似示例污染",
+                              f"sceneSpec 含示例措辞「{_SENT}」——sbSystem 示例被逐字复制，换中性示例后复查"))
+                break
+        # H5. 场景碎片化：同一物理空间被拆成多个场景 ID（v3 实证：一间卧室拆成 z01~z08）
+        locs = [str((v or {}).get("location", "")).strip() for v in scene_spec.values()]
+        dup = {x for x in locs if x and locs.count(x) >= 2}
+        if dup:
+            warns.append((rows[0]["shot_id"], "H5-场景碎片化",
+                          f"{len(scene_spec)} 个场景 ID 中有重复 location（如「{sorted(dup)[0]}」）"
+                          f"——同一物理空间应只用一个场景 ID（sbSystem 第18条）"))
         for r in rows:
             if not r["scene"]:
                 warns.append((r["shot_id"], "H3-scene引用缺失", "有 sceneSpec 但本镜未填 scene 字段"))
