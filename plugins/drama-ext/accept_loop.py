@@ -2,18 +2,19 @@
 # -*- coding: utf-8 -*-
 """accept_loop —— 半人工验收回环（复盘方案 Wave 1，2026-10-11）。
 
-把 shotAccept 的验收单 FAIL 按「修复参数可执行性」分三档，机器干 A 档、
-给人出 B 档决策包、C 档豁免留痕：
+把 shotAccept 的验收单 FAIL 按「修复可执行性」分两档：B 重出 / C 豁免。
 
-  A 自动修    口型 offset 超限但人脸占比健康且台词没 FAIL
-              → ffmpeg 帧移秒级修复（零 GPU），产物 -shifted.mp4，不动原片
-  B 选择性重出 根因在生成期（台词漂移 / 脸帧占比低=糊片无脸）→ 人勾选后出重出工单
-  C 豁免      机器不预填；人把 A/B 项移进 C 并写理由，进翻转归档喂门槛校准
+  B 选择性重出 根因在生成期（台词漂移 / 脸帧占比低=糊片无脸 / 口型 offset 超限）
+              → 人勾选后出重出工单（gen.only 补丁 + 单镜重跑命令）
+  C 豁免      机器不预填；人把 B 项移进 C 并写理由，进翻转归档喂门槛校准
+
+（原 A 档「ffmpeg 帧移自动修」2026-10-11 实测证伪——gate 对帧移不线性响应，
+ 已并入 B 档；fix 动词仅 --experimental 保留实验位，分类不再产出 A 档。）
 
 动词：
-  classify  验收单 → 三档分类 JSON（含每镜量化指标与修法建议）
+  classify  验收单 → 两档分类 JSON（含每镜量化指标与修法建议）
   pack      分类 → 一页 HTML 决策包（分档清单/指标/成本/经验引用）
-  fix       A 档帧移（默认 dry-run 打印命令；--apply 才执行）
+  fix       已废弃：A 档帧移（默认 dry-run；--apply 需同时 --experimental）
   order     人勾选 B 档镜号 → 重出工单 JSON（gen.only 补丁 + 重跑命令）
   waive     人判豁免/翻转 → 追加进 _flips.jsonl（门槛校准进料）
 
@@ -44,7 +45,7 @@ EXPERIENCE_REFS = [               # 决策包里引用的经验文件（directin
 
 def classify(accept_path: Path) -> dict:
     data = json.loads(accept_path.read_text(encoding="utf-8"))
-    tiers = {"A": [], "B": [], "C": [], "pass": [], "skip": []}
+    tiers = {"B": [], "C": [], "pass": [], "skip": []}
     for s in data.get("shots", []):
         shot = str(s.get("shot", "?"))
         t = s.get("text") or {}
@@ -77,12 +78,9 @@ def classify(accept_path: Path) -> dict:
                 # 2026-10-11 实测证伪（禁忌之夏 zd-01，offset +11）：对同一镜做三种
                 # 物理正确的帧移（视频前移/后移/音轨延迟），gate 的 offset 只变动 2~4 帧
                 # 或顶到 ±15 边界——SyncNet 在 3 秒短镜 + 冻结帧污染下不是线性位移计。
-                # ⇒ 帧移救不回该 gate 的 offset FAIL；A 档降级为实验档，默认按 B 重出。
-                entry["shift_frames"] = int(round(off))
-                entry["experimental"] = True
-                entry["reason"] = (f"offset {off:+.0f} 帧超限、脸帧健康；但帧移修法已被实测证伪"
-                                   f"（gate 不线性响应）→ 默认按 B 重出；帧移仅 --experimental 下可试")
-                tiers["A"].append(entry)
+                # ⇒ 帧移救不回该 gate 的 offset FAIL；A 档已并入 B 档，直接按重出。
+                entry["reason"] = f"口型 offset {off:+.0f} 帧超限（脸帧健康），根因在生成期 → 重出"
+                tiers["B"].append(entry)
             else:
                 entry["reason"] = "口型 FAIL 但 offset/face 口径对不上，判不出来 → 人看"
                 tiers["B"].append(entry)
@@ -127,8 +125,12 @@ def fix_tier_a(cls: dict, apply_: bool, experimental: bool, ffmpeg: str, out_dir
         print("[ERR] A 档帧移已被实测证伪（gate 不线性响应）：--apply 必须同时加 --experimental",
               file=sys.stderr)
         return 2
+    a_tier = cls["tiers"].get("A", [])
+    if not a_tier:
+        print("[SKIP] 当前分类无 A 档条目（A 档已并入 B 档，fix 动词废弃保留实验位）")
+        return 0
     ff = ffmpeg or "ffmpeg"
-    for e in cls["tiers"]["A"]:
+    for e in a_tier:
         clip = Path(e["clip"])
         shift = e["shift_frames"]
         if not clip.is_file():
@@ -163,8 +165,7 @@ def fix_tier_a(cls: dict, apply_: bool, experimental: bool, ffmpeg: str, out_dir
 def pack_html(cls: dict, out: Path) -> None:
     t = cls["tiers"]
     rows = []
-    for tier, title, color in [("A", "A · 自动修（ffmpeg 帧移，秒级零 GPU）", "#0F6E56"),
-                               ("B", "B · 选择性重出（人勾选；根因在生成期）", "#993C1D"),
+    for tier, title, color in [("B", "B · 选择性重出（人勾选；根因在生成期）", "#993C1D"),
                                ("C", "C · 豁免（人拍板留痕，机器不预填）", "#854F0B")]:
         items = t[tier]
         rows.append(f"<h2 style='color:{color}'>{title} — {len(items)} 镜</h2>")
@@ -187,13 +188,12 @@ def pack_html(cls: dict, out: Path) -> None:
 <title>验收决策包</title></head><body style="font-family:sans-serif;max-width:960px;margin:24px">
 <h1>验收决策包</h1>
 <p>来源：{cls['accept']} ｜ 生成：{cls['generated_at']} ｜ 总判：{cls['overall']}</p>
-<p>汇总：A {len(t['A'])} ｜ B {len(t['B'])}（重出估算 ≈{cost} 分钟 GPU，按 {REGEN_MIN_PER_SHOT} 分/镜）｜
+<p>汇总：B {len(t['B'])}（重出估算 ≈{cost} 分钟 GPU，按 {REGEN_MIN_PER_SHOT} 分/镜）｜
 豁免 {len(t['C'])} ｜ 通过 {len(t['pass'])} ｜ 无台词 SKIP {len(t['skip'])}</p>
 <p>经验引用：{' / '.join(EXPERIENCE_REFS)}（处理对应 FAIL 前先读）</p>
 {''.join(rows)}
 <h2>人判操作</h2>
 <ol>
-<li>A 档确认后跑：<code>python accept_loop.py fix --class 分类.json --apply</code></li>
 <li>B 档勾选后出工单：<code>python accept_loop.py order --class 分类.json --shots zd-08,zd-10</code></li>
 <li>豁免/翻转留痕：<code>python accept_loop.py waive --class 分类.json --shot zd-14 --verdict waive --reason "…"</code></li>
 </ol>
