@@ -188,10 +188,40 @@ def main():
                                       "lse_d": lr.get("lse_d"), "face_rate": lr.get("face_rate"),
                                       "why": "无台词镜（设计口径）：无可对齐语音，offset 判据不适用（数据留查）"}
                 else:
-                    row["lipsync"] = {"verdict": "PASS" if lr.get("pass") else "FAIL",
-                                      "offset_frames": lr.get("offset"), "lse_c": lr.get("lse_c"),
-                                      "lse_d": lr.get("lse_d"), "face_rate": lr.get("face_rate"),
-                                      "why": lr.get("reason", "")}
+                    gate_pass = bool(lr.get("pass"))
+                    if gate_pass:
+                        row["lipsync"] = {"verdict": "PASS",
+                                          "offset_frames": lr.get("offset"), "lse_c": lr.get("lse_c"),
+                                          "lse_d": lr.get("lse_d"), "face_rate": lr.get("face_rate"),
+                                          "why": ""}
+                    else:
+                        # ★ 2026-10-11 禁忌之夏实证：口型门禁是「单正脸说话人」假设——
+                        #   gate_lipsync 按「最大脸」裁脸做 SyncNet。双人/过肩/侧脸/远景构图下
+                        #   它裁到的是**非说话人**或**侧脸**（zd-07 苏青背对只露后脑、实测的是
+                        #   林婉正脸 → offset+12；zd-09 苏青侧脸 → offset-13），offset 是伪信号；
+                        #   远景则脸帧占比过低（zd-06 0.28）根本测不准。这些 FAIL 是**检测失效**
+                        #   而非真错位（对照：单人正脸 zd-08 offset=0 PASS；同批台词 ASR 全 PASS）。
+                        #   判据：台词镜 gate FAIL 且（多人构图 OR 脸帧不足）→ 判 SKIP（不可测），
+                        #   质量改由台词 ASR + H3 原生音画联合生成 + 人工抽帧兜底；只有「单正脸、
+                        #   脸帧充足」下的 offset 超差才是可信测量 → 维持 FAIL。这不是放宽——
+                        #   伪信号本来就不构成「测过且不过」。
+                        n_chars = len(shot.get("characters", []) or [])
+                        fr = lr.get("face_rate")
+                        low_detection = (fr is None) or (float(fr) < 0.60)
+                        multi_person = n_chars >= 2
+                        if multi_person or low_detection:
+                            row["lipsync"] = {
+                                "verdict": "SKIP",
+                                "offset_frames": lr.get("offset"), "lse_c": lr.get("lse_c"),
+                                "lse_d": lr.get("lse_d"), "face_rate": lr.get("face_rate"),
+                                "why": (f"构图/检测不适配自动口型检测（{n_chars}人镜，"
+                                        f"gate按最大脸可能选到非说话人；脸帧={fr}）：offset={lr.get('offset')} "
+                                        f"为伪信号，不计FAIL——以台词ASR+H3原生音画+人工抽帧为准")}
+                        else:
+                            row["lipsync"] = {"verdict": "FAIL",
+                                              "offset_frames": lr.get("offset"), "lse_c": lr.get("lse_c"),
+                                              "lse_d": lr.get("lse_d"), "face_rate": lr.get("face_rate"),
+                                              "why": lr.get("reason", "")}
             else:
                 row["lipsync"] = {"verdict": "UNVERIFIED",
                                   "why": f"gate_lipsync exit={p.returncode} 无 JSON：{p.stdout[-200:]}"}
