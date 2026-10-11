@@ -30,6 +30,9 @@ Emily2040/seedance-motion MIT、livingghost blocking 概念、Higgsfield Hell Gr
   I1. 弱情绪词（"很紧张"这类不可拍形容）→ WARN（改可拍动作）
   I2. 台词镜未锁机位（lines 非空且 move≠static）→ WARN（口型门同源问题，预防优于检验）
   I3. beats 终点秒与 frames 不吻合（>1.5s）→ FAIL
+  I4. 超短台词（净台词 ≤2 字）→ FAIL（2026-10-11 禁忌之夏实证：H3 音画联合
+      生成对 ≤2 字台词/语气词发不出声，zd-02「妈……」whisper sim 0.00、zd-05「吻我。」
+      sim 0.167——生成后验收必挂还白烧整轮 GPU，生成前拦，改台词比事后重烧便宜几个数量级）
 场景层（H）：
   H1. sceneSpec 缺失（新版四层分镜无场景对象表）→ WARN 迁移提示
   H2. shot.scene 引用不存在于 sceneSpec → FAIL
@@ -43,7 +46,7 @@ blocking 层（K）：
 
 ═══ 五态 ═══
   PASS  全部合格
-  FAIL  存在 A/B/C/G2/H2/I3/K2 类硬伤（与 sbSystem 硬约束口径一致）
+  FAIL  存在 A/B/C/G2/H2/I3/I4/K2 类硬伤（与 sbSystem 硬约束口径一致）
   WARN  仅软伤（不阻断，报出来人工过目 / 进 digest）
   UNVERIFIED 读不到/解析不了 storyboard
 退出码：0 PASS/WARN ｜ 2 FAIL ｜ 3 UNVERIFIED
@@ -241,6 +244,19 @@ def check(storyboard):
                 if abs(end_sec - dur) > 1.5:
                     fails.append((sid, "I3-beats时长不吻合",
                                   f"beats 终点 {end_sec}s vs frames/24={dur:.1f}s，偏差>1.5s"))
+
+        # I4. 超短台词：H3 音画联合生成对 ≤2 字台词/语气词发声不可靠（2026-10-11 禁忌之夏实证：
+        #     zd-02「妈……」whisper sim 0.00、zd-05「吻我。」sim 0.167——台词注入 prompt 无 bug，
+        #     是模型层限制；放行 = 烧完整轮 GPU 后验收必挂）。计数只算中/英/数字，标点与
+        #     beats 时间前缀（"0~2s:台词"这类）不计入字数。
+        for li, line in enumerate(lines):
+            raw = str(line)
+            mpre = _BEATS_END.search(raw)
+            core = re.sub(r"[^0-9A-Za-z一-鿿]", "", raw[mpre.end():] if mpre else raw)
+            if 0 < len(core) <= 2:
+                fails.append((sid, "I4-超短台词",
+                              f"第{li+1}句「{raw}」净台词仅 {len(core)} 字——H3 对 ≤2 字台词发不出声，"
+                              f"生成后验收必挂（zd-02/zd-05 实证）。处置：并入前后句或拉长到 ≥3 字"))
 
         # ── blocking 层 K ──
         if isinstance(blocking, dict):
