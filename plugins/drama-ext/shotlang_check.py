@@ -17,7 +17,7 @@ Emily2040/seedance-motion MIT、livingghost blocking 概念、Higgsfield Hell Gr
 
 ═══ 判什么（全部可机判，不烧卡） ═══
 运镜层（A~F，2026-10-11 上午版）：
-  A. 一镜一主运镜：cam.move 矛盾对 → FAIL
+  A. 一镜一主运镜：cam.move 矛盾对 → FAIL（A2 visual 与 cam 矛盾 / A3 首句转场词 → WARN）
   B. 速度-时长匹配：短镜复杂/快速运动、复杂运动时长不足 → FAIL
   C. framing 完整性：move≠static 时 framing 必填 → FAIL
   D. 景别单调 / 钩子缺景别 → WARN
@@ -80,6 +80,9 @@ _SPEED_FAST = ("fast", "急", "猛", "快")
 SHOT_SIZES = ("大全景", "大特写", "远景", "全景", "中景", "近景", "特写",
               "过肩", "ots", "俯拍", "仰拍", "平拍")
 
+# ── visual 首句转场词（"镜头切至…"是剪辑指令而非画面描述，sbSystem 8c 已禁） ──
+_TRANSITION_START = re.compile(r"^镜头(切至|切到|推向|推近|拉远|拉至|摇向|摇至|移向|移至|转向|停在|扫过|缓慢|慢慢|缓缓|缓推|缓拉)")
+
 # ── 人物层词表 ────────────────
 _NEG_PAT = re.compile(r"(没有|不是|不带|不戴|不穿|不再|毫无|没有一丝)[^，。；,;]{0,6}")
 _PRONOUN_START = re.compile(r"^(他|她|它|他们|她们|它们)[^，。]")
@@ -96,7 +99,7 @@ _FACE_L = ("朝画左", "面向画左", "面朝画左", "朝左", "面向左", "
 _FACE_R = ("朝画右", "面向画右", "面朝画右", "朝右", "面向右", "面朝右", "视线朝右")
 _EXIT_PAT = re.compile(r"出画(左|右)")
 _ENTER_PAT = re.compile(r"(?:从|自)(左|右)(?:侧)?(?:入画|走进|走入)")
-_ESTABLISH = ("大全景", "空镜", "定场", "全景")
+_ESTABLISH = ("大全景", "空镜", "定场", "全景", "远景")
 
 
 def _cam_of(shot):
@@ -202,7 +205,12 @@ def check(storyboard):
             mv = re.search(r"(推向|推近|拉远|摇向|移向|推进|拉至|摇至|转向)", visual)
             if mv:
                 warns.append((sid, "A2-visual与cam矛盾",
-                              f"cam=static 但 visual 写「{mv.group(1)}」——gen 期模型随机二选一，视点切换应写「切至」"))
+                              f"cam=static 但 visual 写「{mv.group(1)}」——gen 期模型随机二选一，视点切换应直接写新画面主体"))
+
+        # A3. visual 首句转场词：画面描述被写成剪辑指令（sbSystem 8c 已禁，防回归）
+        if _TRANSITION_START.match(visual):
+            warns.append((sid, "A3-visual转场词开头",
+                          "visual 以「镜头切至/推向」这类转场词作主语开头——画面描述不应是剪辑指令，首句须落在画面主体"))
 
         # ── 人物层 G ──
         m = _NEG_PAT.search(visual)
