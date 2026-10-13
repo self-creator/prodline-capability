@@ -128,6 +128,17 @@ def main():
             asr_text = "".join(s["text"] for s in segs)
             asr_norm = norm(asr_text)
             exp = [l for l in row["lines_expected"] if norm(l)]
+            # 中英双语（2026-10-13 用户拍板「中英文做成默认」）：storyboard 预置 lines_en（与
+            # lines 平行），按同样的 norm 过滤空行与 exp 对齐 → 中文台词→英文译文映射，
+            # 供下方产时间轴时写 textEn（SubtitlePlugin.build 读到即出双语块）。
+            lines_en = shot.get("lines_en", []) or []
+            en_of = {}
+            for _idx, _l in enumerate(row["lines_expected"]):
+                if norm(_l):
+                    _en = (lines_en[_idx] if _idx < len(lines_en) else "") or ""
+                    _en = _en.strip()
+                    if _en:
+                        en_of[_l] = _en
             if not exp:
                 # 无台词镜豁免台词校验（2026-10-09 用户拍板）：憋笑/反应镜 H3 常配
                 # 含糊人声，whisper 会转出乱字——不构成台词问题，不判 FAIL/UNVERIFIED。
@@ -159,6 +170,9 @@ def main():
                     best_line = exp[sims.index(max(sims))] if max(sims) >= 0.3 else s["text"]
                     seg = {"start": round(offset + s["start"], 3),
                            "end": round(offset + s["end"], 3), "text": best_line}
+                    _en = en_of.get(best_line)
+                    if _en:
+                        seg["textEn"] = _en
                     if merged and merged[-1]["text"] == best_line:
                         merged[-1]["end"] = seg["end"]   # 同句延续，只延长出点
                     else:
