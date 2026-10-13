@@ -255,6 +255,7 @@ def main() -> int:
             print("   !! 角色 %s 不在 voice_map，跳过" % who); continue
         plan.append({
             "index": i, "who": who, "text": d["text"], "shot": sid,
+            "textEn": d.get("textEn", "") or d.get("text_en", "") or "",
             "shot_start": win[sid][0] if sid in win else 0.0,
             "shot_end": win[sid][1] if sid in win else 0.0,
             "base_speed": float(vmap[who].get("speed_factor", 1.0)),
@@ -321,7 +322,8 @@ def main() -> int:
             {"index": t["index"], "who": t["who"], "text": t["text"], "file": t["file"],
              "shot": t["shot"], "start": t["start"], "end": t["end"],
              "duration": t["duration"], "speed": round(t["speed"], 3),
-             "compressed": t["compressed"]}
+             "compressed": t["compressed"],
+             "textEn": t.get("textEn", "") or ""}
             for t in plan
         ],
     }
