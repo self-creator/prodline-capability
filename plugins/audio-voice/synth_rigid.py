@@ -190,15 +190,31 @@ def _post_wav(api_url: str, payload: dict) -> bytes:
 
 
 def synth_one(api_url: str, text: str, ref_audio: str, prompt_text: str,
-              speed: float, sample_steps: int, ffmpeg: str, out_dir: str, idx: int) -> "tuple[str|None, str|None]":
-    """合成一句，写 line_NN.wav，返回 (路径, 错误)。失败重试 3 次。"""
-    payload = {
-        "text": text, "text_lang": "zh", "ref_audio_path": ref_audio,
-        "prompt_text": prompt_text, "prompt_lang": "zh", "text_split_method": "cut5",
-        "media_type": "wav", "streaming_mode": True,
-        "speed_factor": speed, "sample_steps": sample_steps,
-        "super_sampling": True, "fragment_interval": 0.2,
-    }
+              speed: float, sample_steps: int, ffmpeg: str, out_dir: str, idx: int,
+              engine: str = "gpt-sovits", profile_id: str = None) -> "tuple[str|None, str|None]":
+    """合成一句，写 line_NN.wav，返回 (路径, 错误)。失败重试 3 次。
+
+    engine='gpt-sovits'   —— 现状：ref_audio 零样本克隆（api_v2 /tts）。
+    engine='voicestudio'  —— CosyVoice 3：profile_id 零样本克隆（OpenAI 兼容 /v1/audio/speech）。
+    """
+    if engine == "voicestudio":
+        if not profile_id:
+            return None, "voicestudio 引擎缺 profile_id（voiceMap 角色条目需带 profile_id 字段）"
+        payload = {
+            "model": "cosyvoice",
+            "input": text,
+            "voice": profile_id,
+            "response_format": "wav",
+            "speed": speed,
+        }
+    else:
+        payload = {
+            "text": text, "text_lang": "zh", "ref_audio_path": ref_audio,
+            "prompt_text": prompt_text, "prompt_lang": "zh", "text_split_method": "cut5",
+            "media_type": "wav", "streaming_mode": True,
+            "speed_factor": speed, "sample_steps": sample_steps,
+            "super_sampling": True, "fragment_interval": 0.2,
+        }
     out = os.path.join(out_dir, "line_%02d.wav" % idx)
     last_err = None
     for attempt in range(3):
@@ -220,7 +236,11 @@ def main() -> int:
     ap.add_argument("--lines", required=True, help="台词 JSON（[{who,text,shot}, ...]，顺序=全局顺序）")
     ap.add_argument("--shots", required=True, help="镜窗 JSON（[{shot_id,start,end}, ...]，视频实测）")
     ap.add_argument("--voice-map", required=True, dest="voice_map", help="音色表 JSON")
-    ap.add_argument("--api-url", default="http://127.0.0.1:9880/tts", dest="api_url")
+    ap.add_argument("--api-url", default=None, dest="api_url",
+                    help="TTS 后端端点；缺省按 --engine 取默认（gpt-sovits→9880/tts，voicestudio→3900/v1/audio/speech）")
+    ap.add_argument("--engine", default="gpt-sovits", dest="engine",
+                    choices=["gpt-sovits", "voicestudio"],
+                    help="TTS 引擎：gpt-sovits（ref_audio 克隆）/ voicestudio（CosyVoice profile_id 克隆）")
     ap.add_argument("--ffmpeg", default="ffmpeg")
     ap.add_argument("--out-dir", required=True, dest="out_dir")
     ap.add_argument("--timeline-out", required=True, dest="timeline_out")
@@ -236,13 +256,22 @@ def main() -> int:
     ap.add_argument("--over-tol", type=float, default=1.30, help="end 超出窗允许的最大溢出")
     args = ap.parse_args()
 
+    # api_url 缺省按引擎取默认
+    if args.api_url is None:
+        args.api_url = ("http://127.0.0.1:3900/v1/audio/speech"
+                        if args.engine == "voicestudio"
+                        else "http://127.0.0.1:9880/tts")
+
     # ---- 读输入（内容本体，外置）----
     lines = json.loads(Path(args.lines).read_text(encoding="utf-8"))
     shots = json.loads(Path(args.shots).read_text(encoding="utf-8"))
     vmap = json.loads(Path(args.voice_map).read_text(encoding="utf-8"))
-    # 音色表兼容扁平 / engines.gpt-sovits.cast 两形态（与 voice.synth 一致）
+    # 音色表兼容扁平 / engines.<engine>.cast 两形态（与 voice.synth 一致）
     if isinstance(vmap, dict) and "engines" in vmap:
-        vmap = vmap["engines"]["gpt-sovits"]["cast"]
+        eng = args.engine.replace("-", "_")
+        vmap = vmap["engines"].get(args.engine) or vmap["engines"].get(eng)
+        if isinstance(vmap, dict) and "cast" in vmap:
+            vmap = vmap["cast"]
 
     win = resolve_windows(shots)
     os.makedirs(args.out_dir, exist_ok=True)
@@ -270,8 +299,9 @@ def main() -> int:
     for item in plan:
         item["speed"] = item["base_speed"]
         vm = vmap[item["who"]]
-        out, err = synth_one(args.api_url, item["text"], vm["ref_audio"], vm["prompt_text"],
-                             item["speed"], args.sample_steps, args.ffmpeg, args.out_dir, item["index"])
+        out, err = synth_one(args.api_url, item["text"], vm.get("ref_audio", ""), vm.get("prompt_text", ""),
+                             item["speed"], args.sample_steps, args.ffmpeg, args.out_dir, item["index"],
+                             engine=args.engine, profile_id=vm.get("profile_id"))
         if out is None:
             print("   XXX 合成失败: %s" % err); continue
         item["file"] = out
@@ -293,8 +323,9 @@ def main() -> int:
                 k = entry
             it = plan[k]
             vm = vmap[it["who"]]
-            out, err = synth_one(args.api_url, it["text"], vm["ref_audio"], vm["prompt_text"],
-                                 it["speed"], args.sample_steps, args.ffmpeg, args.out_dir, k)
+            out, err = synth_one(args.api_url, it["text"], vm.get("ref_audio", ""), vm.get("prompt_text", ""),
+                                 it["speed"], args.sample_steps, args.ffmpeg, args.out_dir, k,
+                                 engine=args.engine, profile_id=vm.get("profile_id"))
             if out is None:
                 print("   !! 重合成失败，保留原速: %s" % err); continue
             it["file"] = out
